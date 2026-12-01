@@ -11,6 +11,8 @@ export interface AppConfig {
   localAnalytics: boolean;
   /** Set when the user hid the Services page from the sidebar. */
   servicesHidden?: boolean;
+  /** Optional built-in plugins explicitly installed/enabled by the user (empty = pure browser). */
+  installedPlugins?: string[];
 }
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -31,6 +33,19 @@ function normalizeCloudUrl(value: unknown): string | undefined {
   return normalizeSecureServiceUrl(value, "Cloud");
 }
 
+const PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+function normalizeInstalledPlugins(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const cleaned = [...new Set(
+    value
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim().toLowerCase())
+      .filter((item) => PLUGIN_ID_PATTERN.test(item)),
+  )];
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export function parseAppConfig(value: unknown): AppConfig {
   if (!value || typeof value !== "object") throw new Error("AliasMode config must be an object");
   const raw = value as Record<string, unknown>;
@@ -40,12 +55,14 @@ export function parseAppConfig(value: unknown): AppConfig {
   }
   const cloudUrl = normalizeCloudUrl(raw.cloudUrl);
   if (raw.mode === "cloud" && !cloudUrl) throw new Error("Cloud mode requires a Cloud URL");
+  const installedPlugins = normalizeInstalledPlugins(raw.installedPlugins);
   return {
     version: 1,
     mode: raw.mode,
     ...(cloudUrl ? { cloudUrl } : {}),
     localAnalytics: raw.localAnalytics === true,
     ...(raw.servicesHidden === true ? { servicesHidden: true } : {}),
+    ...(installedPlugins ? { installedPlugins } : {}),
   };
 }
 

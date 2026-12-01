@@ -54,8 +54,8 @@ import { dpapiKeysReadable, localStateDpapiKey } from "./dpapi.ts";
 import { captureFingerprint, recordCapture } from "./fingerprint-capture.ts";
 import type { FingerprintSample } from "./diagnose.ts";
 import { claimedScreenArea, watchWindowFit } from "./window-fit.ts";
-import { applySessionToEndpoint, bundleTabUrls, canonicalUserPageUrl, parseCapturedSessionBundle, readSessionInSubprocess, sessionCaptureSeed, SessionRestoreError, telegramHomeClient } from "./session.ts";
-import { resolvePlaywrightRuntime, runPlaywrightWorker } from "./playwright-runtime.ts";
+import { applySessionToEndpoint, bundleTabUrls, canonicalUserPageUrl, parseCapturedSessionBundle, readChromiumSessionCookies, readSessionInSubprocess, sessionCaptureSeed, SessionRestoreError, telegramHomeClient } from "./session.ts";
+import { PlaywrightWorkerError, resolvePlaywrightRuntime, runPlaywrightWorker } from "./playwright-runtime.ts";
 import { callFirefoxOwner, closeFirefoxOwner, firefoxEndpoint, FirefoxOwnerError, forgetFirefoxOwner, reserveFirefoxOwner, startFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
 import { matchFirefoxProcesses } from "./firefox-lifecycle.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -654,6 +654,7 @@ export interface LauncherOptions {
    */
   lookupExitLocation?: (proxy: ProxySpec) => Promise<ExitLocation | null>;
   readSession?: typeof readSessionInSubprocess;
+  readChromiumSessionCookies?: typeof readChromiumSessionCookies;
   applySession?: typeof applySessionToEndpoint;
   /** Budget for the graceful close above before falling through to the force-kill. */
   gracefulStopMs?: number;
@@ -949,6 +950,7 @@ export class Launcher {
   private captureFingerprintFn: (ws: string) => Promise<FingerprintSample | null>;
   private lookupExitLocationFn?: (proxy: ProxySpec) => Promise<ExitLocation | null>;
   private readSessionFn: typeof readSessionInSubprocess;
+  private readChromiumSessionCookiesFn: typeof readChromiumSessionCookies;
   private applySessionFn: typeof applySessionToEndpoint;
   private navigateFn: LaunchNavigator;
   private enforceHostCompatibility: boolean;
@@ -1015,6 +1017,7 @@ export class Launcher {
    * replacement launch that started while its process scan was still pending.
    */
   private stopsInFlight = new Map<string, Promise<boolean>>();
+  private sessionCaptures = new Map<string, Promise<boolean>>();
   /** Stop barrier, if any, that the current queued start belongs after. */
   private startAfterStop = new Map<string, Promise<boolean>>();
 
@@ -1070,6 +1073,7 @@ export class Launcher {
     this.captureFingerprintFn = opts.captureFingerprint ?? ((ws) => captureFingerprint(ws));
     this.lookupExitLocationFn = opts.lookupExitLocation ?? (this.unsafeDisableIdentityGates ? undefined : (proxy) => lookupProxyExitLocation(proxy));
     this.readSessionFn = opts.readSession ?? readSessionInSubprocess;
+    this.readChromiumSessionCookiesFn = opts.readChromiumSessionCookies ?? readChromiumSessionCookies;
     this.applySessionFn = opts.applySession ?? applySessionToEndpoint;
     this.navigateFn = opts.navigate ?? defaultNavigate;
     // Test spawners do not implicitly weaken production policy. Every disabled
@@ -3748,6 +3752,17 @@ export class Launcher {
 
   /** Best-effort Local export/managed-close snapshot. Never opens a browser. */
   async captureLocalSession(profileId: string): Promise<boolean> {
+    const previous = this.sessionCaptures.get(profileId);
+    const capture = previous ? previous.then(() => this.captureLocalSessionOnce(profileId)) : this.captureLocalSessionOnce(profileId);
+    this.sessionCaptures.set(profileId, capture);
+    try {
+      return await capture;
+    } finally {
+      if (this.sessionCaptures.get(profileId) === capture) this.sessionCaptures.delete(profileId);
+    }
+  }
+
+  private async captureLocalSessionOnce(profileId: string): Promise<boolean> {
     const launch = this.store.getLaunch(profileId);
     if (!launch) return false;
     const unchanged = () => this.launchGenerationMatches(profileId, launch)
@@ -3757,16 +3772,50 @@ export class Launcher {
     try {
       if (!unchanged() || !await this.certifiedActive(profileId) || !unchanged()) return false;
       const previous = this.store.getSessionBundle(profileId) ?? "";
-      let bundle = await this.readSessionFn(launch.ws, {
-        captureSeed: sessionCaptureSeed(previous),
-      });
+      const captureSeed = sessionCaptureSeed(previous);
+      const verifiedLaunch = this.store.getLaunch(profileId)!;
+      const aliasmodeChromium = verifiedLaunch.engine !== "firefox" && verifiedLaunch.persona?.chromiumRuntime === "aliasmode";
+      let bundle: string;
+      try {
+        bundle = await this.readSessionFn(launch.ws, {
+          captureSeed,
+          ...(aliasmodeChromium ? { connectTimeoutMs: 12_000 } : {}),
+        });
+      } catch (error) {
+        if (!(error instanceof PlaywrightWorkerError)) throw error;
+        const stage = error.details?.operation;
+        if (!((error.code === "timeout" && stage === "connect")
+          || (error.code === "operation_failed" && stage === "cookies"))) throw error;
+        if (!unchanged() || !await this.active(profileId) || !unchanged()) return false;
+        if (aliasmodeChromium && error.code === "timeout" && stage === "connect") {
+          const cookies = await this.readChromiumSessionCookiesFn(launch.ws);
+          const saved = previous ? JSON.parse(previous) : { cookies: [], origins: [] };
+          const retained = { ...saved, origins: saved.origins === undefined ? [] : saved.origins };
+          parseCapturedSessionBundle(JSON.stringify(retained));
+          bundle = JSON.stringify({ ...retained, cookies });
+          this.log(`${profileId}: read browser cookies after Playwright connect timeout; retaining saved origin storage and tabs`);
+        } else {
+          this.log(`${profileId}: retrying session snapshot after ${stage} failure`);
+          bundle = await this.readSessionFn(launch.ws, { captureSeed });
+        }
+      }
       const captured = parseCapturedSessionBundle(bundle);
       if (captured.tabs === undefined) bundle = JSON.stringify({ ...captured, tabs: this.closedFirefoxTabs(profileId, launch) ?? bundleTabUrls(previous) });
       if (!unchanged() || !await this.active(profileId) || !unchanged()) return false;
       this.store.saveSessionBundle(profileId, bundle);
       return true;
-    } catch {
-      this.log(`${profileId}: session snapshot unavailable; keeping the last saved state`);
+    } catch (error) {
+      let reason = "unexpected_error";
+      if (error instanceof PlaywrightWorkerError) {
+        const stages = ["connect", "context", "cookies", "origin_storage", "navigation", "validation", "disconnect", "hidden_target", "hidden_target_unsupported", "worker_timeout"];
+        const stage = stages.find((value) => value === error.details?.operation);
+        const categories = ["empty_stdout", "malformed_json", "wrong_protocol_shape", "stdout_overflow", "stdout_read_failed", "success_nonzero_exit"];
+        const category = categories.find((value) => value === error.details?.responseCategory);
+        reason = `worker=${error.code}${stage ? ` stage=${stage}` : ""}${category ? ` response=${category}` : ""}`;
+      } else if (error instanceof Error && error.message === "invalid captured session bundle") {
+        reason = "invalid_capture";
+      }
+      this.log(`${profileId}: session snapshot unavailable (${reason}); keeping the last saved state`);
       return false;
     }
   }

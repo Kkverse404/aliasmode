@@ -91,6 +91,8 @@ import { AgentError, type AgentRunner } from "./agent-runner.ts";
 import type { PythonRuntime } from "./python-runtime.ts";
 import { runtimeDownloads } from "./runtime-download.ts";
 import { loadServices } from "./services-directory.ts";
+import { BuiltInPluginHost } from "./app-plugins/registry.ts";
+import { BUILTIN_PLUGIN_DEFINITIONS } from "./app-plugins/maitian/engine.ts";
 
 /** Readiness metadata supplied by the desktop parent process. */
 export interface UiHealthMetadata {
@@ -698,6 +700,48 @@ export interface UiRuntimeOptions {
   setCookies?: (ws: string, cookies: CookieRecord[]) => Promise<void>;
   /** Mode whose runtimes were wired when this process started. */
   runtimeMode?: "unconfigured" | "local" | "cloud";
+  /** Optional shared built-in plugin host from `serveDashboard`. */
+  plugins?: BuiltInPluginHost;
+}
+
+const fallbackPluginHosts = new WeakMap<AppConfigStore, { host: BuiltInPluginHost; shared: { value: boolean } }>();
+
+function resolvePluginHost(
+  launcher: Launcher,
+  store: ProfileStore,
+  remote: RemoteCoordinator | null | undefined,
+  options: UiRuntimeOptions,
+): BuiltInPluginHost {
+  if (options.plugins) return options.plugins;
+  const computeShared = () => Boolean(remote || options.cloudBrowser || options.runtimeMode === "cloud" || options.appConfig?.read().mode === "cloud");
+  if (!options.appConfig) {
+    return new BuiltInPluginHost(BUILTIN_PLUGIN_DEFINITIONS, {
+      stateRoot: options.paths?.root ?? APPLICATION_ROOT,
+      paths: options.paths,
+      store,
+      launcher,
+      isSharedMode: computeShared,
+      log: () => {},
+    });
+  }
+  let entry = fallbackPluginHosts.get(options.appConfig);
+  if (!entry) {
+    const shared = { value: computeShared() };
+    const host = new BuiltInPluginHost(BUILTIN_PLUGIN_DEFINITIONS, {
+      stateRoot: options.paths?.root ?? APPLICATION_ROOT,
+      paths: options.paths,
+      store,
+      launcher,
+      appConfig: options.appConfig,
+      isSharedMode: () => shared.value || options.appConfig?.read().mode === "cloud",
+      log: () => {},
+    }, options.appConfig);
+    entry = { host, shared };
+    fallbackPluginHosts.set(options.appConfig, entry);
+  } else {
+    entry.shared.value = computeShared();
+  }
+  return entry.host;
 }
 
 /**
@@ -713,6 +757,22 @@ export async function handleUiRequest(
 ): Promise<Response | null> {
   const { pathname } = new URL(req.url);
   if (!pathname.startsWith("/ui/api/")) return null;
+
+  if (pathname === "/ui/api/plugins" || pathname.startsWith("/ui/api/plugins/")) {
+    // The desktop window holds the script capability; a source checkout has none and relies on loopback and same-origin.
+    if (options.scripts && !validAgentAuthorization(req.headers.get("authorization"), options.scripts.nonce)) {
+      return noStoreJson({ ok: false, error: "Plugin authorization failed" }, 401);
+    }
+    const origin = req.headers.get("origin");
+    if (origin && origin !== new URL(req.url).origin) {
+      return noStoreJson({ ok: false, error: "Cross-origin requests are forbidden" }, 403);
+    }
+    if (req.method !== "GET") {
+      const rejected = rejectUntrustedJsonMutation(req);
+      if (rejected) return rejected;
+    }
+    return resolvePluginHost(launcher, store, remote, options).handleRequest(req);
+  }
 
   if (pathname === "/ui/api/scripts" || pathname.startsWith("/ui/api/scripts/")) {
     const scripts = options.scripts;

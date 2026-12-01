@@ -6,7 +6,9 @@ import "./proxies.css";
 import "./services.css";
 import "./agent.css";
 import "./support.css";
+import "./maitian-ops.css";
 import { AgentHost } from "./agent.tsx";
+import { MaitianOpsPage, PluginCenterPanel } from "./maitian-ops.tsx";
 import { HeartIcon, SupportPanel, SupportPromptCard, SupporterBadge, DEFAULT_SUPPORT_CENTS, isActiveSupporter, supportBonusCents, supporterOf, tiersOf, useSupportPrompt, useSupportStatus, type SupportSource } from "./support.tsx";
 import { ProxiesPage, formatPoolPickerOption, sortNodesForPicker } from "./proxies.tsx";
 import { LocalNetworkPanel, WebDavSyncPanel } from "./webdav-sync.tsx";
@@ -168,7 +170,7 @@ const REFRESH_MS = 3000;
 const PROFILE_PAGE_SIZE = 50;
 const PAGE_SIZES = [25, 50, 100, 200];
 
-const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent" | "sync", string> = {
+const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent" | "sync" | "ops", string> = {
   profiles: "Profiles",
   scripts: "Scripts",
   settings: "Settings",
@@ -178,10 +180,12 @@ const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "
   services: "Services",
   agent: "Agent",
   sync: "WebDAV Sync",
+  ops: "Ops Center",
 };
 
 const SETTINGS_TABS = [
   { key: "account", label: "WebDAV Sync & Network" },
+  { key: "plugins", label: "Plugins" },
   { key: "advanced", label: "Advanced" },
 ] as const;
 
@@ -1300,7 +1304,7 @@ function App() {
   // "profiles" is the roster; "settings" replaces it in the same content area
   // rather than opening a dialog — Settings outgrew a modal. New profile and
   // Edit stay dialogs: short forms, and a page felt like too much ceremony.
-  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent" | "sync">("profiles");
+  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent" | "sync" | "ops">("profiles");
   const [webdavConfig, setWebdavConfig] = useState<WebDavSyncPublicConfigView | null>(null);
   const [localNetwork, setLocalNetwork] = useState<LocalNetworkSettingsView>({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaSingBox: true });
   const [scriptRunOpen, setScriptRunOpen] = useState(false);
@@ -1473,6 +1477,22 @@ function App() {
   const savedSessionRestoreEnabled = useRef(true);
   const desktopUpdateCheckStarted = useRef(false);
   const isCloudMode = false;
+  const installedPlugins = appMode?.installedPlugins ?? [];
+  const maitianOpsInstalled = installedPlugins.includes("maitian-ops");
+  const handleInstalledPluginsChange = useCallback((next: string[]) => {
+    setAppMode((cur) => {
+      if (!cur) return cur;
+      const prev = cur.installedPlugins ?? [];
+      if (prev.length === next.length && prev.every((id, i) => id === next[i])) return cur;
+      return { ...cur, installedPlugins: next.length ? next : undefined };
+    });
+  }, []);
+
+  useEffect(() => {
+    if (view === "ops" && appMode && !maitianOpsInstalled) {
+      setView("profiles");
+    }
+  }, [view, appMode, maitianOpsInstalled]);
   // Profiles that need a proxy. Local mode only: a Cloud profile shows no
   // proxy until its encrypted payload is fetched, so the count would be wrong.
   const profilesWithoutProxy = isCloudMode ? 0 : profiles.filter((p) => !p.proxy?.trim()).length;
@@ -3689,6 +3709,11 @@ function App() {
           <button type="button" className={`navitem${view === "agent" ? " active" : ""}`} data-tip={t("Agent")} title={t("Agent")} onClick={() => setView("agent")}>
             <Icon name="agent" /><span className="navlabel">{t("Agent")}</span>
           </button>
+          {maitianOpsInstalled && (
+            <button type="button" className={`navitem${view === "ops" ? " active" : ""}`} data-tip={t("Ops Center")} title={t("Ops Center")} onClick={() => setView("ops")}>
+              <Icon name="services" /><span className="navlabel">{t("Ops Center")}</span>
+            </button>
+          )}
           {isCloudMode && sharedProfiles.length > 0 && <button type="button" className={`navitem${view === "profiles" && sharedOnly ? " active" : ""}`} title={t("Shared with me")} onClick={() => { setGroup("all"); setSharedOnly(true); setView("profiles"); }}>
             <Icon name="user" /><span className="navlabel">{t("Shared with me")}</span><span className="cnt">{sharedProfiles.length}</span>
           </button>}
@@ -4540,6 +4565,12 @@ function App() {
           )}
         </footer>
       </div>
+      ) : view === "ops" && maitianOpsInstalled ? (
+      <MaitianOpsPage
+        active={view === "ops"}
+        profiles={profiles}
+        onProfilesChanged={load}
+      />
       ) : view === "sync" ? (
       <div className="workspace">
         <div className="settingspage">
@@ -4607,6 +4638,13 @@ function App() {
                 </div>
               </section>
             </>
+          )}
+          {settingsTab === "plugins" && (
+            <PluginCenterPanel
+              installedPlugins={installedPlugins}
+              onInstalledPluginsChange={handleInstalledPluginsChange}
+              onOpenOpsCenter={() => setView("ops")}
+            />
           )}
           {settingsTab === "advanced" && (
             <>

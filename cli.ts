@@ -86,6 +86,7 @@ import {
   DesktopCredentialBridge,
   ManagedDesktopRuntime,
   agentControlNonce,
+  uiCapabilityNonce,
   desktopHealthMetadata,
   desktopReadyRecord,
   isDesktopShutdownCommand,
@@ -2667,6 +2668,9 @@ async function main() {
     : null;
   const agentNonce = desktop ? agentControlNonce(process.env) : null;
   if (desktop && !agentNonce) throw new Error("ALIASMODE_AGENT_NONCE is required in desktop mode");
+  const uiNonce = desktop ? uiCapabilityNonce(process.env) : null;
+  if (desktop && !uiNonce) throw new Error("ALIASMODE_UI_NONCE is required in desktop mode");
+  if (desktop && uiNonce === agentNonce) throw new Error("ALIASMODE_UI_NONCE must differ from ALIASMODE_AGENT_NONCE");
   const desktopCredentials = desktopHealth
     ? new DesktopCredentialBridge(desktopHealth.instance)
     : null;
@@ -2858,6 +2862,7 @@ async function main() {
           pendingSync,
           health: desktopHealth,
           agentNonce: agentNonce ?? undefined,
+          uiNonce: uiNonce ?? undefined,
         });
         if (!desktopHealth && server.port) process.env.ALIASMODE_PORT = String(server.port);
 
@@ -2956,6 +2961,7 @@ async function main() {
           mcpTunnel,
           health: desktopHealth,
           agentNonce: agentNonce ?? undefined,
+          uiNonce: uiNonce ?? undefined,
         });
         if (!desktopHealth && server.port) process.env.ALIASMODE_PORT = String(server.port);
         mcpTunnel?.start();
@@ -3014,6 +3020,7 @@ async function main() {
         pendingSync,
         health: desktopHealth,
         agentNonce: agentNonce ?? undefined,
+        uiNonce: uiNonce ?? undefined,
       });
       if (!desktopHealth && server.port) process.env.ALIASMODE_PORT = String(server.port);
       startLocalSessionAutoCapture(launcher, store);

@@ -47,6 +47,7 @@ import { parseExport } from "./parse.ts";
 import { buildNewProfile } from "./create.ts";
 import { aliasmodeChromiumExecutable } from "./aliasmode-chromium.ts";
 import { SessionRestoreError } from "./session.ts";
+import { PlaywrightWorkerError } from "./playwright-runtime.ts";
 import type { FingerprintSample } from "./diagnose.ts";
 import { handleUiRequest } from "./ui.ts";
 
@@ -591,20 +592,36 @@ test("Local snapshots capture only a verified unchanged live generation and reta
   const store = seeded();
   makeDirect(store);
   const id = "k1d0cd11";
-  const previous = JSON.stringify({ cookies: [], origins: [{ origin: "https://example.com", localStorage: [] }] });
+  const previous = JSON.stringify({ cookies: [], origins: [{ origin: "https://example.com", localStorage: [{ name: "state", value: "old" }] }], tabs: ["https://example.com/saved"] });
   const fresh = JSON.stringify({ cookies: [], origins: [], tabs: ["https://example.com/latest"] });
+  const cookie = { name: "fixture", value: "fresh", domain: "example.com", path: "/" };
   store.saveSessionBundle(id, previous);
   let mode = "success";
   let reads = 0;
+  let cookieReads = 0;
+  const logs: string[] = [];
   const launcher = newLauncher(store, fleet(), [], undefined, undefined, {
     readSession: async (_ws, options) => {
       reads++;
       if (reads === 1) expect(options?.captureSeed?.origins).toEqual(["https://example.com"]);
-      if (mode === "failure") throw new Error("private session error");
+      if (mode === "legacy-interrupted") {
+        mode = "success";
+        throw new PlaywrightWorkerError("timeout", "browser connection timed out", { operation: "connect", outcome: "timeout" });
+      }
+      if (mode === "interrupted" || mode === "fallback-failure" || mode === "fallback-replacement") {
+        throw new PlaywrightWorkerError("timeout", "browser connection timed out", { operation: "connect", outcome: "timeout" });
+      }
+      if (mode === "failure") throw new PlaywrightWorkerError("operation_failed", "private session error", { operation: "cookies", outcome: "failed" });
       if (mode === "replacement") store.recordLaunch({ ...store.getLaunch(id)!, startedAt: 123 });
       return fresh;
     },
-    log: () => {},
+    readChromiumSessionCookies: async () => {
+      cookieReads++;
+      if (mode === "fallback-failure") throw new Error("private cookie failure");
+      if (mode === "fallback-replacement") store.recordLaunch({ ...store.getLaunch(id)!, startedAt: 123 });
+      return [cookie];
+    },
+    log: (message) => { logs.push(message); },
   });
   try {
     expect(await launcher.captureLocalSession(id)).toBe(false);
@@ -614,15 +631,71 @@ test("Local snapshots capture only a verified unchanged live generation and reta
     expect(store.getSessionBundle(id)).toBe(fresh);
     expect(store.getPendingSessionBundle(id)).toBeNull();
     store.saveSessionBundle(id, previous);
+    mode = "legacy-interrupted";
+    expect(await launcher.captureLocalSession(id)).toBe(true);
+    expect(cookieReads).toBe(0);
+    store.saveSessionBundle(id, previous);
+    const aliasLaunch = store.getLaunch(id)!;
+    store.recordLaunch({ ...aliasLaunch, persona: { ...aliasLaunch.persona, chromiumRuntime: "aliasmode" } });
+    mode = "interrupted";
+    expect(await launcher.captureLocalSession(id)).toBe(true);
+    expect(cookieReads).toBe(1);
+    expect(JSON.parse(store.getSessionBundle(id)!)).toEqual({ ...JSON.parse(previous), cookies: [cookie] });
+    const invalidPrevious = JSON.stringify({ cookies: [], origins: null });
+    store.saveSessionBundle(id, invalidPrevious);
+    expect(await launcher.captureLocalSession(id)).toBe(false);
+    expect(store.getSessionBundle(id)).toBe(invalidPrevious);
+    store.saveSessionBundle(id, previous);
+    mode = "fallback-failure";
+    expect(await launcher.captureLocalSession(id)).toBe(false);
+    expect(store.getSessionBundle(id)).toBe(previous);
+    mode = "fallback-replacement";
+    const beforeFallback = store.getLaunch(id)!;
+    expect(await launcher.captureLocalSession(id)).toBe(false);
+    expect(store.getSessionBundle(id)).toBe(previous);
+    store.recordLaunch(beforeFallback);
     mode = "failure";
     expect(await launcher.captureLocalSession(id)).toBe(false);
     expect(store.getSessionBundle(id)).toBe(previous);
+    expect(logs.some((message) => message.includes("worker=operation_failed stage=cookies"))).toBe(true);
+    expect(logs.join("\n")).not.toContain("private session error");
     mode = "replacement";
     const launch = store.getLaunch(id)!;
     expect(await launcher.captureLocalSession(id)).toBe(false);
     expect(store.getSessionBundle(id)).toBe(previous);
     store.recordLaunch(launch);
   } finally { await launcher.stop(id); store.close(); rmSync(launcher.userDataDir(id), { recursive: true, force: true }); }
+});
+
+test("overlapping Local snapshots keep the later capture for the same environment", async () => {
+  const store = seeded();
+  makeDirect(store);
+  const profileId = "k1d0cd11";
+  const firstRead = Promise.withResolvers<string>();
+  const firstStarted = Promise.withResolvers<void>();
+  const later = JSON.stringify({ cookies: [], origins: [], tabs: ["https://example.com/later"] });
+  let calls = 0;
+  const launcher = newLauncher(store, fleet(), [], undefined, undefined, {
+    readSession: async () => {
+      if (++calls !== 1) return later;
+      firstStarted.resolve();
+      return firstRead.promise;
+    },
+  });
+  try {
+    await launcher.start(profileId);
+    const first = launcher.captureLocalSession(profileId);
+    await firstStarted.promise;
+    const second = launcher.captureLocalSession(profileId);
+    await Promise.race([second, Bun.sleep(40)]);
+    firstRead.resolve(JSON.stringify({ cookies: [], origins: [], tabs: ["https://example.com/earlier"] }));
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+    expect(store.getSessionBundle(profileId)).toBe(later);
+  } finally {
+    await launcher.stop(profileId);
+    store.close();
+    rmSync(launcher.userDataDir(profileId), { recursive: true, force: true });
+  }
 });
 
 test("after a restart, a bootstrapped browser reattaches without rerunning search setup", async () => {

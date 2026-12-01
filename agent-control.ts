@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { buildNewProfile, type NewProfileInput } from "./create.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
 import { callFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
@@ -42,6 +43,24 @@ export interface AgentControlResponse {
   error?: { code: string; message: string };
 }
 
+export interface ProtectedProfileState {
+  protected: boolean;
+  accountIds: string[];
+  accountNames: string[];
+  busy: boolean;
+  busyLabel?: string;
+  nightGuardActive: boolean;
+}
+
+export interface ProtectedProfileGuard {
+  inspect(profileId: string): ProtectedProfileState;
+  recordAudit(profileId: string, action: string, detail: string): void;
+}
+
+export interface MaitianAgentBridge {
+  call(method: string, params: Record<string, unknown>): Promise<unknown>;
+}
+
 export interface AgentControlDeps {
   launcher: Launcher;
   store: ProfileStore;
@@ -50,6 +69,8 @@ export interface AgentControlDeps {
   remote?: RemoteCoordinator | null;
   cloudBrowser?: CloudBrowserLifecycle;
   cloudConnection?: CloudConnectionRuntime;
+  protectedProfiles?: ProtectedProfileGuard;
+  maitian?: MaitianAgentBridge;
   log?: (message: string) => void;
 }
 
@@ -84,6 +105,8 @@ type SafeProfile = {
   headless?: boolean;
   expectedVersion?: number;
   permission?: "view" | "edit";
+  protectedByMaitian?: boolean;
+  maitianAccounts?: string[];
 };
 
 function object(value: unknown): Record<string, unknown> {
@@ -176,10 +199,137 @@ export function validAgentAuthorization(header: string | null, nonce: string): b
   return /^[a-f0-9]{64}$/.test(nonce) && header === `Bearer ${nonce}`;
 }
 
+/**
+ * Guarded loopback CDP WebSocket proxy for Agent sessions when Maitian profile
+ * protection is active. Never exposes the raw Chromium debug port/URL to the
+ * client, inspects `ProtectedProfileGuard` on every frame & 1s heartbeat, and
+ * forcibly severs both ends the instant Maitian enters busy or night-guard mode.
+ */
+class ProtectedCdpProxy {
+  private readonly server: ReturnType<typeof Bun.serve>;
+  private readonly clients = new Set<{ client: any; upstream: WebSocket }>();
+  private readonly watchdog: ReturnType<typeof setInterval>;
+  private stopped = false;
+  readonly url: string;
+
+  constructor(
+    private readonly profileId: string,
+    private readonly targetWsUrl: string,
+    private readonly guard: ProtectedProfileGuard,
+    private readonly isHeadless: () => boolean,
+  ) {
+    const token = randomBytes(16).toString("hex");
+    const path = `/cdp/${token}`;
+    const checkAllowed = (reason: string): boolean => {
+      const state = this.guard.inspect(this.profileId);
+      if (!state.protected) return true;
+      const headless = this.isHeadless();
+      if (state.busy || state.nightGuardActive || headless) {
+        this.closeAllClients();
+        try {
+          this.guard.recordAudit(
+            this.profileId,
+            "agent-cdp-cut",
+            `${reason}：${headless ? "受保护运营号运行在无头模式" : state.nightGuardActive ? "进入凌晨 00:00–07:29 保护时段" : `麦田正在执行「${state.busyLabel || "后台任务"}」`}，已强制切断 CDP 代理连接`,
+          );
+        } catch {}
+        return false;
+      }
+      return true;
+    };
+
+    const self = this;
+    this.server = Bun.serve<{ upstream?: WebSocket; pending: Array<string | Buffer> }>({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        const u = new URL(req.url);
+        if (self.stopped || u.pathname !== path) return new Response("forbidden", { status: 403 });
+        if (!checkAllowed("拒绝新建代理连接")) return new Response("protected", { status: 403 });
+        if (srv.upgrade(req, { data: { pending: [] } })) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        open(ws) {
+          if (!checkAllowed("拒绝打开代理连接")) {
+            ws.close(1008, "protected");
+            return;
+          }
+          const upstream = new WebSocket(self.targetWsUrl);
+          const entry = { client: ws, upstream };
+          ws.data.upstream = upstream;
+          self.clients.add(entry);
+          upstream.addEventListener("open", () => {
+            if (!checkAllowed("拒绝转发缓冲指令")) return;
+            for (const msg of ws.data.pending.splice(0)) {
+              if (upstream.readyState === WebSocket.OPEN) upstream.send(msg);
+            }
+          });
+          upstream.addEventListener("message", (ev) => {
+            if (!checkAllowed("保护生效切断下行帧")) return;
+            try { ws.send(ev.data as string | Uint8Array); } catch {}
+          });
+          upstream.addEventListener("close", () => {
+            self.clients.delete(entry);
+            try { ws.close(); } catch {}
+          });
+          upstream.addEventListener("error", () => {
+            self.clients.delete(entry);
+            try { ws.close(1011, "upstream error"); } catch {}
+          });
+        },
+        message(ws, message) {
+          if (!checkAllowed("保护生效拦截上行 CDP 指令")) return;
+          const upstream = ws.data.upstream;
+          if (!upstream) return;
+          if (upstream.readyState === WebSocket.OPEN) {
+            upstream.send(typeof message === "string" ? message : Buffer.from(message));
+          } else if (upstream.readyState === WebSocket.CONNECTING) {
+            ws.data.pending.push(typeof message === "string" ? message : Buffer.from(message));
+          }
+        },
+        close(ws) {
+          const upstream = ws.data.upstream;
+          for (const entry of self.clients) {
+            if (entry.client === ws) self.clients.delete(entry);
+          }
+          try { upstream?.close(); } catch {}
+        },
+      },
+    });
+    this.url = `ws://127.0.0.1:${this.server.port}${path}`;
+    this.watchdog = setInterval(() => {
+      if (!this.stopped && this.clients.size > 0) checkAllowed("定时巡检");
+    }, 1000);
+    if (typeof (this.watchdog as any).unref === "function") (this.watchdog as any).unref();
+  }
+
+  private closeAllClients(): void {
+    for (const entry of [...this.clients]) {
+      this.clients.delete(entry);
+      try { entry.client.close(1008, "protected"); } catch {}
+      try { entry.upstream.close(); } catch {}
+    }
+  }
+
+  matchesTarget(targetWsUrl: string): boolean {
+    return !this.stopped && this.targetWsUrl === targetWsUrl;
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    clearInterval(this.watchdog);
+    this.closeAllClients();
+    try { this.server.stop(true); } catch {}
+  }
+}
+
 export class AgentControlSession {
   private readonly openedByConnection = new Set<string>();
   private readonly openedEndpoints = new Map<string, string>();
   private readonly attachedExisting = new Set<string>();
+  private readonly cdpProxies = new Map<string, ProtectedCdpProxy>();
   private closed = false;
   private queue: Promise<unknown> = Promise.resolve();
   private cleanup?: Promise<void>;
@@ -213,7 +363,11 @@ export class AgentControlSession {
   disconnect(): Promise<void> {
     if (this.cleanup) return this.cleanup;
     this.closed = true;
+    for (const proxy of this.cdpProxies.values()) proxy.stop();
+    this.cdpProxies.clear();
     this.cleanup = this.queue.then(async () => {
+      for (const proxy of this.cdpProxies.values()) proxy.stop();
+      this.cdpProxies.clear();
       for (const profileId of [...this.openedByConnection]) {
         await this.closeProfile(profileId).catch((error) => {
           this.deps.log?.(`agent cleanup for ${profileId} remains unconfirmed (${error instanceof Error ? error.message : "failed"})`);
@@ -221,6 +375,26 @@ export class AgentControlSession {
       }
     });
     return this.cleanup;
+  }
+
+  private guardedCdpEndpoint(profileId: string, rawWsUrl: string): string {
+    const guard = this.deps.protectedProfiles;
+    if (!guard || !/^wss?:\/\//i.test(rawWsUrl)) return rawWsUrl;
+    if (this.closed) throw agentError("connection_closed", "agent connection is closing");
+    const existing = this.cdpProxies.get(profileId);
+    if (existing?.matchesTarget(rawWsUrl)) return existing.url;
+    existing?.stop();
+    const proxy = new ProtectedCdpProxy(profileId, rawWsUrl, guard, () => Boolean(this.deps.store.getLaunch(profileId)?.headless));
+    this.cdpProxies.set(profileId, proxy);
+    return proxy.url;
+  }
+
+  private stopCdpProxy(profileId: string): void {
+    const existing = this.cdpProxies.get(profileId);
+    if (existing) {
+      this.cdpProxies.delete(profileId);
+      existing.stop();
+    }
   }
 
   private async dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
@@ -238,7 +412,7 @@ export class AgentControlSession {
       case "browser.open":
         return await this.openProfile(params);
       case "browser.status":
-        return await this.profileStatus(stringParam(params, "profileId"));
+        return await this.profileStatus(stringParam(params, "profileId"), params.forAttach === true);
       case "firefox.tools.list":
         return { tools: await this.firefoxCall(stringParam(params, "profileId"), "mcp-list", {}) };
       case "firefox.tools.call":
@@ -259,9 +433,59 @@ export class AgentControlSession {
         return await this.listMcpConnectors();
       case "mcp.connectors.revoke":
         return await this.revokeMcpConnector(stringParam(params, "connectorId"));
+      case "maitian.matrix":
+      case "maitian.account":
+      case "maitian.episode":
+      case "maitian.scan":
+      case "maitian.collect":
+      case "maitian.sync":
+      case "maitian.cleanup_browsers":
+      case "maitian.fill_draft":
+        return await this.callMaitian(method, params);
       default:
         throw agentError("unknown_method", `unknown agent method: ${method}`);
     }
+  }
+
+  private async callMaitian(method: string, params: Record<string, unknown>): Promise<unknown> {
+    if (!this.deps.maitian) {
+      throw agentError("maitian_unavailable", "麦田多账号运营中心插件未启用或未就绪");
+    }
+    try {
+      return await this.deps.maitian.call(method, params);
+    } catch (error) {
+      if (error instanceof AgentControlError) throw error;
+      const code = typeof (error as { code?: unknown })?.code === "string"
+        ? (error as { code: string }).code
+        : "maitian_operation_failed";
+      throw agentError(code, error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private protectedPolicy(profileId: string): ProtectedProfileState | null {
+    const state = this.deps.protectedProfiles?.inspect(profileId);
+    return state?.protected ? state : null;
+  }
+
+  private assertProtectedInteractionAllowed(profileId: string, actionLabel: string): ProtectedProfileState | null {
+    const guard = this.protectedPolicy(profileId);
+    if (!guard) return null;
+    const names = guard.accountNames.join("、");
+    if (guard.nightGuardActive) {
+      this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", `凌晨保护时段拦截${actionLabel}`);
+      throw agentError(
+        "protected_night_guard",
+        `受保护运营号（${names}）在凌晨 00:00–07:29 保护时段禁止 Agent ${actionLabel}`,
+      );
+    }
+    if (guard.busy) {
+      this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", `麦田忙时拦截${actionLabel}：${guard.busyLabel || "运行中"}`);
+      throw agentError(
+        "protected_profile_busy",
+        `麦田运营中心正在该环境执行「${guard.busyLabel || "后台任务"}」，已避让以防冲突，禁止 Agent ${actionLabel}`,
+      );
+    }
+    return guard;
   }
 
   private cloudMcpConnection(): { connection: CloudConnectionRuntime; deviceId: string } {
@@ -313,6 +537,14 @@ export class AgentControlSession {
       throw agentError("cloud_unavailable", "Switch to AliasMode Cloud and sign in on this device first");
     }
     const profileId = stringParam(params, "profileId");
+    const protectedState = this.protectedPolicy(profileId);
+    if (protectedState) {
+      this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", "拦截 Agent 修改受保护运营号配置");
+      throw agentError(
+        "protected_profile_mutation_forbidden",
+        `受保护的麦田运营号（${protectedState.accountNames.join("、")}）禁止通过 Agent 修改环境配置`,
+      );
+    }
     const set = { ...object(params.set ?? {}) };
     if (params.proxyFrom !== undefined) {
       const proxy = await this.proxyOf(stringParam(params, "proxyFrom"));
@@ -364,6 +596,7 @@ export class AgentControlSession {
   }
 
   private async firefoxCall(profileId: string, operation: string, payload: Record<string, unknown>): Promise<unknown> {
+    this.assertProtectedInteractionAllowed(profileId, `操作 Firefox (${operation})`);
     const launch = this.deps.store.getLaunch(profileId) as (ReturnType<ProfileStore["getLaunch"]> & FirefoxLaunch) | null;
     if (!isFirefoxLaunch(launch)) throw agentError("browser_not_firefox", "This profile is not running in Firefox");
     if (!(await this.deps.launcher.certifiedActive(profileId).catch(() => false))) {
@@ -407,8 +640,10 @@ export class AgentControlSession {
         };
       });
     }
+    const hideRawPort = Boolean(this.deps.protectedProfiles);
     return this.deps.store.listProfiles().map((profile) => {
       const launch = this.deps.store.getLaunch(profile.id);
+      const protectedState = this.protectedPolicy(profile.id);
       return {
         id: profile.id,
         name: profile.name,
@@ -417,7 +652,8 @@ export class AgentControlSession {
         tags: profile.tags ?? [],
         proxy: profile.proxy ? proxyHostPort(profile.proxy) : null,
         running: !!launch,
-        ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
+        ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : hideRawPort ? {} : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
+        ...(protectedState ? { protectedByMaitian: true, maitianAccounts: protectedState.accountNames, busy: protectedState.busy, nightGuardActive: protectedState.nightGuardActive } : {}),
       };
     });
   }
@@ -476,12 +712,51 @@ export class AgentControlSession {
         ? params.startupUrls as string[]
         : (() => { throw agentError("invalid_request", "startupUrls must contain only HTTP(S) URLs"); })();
 
+    const assertProtectedOpenAllowed = () => {
+      const guard = this.protectedPolicy(profileId);
+      if (!guard) return null;
+      const names = guard.accountNames.join("、");
+      if (options.headless === true) {
+        this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", "拦截无头模式启动受保护运营号");
+        throw agentError(
+          "protected_profile_headless_forbidden",
+          `受保护的麦田运营号（${names}）严禁无头模式启动，请使用可见窗口（headless=false）或直接调用麦田 MCP 工具`,
+        );
+      }
+      if (guard.nightGuardActive) {
+        this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", "拦截凌晨保护时段拉起运营号窗口");
+        throw agentError(
+          "protected_profile_night_guard",
+          `当前处于凌晨 00:00–07:29 保护时段，禁止 Agent 拉起受保护运营号（${names}）浏览器；查数据请使用只读麦田工具`,
+        );
+      }
+      if (guard.busy) {
+        this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", `麦田忙时避让：${guard.busyLabel || "运行中"}`);
+        throw agentError(
+          "protected_profile_busy",
+          `麦田运营中心正在该环境执行「${guard.busyLabel || "后台任务"}」，已避让以防冲突，请稍后重试`,
+        );
+      }
+      return guard;
+    };
+
+    const initialGuard = assertProtectedOpenAllowed();
+
     const opened = await this.deps.admission.run(
       { kind: "start", profileIds: [profileId], signal: this.openSignal },
       async () => {
+        const activeGuard = assertProtectedOpenAllowed();
+        if (activeGuard && options.headless === undefined) options.headless = false;
         const alreadyOpen = await this.deps.launcher.certifiedActive(profileId).catch(() => false);
         const existing = alreadyOpen ? this.deps.store.getLaunch(profileId) : null;
         if (existing) {
+          if (activeGuard && existing.headless) {
+            this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", "拦截附着受保护运营号的无头实例");
+            throw agentError(
+              "protected_profile_headless_forbidden",
+              `受保护的麦田运营号（${activeGuard.accountNames.join("、")}）当前正运行在无头模式，禁止 Agent 附着复用，请先关闭后以可见窗口启动`,
+            );
+          }
           if (options.headless !== undefined && existing.headless !== options.headless) {
             throw new BrowserLaunchError("mode_conflict");
           }
@@ -504,6 +779,13 @@ export class AgentControlSession {
         }
         const result = await this.deps.launcher.start(profileId, startupUrls, options);
         const launch = this.deps.store.getLaunch(profileId);
+        if (activeGuard && launch?.headless) {
+          this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", "拦截附着受保护运营号的无头实例");
+          throw agentError(
+            "protected_profile_headless_forbidden",
+            `受保护的麦田运营号（${activeGuard.accountNames.join("、")}）当前正运行在无头模式，禁止 Agent 附着复用，请先关闭后以可见窗口启动`,
+          );
+        }
         return {
           ws: result.ws,
           port: result.port,
@@ -520,17 +802,30 @@ export class AgentControlSession {
       this.openedByConnection.add(profileId);
       this.openedEndpoints.set(profileId, opened.ws);
     }
+    const currentGuard = this.protectedPolicy(profileId);
+    if (initialGuard || currentGuard) {
+      this.deps.protectedProfiles?.recordAudit(
+        profileId,
+        "agent-browser-open",
+        opened.alreadyOpen ? "Agent 附着已打开的可见窗口进行排查" : "Agent 拉起可见窗口进行排查",
+      );
+    }
     if (this.closed && !opened.alreadyOpen) await this.closeProfile(profileId);
     const launch = this.deps.store.getLaunch(profileId) as (ReturnType<ProfileStore["getLaunch"]> & FirefoxLaunch) | null;
     const firefox = isFirefoxEngine(launch) || opened.ws.startsWith("firefox://");
+    const hideRawPort = Boolean(this.deps.protectedProfiles);
+    const clientWs = firefox ? opened.ws : this.guardedCdpEndpoint(profileId, opened.ws);
     return {
       profileId,
       ...(firefox
         ? firefoxPublicFields()
-        : { ws: opened.ws, port: opened.port }),
+        : hideRawPort
+          ? { ws: clientWs }
+          : { ws: clientWs, port: opened.port }),
       headless: opened.headless,
       alreadyOpen: opened.alreadyOpen,
       ownedByConnection: !opened.alreadyOpen,
+      ...(currentGuard ? { protectedByMaitian: true } : {}),
     };
   }
 
@@ -543,9 +838,26 @@ export class AgentControlSession {
     return { profileId, detached: true };
   }
 
-  private async profileStatus(profileId: string): Promise<unknown> {
+  private async profileStatus(profileId: string, forAttach = false): Promise<unknown> {
+    const guard = forAttach
+      ? this.assertProtectedInteractionAllowed(profileId, "附着或操作受保护浏览器")
+      : this.protectedPolicy(profileId);
     const running = await this.deps.launcher.certifiedActive(profileId).catch(() => false);
     const launch = this.deps.store.getLaunch(profileId);
+    if (forAttach && guard && running && launch?.headless) {
+      this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", "拦截附着受保护运营号的无头实例");
+      throw agentError(
+        "protected_profile_headless_forbidden",
+        `受保护的麦田运营号（${guard.accountNames.join("、")}）当前正运行在无头模式，禁止 Agent 附着复用，请先关闭后以可见窗口启动`,
+      );
+    }
+    const hideRawPort = Boolean(this.deps.protectedProfiles);
+    // Never expose raw CDP ws/port on plain status queries when Maitian protection is wired;
+    // return ONLY a revocable per-frame CDP proxy URL on authorized attach checks.
+    const hideEndpoint = Boolean(guard && (!forAttach || guard.busy || guard.nightGuardActive));
+    const clientWs = running && launch && !isFirefoxEngine(launch) && !hideEndpoint
+      ? this.guardedCdpEndpoint(profileId, launch.ws)
+      : undefined;
     return {
       profileId,
       running,
@@ -553,10 +865,20 @@ export class AgentControlSession {
       ...(running && launch ? (
         isFirefoxEngine(launch)
           ? { ...firefoxPublicFields(), headless: launch.headless ?? false }
-          : { ws: launch.ws, port: launch.debugPort, headless: launch.headless ?? false }
+          : hideEndpoint
+            ? { headless: launch.headless ?? false }
+            : hideRawPort
+              ? { ws: clientWs, headless: launch.headless ?? false }
+              : { ws: clientWs, port: launch.debugPort, headless: launch.headless ?? false }
       ) : {}),
       ownedByConnection: this.openedByConnection.has(profileId),
       attachedExisting: this.attachedExisting.has(profileId),
+      ...(guard ? {
+        protectedByMaitian: true,
+        busy: guard.busy,
+        nightGuardActive: guard.nightGuardActive,
+        ...(guard.busyLabel ? { busyLabel: guard.busyLabel } : {}),
+      } : {}),
     };
   }
 
@@ -566,9 +888,31 @@ export class AgentControlSession {
     sync?: "complete" | "pending" | "conflict";
     deleted: boolean;
   }> {
+    const assertProtectedCloseAllowed = () => {
+      const guard = this.protectedPolicy(profileId);
+      if (!guard) return null;
+      const names = guard.accountNames.join("、");
+      if (guard.busy) {
+        this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", `麦田忙时拦截关窗：${guard.busyLabel || "运行中"}`);
+        throw agentError(
+          "protected_profile_busy",
+          `麦田运营中心正在该环境执行「${guard.busyLabel || "后台任务"}」，禁止 Agent 关闭受保护运营号（${names}）窗口`,
+        );
+      }
+      if (!this.openedByConnection.has(profileId)) {
+        this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", "拦截关闭非本 Agent 会话打开的运营号窗口");
+        throw agentError(
+          "protected_profile_not_owned",
+          `受保护运营号（${names}）窗口并非由当前 Agent 会话打开，禁止误关；如需清理空闲窗口请调用 maitian_cleanup_browsers`,
+        );
+      }
+      return guard;
+    };
+    const initialGuard = assertProtectedCloseAllowed();
     return await this.deps.admission.run(
       { kind: "stop", profileIds: [profileId] },
       async () => {
+        assertProtectedCloseAllowed();
         const expected = expectedEndpoint ?? this.openedEndpoints.get(profileId);
         if (expected && this.deps.store.getLaunch(profileId)?.ws !== expected) {
           this.openedByConnection.delete(profileId);
@@ -587,10 +931,14 @@ export class AgentControlSession {
           closed = await this.deps.launcher.stop(profileId);
         }
         if (!closed) throw agentError("close_unconfirmed", `browser teardown is unconfirmed: ${profileId}`);
+        this.stopCdpProxy(profileId);
 
         this.openedByConnection.delete(profileId);
         this.openedEndpoints.delete(profileId);
         this.attachedExisting.delete(profileId);
+        if (initialGuard) {
+          this.deps.protectedProfiles?.recordAudit(profileId, "agent-browser-close", "Agent 已安全关闭由其打开的可见窗口");
+        }
         const temporary = this.deps.store.listAgentTemporary().includes(profileId);
         let deleted = false;
         if (temporary && (sync === undefined || sync === "complete")) {
@@ -607,6 +955,14 @@ export class AgentControlSession {
   }
 
   private async deleteProfile(profileId: string): Promise<{ profileId: string; deleted: boolean }> {
+    const protectedState = this.protectedPolicy(profileId);
+    if (protectedState) {
+      this.deps.protectedProfiles?.recordAudit(profileId, "agent-guard-blocked", "拦截 Agent 删除受保护运营号环境");
+      throw agentError(
+        "protected_profile_mutation_forbidden",
+        `受保护的麦田运营号（${protectedState.accountNames.join("、")}）禁止通过 Agent 删除环境`,
+      );
+    }
     return await this.deps.admission.run(
       { kind: "cleanup", profileIds: [profileId] },
       async () => {

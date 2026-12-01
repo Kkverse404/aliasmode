@@ -59,6 +59,7 @@ function nodeExecutable(root: string): string {
 function childEnvironment(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const keys = [
     "ALIASMODE_MCP_DIAGNOSTICS",
+    "ALIASMODE_MCP_PROFILE",
     "APPDATA",
     "HOME",
     "HOMEDRIVE",
@@ -119,14 +120,20 @@ async function runProcess(command: string, args: string[], env: NodeJS.ProcessEn
   });
 }
 
-async function serve(): Promise<never> {
+async function serve(args: string[]): Promise<never> {
   const root = runtimeRoot();
   const node = nodeExecutable(root);
   const host = join(root, "agent", "mcp-host.mjs");
   if (!existsSync(node) || !existsSync(host)) throw new Error("packaged AliasMode MCP runtime is incomplete");
-  const code = await runProcess(node, [host], childEnvironment({
+  const profile = value(args, "profile");
+  if (profile && profile !== "full" && profile !== "maitian") {
+    throw new Error("--profile must be full or maitian");
+  }
+  const hostArgs = profile ? [host, "--profile", profile] : [host];
+  const code = await runProcess(node, hostArgs, childEnvironment({
     ALIASMODE_APP_VERSION: VERSION,
     ALIASMODE_DESKTOP_EXE: desktopExecutable(),
+    ...(profile ? { ALIASMODE_MCP_PROFILE: profile } : {}),
   }));
   process.exit(code);
 }
@@ -275,14 +282,20 @@ async function remoteMcp(args: string[]): Promise<unknown> {
 async function setup(args: string[]): Promise<unknown> {
   if (!has(args, "yes")) throw new Error("setup requires --yes for noninteractive configuration");
   const requested = value(args, "client") ?? "auto";
-  const supported: SetupClient[] = ["claude", "codex", "openclaw", "hermes"];
+  const profile = value(args, "profile");
+  if (profile && profile !== "full" && profile !== "maitian") {
+    throw new Error("--profile must be full or maitian");
+  }
+  const supported: SetupClient[] = ["claude", "codex", "openclaw", "hermes", "antigravity"];
   let clients: SetupClient[];
   if (requested === "auto") clients = supported;
   else if (requested === "generic") clients = [];
   else if (supported.includes(requested as SetupClient)) clients = [requested as SetupClient];
-  else throw new Error("--client must be auto, claude, codex, openclaw, hermes, or generic");
+  else throw new Error("--client must be auto, claude, codex, openclaw, hermes, antigravity, or generic");
+  const serveArgs = profile ? ["serve", "--profile", profile] : ["serve"];
   const result = await configureClients({
     helper: helperExecutable(),
+    args: serveArgs,
     clients,
   });
   if (result.clients.some((client) => client.status === "failed")) {
@@ -293,7 +306,7 @@ async function setup(args: string[]): Promise<unknown> {
 
 async function main(argv: string[]): Promise<void> {
   const [command = "serve", ...args] = argv;
-  if (command === "serve") return await serve();
+  if (command === "serve") return await serve(args);
   if (command === "version") {
     process.stdout.write(`${JSON.stringify({ ok: true, result: { version: VERSION } })}\n`);
     return;

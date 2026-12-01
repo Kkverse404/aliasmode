@@ -1,5 +1,14 @@
 /** Typed client for the dashboard's /ui/api/* endpoints. */
 
+import type { EpisodeAgeReview } from "../app-plugins/maitian/review.ts";
+import type {
+  AccountAnalyticsPayload,
+  AccountFollowerAnalytics,
+  Cohort72hBand,
+  MatrixTodoItem,
+} from "../app-plugins/maitian/analytics.ts";
+import type { LoginHealthStatus, MaitianScanResult, LegacyImportResultItem } from "../app-plugins/maitian/types.ts";
+
 import type {
   AiUsageResponse,
   CreateSupportRequest,
@@ -124,6 +133,8 @@ export interface AppModeConfig {
   localAnalytics: boolean;
   /** The user hid the Services page from the sidebar. */
   servicesHidden?: boolean;
+  /** Built-in optional plugins explicitly installed by the user. */
+  installedPlugins?: string[];
   restartRequired?: boolean;
   legacyRemote?: boolean;
   /** Set when this host runs every Chromium profile on one runtime, so there is no version to choose. */
@@ -1771,4 +1782,489 @@ export async function runWebDavSyncApi(input: {
   const body = await apiJson(response, path);
   if (!response.ok || body.ok !== true) throw new Error(body.error || "WebDAV sync failed");
   return body;
+}
+
+// ---- Built-in Plugins & Maitian Multi-Account Operations Center -------------
+
+export interface BuiltInPluginItemView {
+  id: string;
+  routeSlug: string;
+  name: string;
+  version: string;
+  navLabel: string;
+  description: string;
+  highlights: string[];
+  installed: boolean;
+  running: boolean;
+  summary?: Record<string, any>;
+}
+
+async function pluginFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (scriptsDesktopAvailable()) {
+    const invoke = (window as any).__TAURI_INTERNALS__?.invoke as ScriptInvoke | undefined;
+    if (!invoke) throw new Error("Plugins require the desktop app.");
+    const capability = await invoke("script_capability");
+    if (typeof capability !== "string" || !capability) throw new Error("Plugin capability is unavailable in this desktop app.");
+    headers.set("Authorization", `Bearer ${capability}`);
+  }
+  if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  return fetch(path, { ...init, headers });
+}
+
+export async function fetchBuiltInPlugins(): Promise<{
+  installedPlugins: string[];
+  plugins: BuiltInPluginItemView[];
+}> {
+  const path = "/ui/api/plugins";
+  const response = await pluginFetch(path, { cache: "no-store" });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Failed to load plugins");
+  return {
+    installedPlugins: Array.isArray(body.installedPlugins) ? body.installedPlugins : [],
+    plugins: Array.isArray(body.plugins) ? body.plugins : [],
+  };
+}
+
+export async function installBuiltInPlugin(
+  id: string,
+  options?: { pluginDir?: string },
+): Promise<{ plugin: BuiltInPluginItemView; installedPlugins: string[] }> {
+  const path = `/ui/api/plugins/${encodeURIComponent(id)}/install`;
+  const response = await pluginFetch(path, {
+    method: "POST",
+    body: JSON.stringify(options ?? {}),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Plugin installation failed");
+  return {
+    plugin: body.plugin as BuiltInPluginItemView,
+    installedPlugins: Array.isArray(body.installedPlugins) ? body.installedPlugins : [],
+  };
+}
+
+export async function uninstallBuiltInPlugin(
+  id: string,
+  purgeData: boolean,
+): Promise<{ plugin: BuiltInPluginItemView; installedPlugins: string[] }> {
+  const path = `/ui/api/plugins/${encodeURIComponent(id)}/uninstall`;
+  const response = await pluginFetch(path, {
+    method: "POST",
+    body: JSON.stringify({ purgeData }),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Plugin uninstall failed");
+  return {
+    plugin: body.plugin as BuiltInPluginItemView,
+    installedPlugins: Array.isArray(body.installedPlugins) ? body.installedPlugins : [],
+  };
+}
+
+export interface MaitianAccountConfigView {
+  id: string;
+  name: string;
+  profileId: string;
+  rootPath: string;
+  platforms: string[];
+  batches: string[][];
+  autoPlatforms: string[];
+  manualPlatforms: string[];
+  keepAlivePlatforms: string[];
+  keepAliveMinutes: number;
+  sampleHours: number;
+  autoCollect: boolean;
+  autoCloseBrowser: boolean;
+  feishuWebhook: string;
+  xHandle: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MaitianPlatformHealthView {
+  platform: string;
+  name: string;
+  status: LoginHealthStatus;
+  keptHours: number | null;
+  checkedAt: number;
+  lastError: string;
+}
+
+export interface MaitianActiveJobView {
+  jobId: string;
+  accountId: string;
+  op: string;
+  label: string;
+  startedAt: string;
+  done: boolean;
+  ok: boolean | null;
+  tail: string[];
+  error?: string;
+}
+
+export interface MaitianEpisodeTaskView {
+  platform: string;
+  name: string;
+  state: string;
+  stateCn: string;
+  detail: string;
+  url: string;
+  updatedAt: string;
+  publishedAt?: string;
+  auditStatus?: string;
+  auditReason?: string;
+  syncMissCount?: number;
+  metric: {
+    day: string;
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    favorites: number | null;
+    shares: number | null;
+    extra?: Record<string, unknown>;
+  } | null;
+  copy?: {
+    title: string;
+    shortTitle: string;
+    body: string;
+    topics: string[];
+    covers: string[];
+  };
+  hasShot?: boolean;
+}
+
+export type {
+  AccountAnalyticsPayload,
+  AccountFollowerAnalytics,
+  AccountInsightItem,
+  Cohort72hBand,
+  DailyTrafficRow,
+  EpisodeRankItem,
+  MatrixTodoItem,
+  PlatformFunnelSummary,
+} from "../app-plugins/maitian/analytics.ts";
+
+export interface MaitianEpisodeView {
+  id: string;
+  episode: number | null;
+  name: string;
+  short: string;
+  nick: string;
+  schedule: string | null;
+  createdAt: string;
+  dir: string;
+  dirExists: boolean;
+  covers: string[];
+  durationSec: number;
+  tasks: MaitianEpisodeTaskView[];
+  views: number;
+  interactions: number;
+  logs?: Array<{ id: number; ts: string; episodeId: string; platform: string; action: string; result: string }>;
+  metricsHistory?: Array<{
+    day: string;
+    platform: string;
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    favorites: number | null;
+    shares: number | null;
+    extra?: Record<string, unknown>;
+    collectedAt: string;
+  }>;
+  samplesHistory?: Array<{
+    ts: string;
+    platform: string;
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    favorites: number | null;
+    shares: number | null;
+  }>;
+  cohort72h?: Cohort72hBand;
+  snapshotAt?: string | null;
+  reviews?: EpisodeAgeReview[];
+}
+
+export interface MaitianMatrixAccountCardView {
+  account: MaitianAccountConfigView;
+  profile: {
+    id: string;
+    name: string;
+    serial: number | null;
+    customNo: string;
+    engine: "chromium" | "firefox";
+    running: boolean;
+    debugPort: number | null;
+  } | null;
+  rootPathExists: boolean;
+  warnings: string[];
+  auditWarningCount?: number;
+  xhsDataPermission?: string;
+  platformHealth: MaitianPlatformHealthView[];
+  fans: Omit<AccountFollowerAnalytics, "series" | "dailyNet">;
+  traffic: {
+    totalViews: number;
+    totalInteractions: number;
+    interactionRate: number | null;
+    views7d: number;
+    interactions7d: number;
+    platformViews: Record<string, number>;
+    views7dDaily: Array<{ day: string; views: number; interactions: number }>;
+  };
+  latestEpisode: {
+    id: string;
+    episode: number | null;
+    name: string;
+    short: string;
+    nick: string;
+    schedule: string | null;
+    coverKey?: string;
+    views: number;
+    interactions: number;
+    tasks: MaitianEpisodeTaskView[];
+  } | null;
+  episodeCount: number;
+  publishedCount?: number;
+  failedTaskCount: number;
+  runningTaskCount: number;
+  metricsDay: string;
+  activeJob: MaitianActiveJobView | null;
+}
+
+export interface MaitianMatrixOverview {
+  ok: true;
+  settings: {
+    pluginDir: string;
+    schedulerEnabled: boolean;
+    autoCloseBrowser: boolean;
+    idleCloseBrowserMinutes: number;
+    nightPublishGuard: boolean;
+    staggerMinutes: number;
+  };
+  adapter: {
+    found: boolean;
+    dir: string | null;
+    version: string | null;
+    source: "configured" | "auto" | "extension" | null;
+    adapters: string[];
+    error?: string;
+  };
+  legacyCandidates: string[];
+  kpi: {
+    accountCount: number;
+    enabledAccountCount: number;
+    totalFans: number;
+    todayFans: number | null;
+    weekFans: number | null;
+    weekFansCoverageNote?: string;
+    totalViews: number;
+    totalInteractions: number;
+    interactionRate: number | null;
+    views7d: number;
+    interactions7d: number;
+    warningCount: number;
+    activeJobCount: number;
+    runningBrowserCount?: number;
+    idleBrowserCount?: number;
+  };
+  todoItems: MatrixTodoItem[];
+  platformTotals: Record<string, { views: number; interactions: number; fans: number }>;
+  matrixDaily: Array<{
+    day: string;
+    views: number;
+    interactions: number;
+    fansNet: number;
+    byPlatform: Record<string, number>;
+    byAccount: Record<string, number>;
+  }>;
+  accounts: MaitianMatrixAccountCardView[];
+  recentJobs: MaitianActiveJobView[];
+  now: string;
+}
+
+export interface MaitianAccountOverview {
+  ok: true;
+  account: MaitianAccountConfigView;
+  profile: MaitianMatrixAccountCardView["profile"];
+  rootPathExists: boolean;
+  warnings: string[];
+  auditWarningCount?: number;
+  xhsDataPermission?: string;
+  metricsDay?: string;
+  platformHealth: MaitianPlatformHealthView[];
+  fans: AccountFollowerAnalytics;
+  episodes: MaitianEpisodeView[];
+  feed: Array<{ id: number; ts: string; episodeId: string; platform: string; action: string; result: string }>;
+  activeJob: MaitianActiveJobView | null;
+  recentJobs: MaitianActiveJobView[];
+  now: string;
+}
+
+export async function fetchMaitianMatrix(): Promise<MaitianMatrixOverview> {
+  const path = "/ui/api/plugins/maitian/matrix";
+  const response = await pluginFetch(path, { cache: "no-store" });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Maitian matrix unavailable");
+  return body as MaitianMatrixOverview;
+}
+
+export async function saveMaitianSettings(patch: {
+  pluginDir?: string;
+  schedulerEnabled?: boolean;
+  autoCloseBrowser?: boolean;
+  idleCloseBrowserMinutes?: number;
+  nightPublishGuard?: boolean;
+  staggerMinutes?: number;
+}): Promise<{ settings: MaitianMatrixOverview["settings"]; adapter: MaitianMatrixOverview["adapter"] }> {
+  const path = "/ui/api/plugins/maitian/settings";
+  const response = await pluginFetch(path, {
+    method: "POST",
+    body: JSON.stringify(patch),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Failed to save Maitian settings");
+  return { settings: body.settings, adapter: body.adapter };
+}
+
+export interface MaitianLegacyImportResult {
+  ok: boolean;
+  imported: LegacyImportResultItem[];
+  failures: Array<{ dir: string; error: string }>;
+}
+
+export async function importMaitianLegacy(input: {
+  dirs?: string[];
+  dir?: string;
+  profileId?: string;
+}): Promise<MaitianLegacyImportResult> {
+  const path = "/ui/api/plugins/maitian/import-legacy";
+  const response = await pluginFetch(path, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok) throw new Error(body.error || "Legacy Maitian import failed");
+  return body as MaitianLegacyImportResult;
+}
+
+export async function triggerMaitianMatrixAction(type: "scan"): Promise<{ ok: true; scanned: Array<{ accountId: string; name: string } & MaitianScanResult> }>;
+export async function triggerMaitianMatrixAction(type: "keepalive" | "doctor" | "followers" | "metrics" | "close-idle-browsers"): Promise<{ ok: true; started: MaitianActiveJobView[]; skippedBusy: string[] }>;
+export async function triggerMaitianMatrixAction(type: "scan" | "keepalive" | "doctor" | "followers" | "metrics" | "close-idle-browsers"): Promise<any>;
+export async function triggerMaitianMatrixAction(type: "scan" | "keepalive" | "doctor" | "followers" | "metrics" | "close-idle-browsers"): Promise<any> {
+  const path = "/ui/api/plugins/maitian/matrix/action";
+  const response = await pluginFetch(path, {
+    method: "POST",
+    body: JSON.stringify({ type }),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Matrix batch action failed");
+  return body;
+}
+
+export async function createMaitianAccount(input: Record<string, unknown>): Promise<{ account: MaitianAccountConfigView; scan: MaitianScanResult }> {
+  const path = "/ui/api/plugins/maitian/accounts";
+  const response = await pluginFetch(path, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Failed to create Maitian account");
+  return body as { account: MaitianAccountConfigView; scan: MaitianScanResult };
+}
+
+export async function updateMaitianAccount(
+  accountId: string,
+  patch: Record<string, unknown>,
+): Promise<MaitianAccountConfigView> {
+  const path = `/ui/api/plugins/maitian/accounts/${encodeURIComponent(accountId)}`;
+  const response = await pluginFetch(path, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Failed to update Maitian account");
+  return body.account as MaitianAccountConfigView;
+}
+
+export async function deleteMaitianAccount(accountId: string): Promise<void> {
+  const path = `/ui/api/plugins/maitian/accounts/${encodeURIComponent(accountId)}`;
+  const response = await pluginFetch(path, {
+    method: "DELETE",
+    body: "{}",
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Failed to delete Maitian account");
+}
+
+export class MaitianAccountNotFoundError extends Error {}
+
+export async function fetchMaitianAccountOverview(accountId: string): Promise<MaitianAccountOverview> {
+  const path = `/ui/api/plugins/maitian/accounts/${encodeURIComponent(accountId)}/overview`;
+  const response = await pluginFetch(path, { cache: "no-store" });
+  if (response.status === 404) throw new MaitianAccountNotFoundError("运营账号不存在或已移除");
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Failed to load account overview");
+  return body as MaitianAccountOverview;
+}
+
+export async function fetchMaitianAccountAnalytics(
+  accountId: string,
+  days = 30,
+): Promise<AccountAnalyticsPayload> {
+  const path = `/ui/api/plugins/maitian/accounts/${encodeURIComponent(accountId)}/analytics?days=${encodeURIComponent(String(days))}`;
+  const response = await pluginFetch(path, { cache: "no-store" });
+  if (response.status === 404) throw new MaitianAccountNotFoundError("运营账号不存在或已移除");
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Failed to load account analytics");
+  return body.analytics as AccountAnalyticsPayload;
+}
+
+export async function fetchMaitianEpisodeDetail(
+  accountId: string,
+  episodeId: string,
+): Promise<MaitianEpisodeView> {
+  const path = `/ui/api/plugins/maitian/accounts/${encodeURIComponent(accountId)}/episodes/${encodeURIComponent(episodeId)}`;
+  const response = await pluginFetch(path, { cache: "no-store" });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Failed to load episode detail");
+  return body.episode as MaitianEpisodeView;
+}
+
+export class MaitianActionError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+export async function triggerMaitianAccountAction(accountId: string, payload: { type: "plan"; dir?: never }): Promise<{ ok: true } & MaitianScanResult>;
+export async function triggerMaitianAccountAction(accountId: string, payload: Record<string, unknown>): Promise<any>;
+export async function triggerMaitianAccountAction(
+  accountId: string,
+  payload: Record<string, unknown>,
+): Promise<any> {
+  const path = `/ui/api/plugins/maitian/accounts/${encodeURIComponent(accountId)}/action`;
+  const response = await pluginFetch(path, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new MaitianActionError(body.error || "Action failed", response.status);
+  return body;
+}
+
+export function maitianMediaUrl(
+  accountId: string,
+  params: { episodeId: string; kind?: "cover" | "shot"; key?: string; platform?: string },
+): string {
+  const q = new URLSearchParams({ episodeId: params.episodeId });
+  if (params.kind) q.set("kind", params.kind);
+  if (params.key) q.set("key", params.key);
+  if (params.platform) q.set("platform", params.platform);
+  return `/ui/api/plugins/maitian/accounts/${encodeURIComponent(accountId)}/media?${q.toString()}`;
+}
+
+export async function fetchMaitianMediaBlob(url: string, signal?: AbortSignal): Promise<Blob | null> {
+  const response = await pluginFetch(url, { signal });
+  if (!response.ok) return null;
+  return response.blob();
 }

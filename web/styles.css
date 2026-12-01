@@ -113,6 +113,23 @@
   --warn-line: #f2ddb5;
   --warn-ink: #a3611a;
 
+  /* Maitian official platform identity tokens (light theme). */
+  --pf-channels: #fa9d3b;
+  --pf-channels-soft: rgba(250, 157, 59, 0.16);
+  --pf-channels-ink: #b8680a;
+  --pf-xhs: #ff2442;
+  --pf-xhs-soft: rgba(255, 36, 66, 0.13);
+  --pf-xhs-ink: #c61932;
+  --pf-douyin: #1d1d1f;
+  --pf-douyin-soft: rgba(29, 29, 31, 0.10);
+  --pf-douyin-ink: #1d1d1f;
+  --pf-youtube: #dc2626;
+  --pf-youtube-soft: rgba(220, 38, 38, 0.13);
+  --pf-x: #4b5563;
+  --pf-x-soft: rgba(75, 85, 99, 0.12);
+  --pf-instagram: #d6246e;
+  --pf-instagram-soft: rgba(214, 36, 110, 0.13);
+
   --r-xs: 6px;
   --r-sm: 8px;
   --r-md: 10px;
@@ -1635,6 +1652,23 @@ td.col-tags .chip + .chip { margin-left: 4px; }
   --warn-soft: #2a1f10;
   --warn-line: #543d1c;
   --warn-ink: #f3c07a;
+
+  /* Maitian official platform identity tokens (dark theme — Douyin lifts to crisp ice-cyan). */
+  --pf-channels: #fbb05e;
+  --pf-channels-soft: rgba(251, 176, 94, 0.18);
+  --pf-channels-ink: #fdd09b;
+  --pf-xhs: #ff5a6e;
+  --pf-xhs-soft: rgba(255, 90, 110, 0.18);
+  --pf-xhs-ink: #ff99a6;
+  --pf-douyin: #38bdf8;
+  --pf-douyin-soft: rgba(56, 189, 248, 0.18);
+  --pf-douyin-ink: #7dd3fc;
+  --pf-youtube: #f87171;
+  --pf-youtube-soft: rgba(248, 113, 113, 0.18);
+  --pf-x: #cbd5e1;
+  --pf-x-soft: rgba(203, 213, 225, 0.16);
+  --pf-instagram: #f472b6;
+  --pf-instagram-soft: rgba(244, 114, 182, 0.18);
 
   /* Elevation without drop shadows: a raised control is simply lighter. The
      gradient and border stay close in value — a high-contrast rim made every

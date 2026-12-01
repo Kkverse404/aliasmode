@@ -34,6 +34,9 @@ import { AgentRunner, InProcessToolSession, McpHelperSession, cloudChat, ownMode
 import { handleTrashRequest } from "./trash.ts";
 import { PythonRuntime } from "./python-runtime.ts";
 import { resolvePlaywrightRuntime } from "./playwright-runtime.ts";
+import { BuiltInPluginHost } from "./app-plugins/registry.ts";
+import { BUILTIN_PLUGIN_DEFINITIONS, type MaitianOpsRuntime } from "./app-plugins/maitian/engine.ts";
+import { MAITIAN_PLUGIN_ID } from "./app-plugins/maitian/types.ts";
 
 import { exitTimezoneForEdit, handleUserApi, profileWithEdits, type ProfileRoster } from "./adspower-users.ts";
 import { proxyDisplaySummary, proxyUrl } from "./proxy.ts";
@@ -80,6 +83,8 @@ export interface DashboardServerOptions {
   health?: UiHealthMetadata | null;
   /** Desktop-generated nonce used by the installed agent adapter. */
   agentNonce?: string;
+  /** Desktop-only UI capability nonce (never written to agent-runtime.json); guards /ui/api/{plugins,scripts,agent}. */
+  uiNonce?: string;
 }
 
 type AgentSocketData = {
@@ -286,6 +291,26 @@ export function serveDashboard(opts: DashboardServerOptions) {
   const admission = opts.lifecycleAdmission ?? new LifecycleAdmissionController(opts.lifecycleAdmissionOptions);
   const lifecycle = { admission };
   const agentNonce = opts.agentNonce;
+  const uiCapabilityNonce = opts.uiNonce ?? agentNonce;
+  const plugins = opts.paths
+    ? new BuiltInPluginHost(
+        BUILTIN_PLUGIN_DEFINITIONS,
+        {
+          stateRoot: opts.paths.root,
+          paths: opts.paths,
+          store,
+          launcher,
+          appConfig: opts.appConfig,
+          isSharedMode: () => Boolean(opts.remote || opts.cloudBrowser || opts.appConfig?.read().mode === "cloud"),
+          log,
+        },
+        opts.appConfig,
+      )
+    : undefined;
+  void plugins?.startInstalled().catch((err) => {
+    log(`plugin startup error: ${err instanceof Error ? err.message : String(err)}`);
+  });
+  const activeMaitian = () => plugins?.getActive<MaitianOpsRuntime>(MAITIAN_PLUGIN_ID);
   const agentControlDeps = {
     launcher,
     store,
@@ -293,16 +318,30 @@ export function serveDashboard(opts: DashboardServerOptions) {
     remote: opts.remote,
     cloudBrowser: opts.cloudBrowser,
     cloudConnection: opts.cloudConnection,
+    protectedProfiles: {
+      inspect: (profileId: string) => activeMaitian()?.getProtectedProfileGuard(profileId)
+        ?? { protected: false, accountIds: [], accountNames: [], busy: false, nightGuardActive: false },
+      recordAudit: (profileId: string, action: string, detail: string) => {
+        activeMaitian()?.recordAgentAudit(profileId, action, detail);
+      },
+    },
+    maitian: {
+      call: async (method: string, params: Record<string, unknown>) => {
+        const rt = activeMaitian();
+        if (!rt) throw new Error("麦田多账号运营中心插件未启用或未就绪，请先在插件中心启用");
+        return await rt.agentMaitianCall(method, params);
+      },
+    },
     log,
   };
   const agentHub = agentNonce ? new AgentControlHub(agentControlDeps) : undefined;
-  const library = agentNonce && opts.paths ? new ScriptLibrary(opts.paths.root, runtimeMode === "cloud", opts.cloudConnection, opts.defaultCloudUrl) : undefined;
+  const library = uiCapabilityNonce && opts.paths ? new ScriptLibrary(opts.paths.root, runtimeMode === "cloud", opts.cloudConnection, opts.defaultCloudUrl) : undefined;
   // The desktop app downloads Python for Python scripts; a source checkout uses python3.
   const python = library && resolvePlaywrightRuntime().kind === "packaged"
     ? new PythonRuntime(join(opts.paths!.root, "runtimes"), { log })
     : undefined;
-  const scripts = library && agentNonce ? {
-    library, nonce: agentNonce, python,
+  const scripts = library && uiCapabilityNonce ? {
+    library, nonce: uiCapabilityNonce, python,
     runner: new ScriptSupervisor({
       root: opts.paths!.root, library, launcher, store, admission, python,
       remote: opts.remote, cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, log,
@@ -378,7 +417,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
     fetch: async (req, server) => {
       const reqUrl = new URL(req.url);
       if ((reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
-        || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/"))
+        || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/")
+        || reqUrl.pathname === "/ui/api/plugins" || reqUrl.pathname.startsWith("/ui/api/plugins/"))
         && !isLoopbackAddress(server.requestIP(req)?.address)) {
         return Response.json({ ok: false, error: "loopback access only" }, { status: 403 });
       }
@@ -428,6 +468,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
           health: opts.health,
           scripts,
           agent,
+          plugins,
           runtimeMode,
         });
         if (ui) return ui;
@@ -464,6 +505,6 @@ export function serveDashboard(opts: DashboardServerOptions) {
   void agentHub?.cleanupTemporaryProfiles();
   log(`dashboard + API on http://${hostname}:${server.port}  (UI at /, AliasMode Local API under /api; AdsPower-compatible)`);
   return Object.assign(server, {
-    stopScripts: () => Promise.all([scripts?.runner.shutdown(), agent?.shutdown()]).then(() => {}),
+    stopScripts: () => Promise.all([scripts?.runner.shutdown(), agent?.shutdown(), plugins?.stopAll()]).then(() => {}),
   });
 }

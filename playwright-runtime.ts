@@ -25,6 +25,7 @@ export type PlaywrightWorkerOperation =
   | "label-window"
   | "ensure-cookies"
   | "session-capture"
+  | "session-cookies"
   | "session-restore"
   | "cookie-add"
   | "cookie-harvest"

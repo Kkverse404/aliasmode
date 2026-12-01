@@ -1395,11 +1395,35 @@ export async function chromiumFingerprint(endpoint, script, timeout) {
   }
 }
 
+export async function chromiumSessionCookies(endpoint, timeout) {
+  const cdp = await sessionStep("connect", () => openCdp(endpoint, timeout));
+  try {
+    const { cookies } = await sessionStep("cookies", () => cdp.send("Storage.getCookies"));
+    return cookies.map((cookie) => ({
+      name: cookie.name,
+      value: cookie.value,
+      domain: cookie.domain,
+      path: cookie.path,
+      expires: cookie.expires,
+      httpOnly: cookie.httpOnly,
+      secure: cookie.secure,
+      sameSite: cookie.sameSite ?? "Lax",
+      ...(cookie.partitionKey ? {
+        partitionKey: cookie.partitionKey.topLevelSite,
+        _crHasCrossSiteAncestor: cookie.partitionKey.hasCrossSiteAncestor,
+      } : {}),
+    }));
+  } finally {
+    cdp.close();
+  }
+}
+
 async function operate(chromium, operation, payload) {
   if (operation === "search-provider") return searchProvider(chromium, payload);
   const endpoint = payload.endpoint;
   if (typeof endpoint !== "string" || !/^https?:\/\/|^wss?:\/\//.test(endpoint)) throw typed("invalid_request");
   const timeout = Math.max(1, Math.min(Number(payload.connectTimeoutMs) || 30_000, 120_000));
+  if (operation === "session-cookies") return chromiumSessionCookies(endpoint, timeout);
   if (operation === "page" && payload.kind === "fingerprint") return chromiumFingerprint(endpoint, payload.fingerprintScript, timeout);
   return withBrowser(chromium, endpoint, timeout, operation, async (browser, context) => {
     if (operation === "session-capture") return captureSession(browser, payload);

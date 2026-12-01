@@ -15,6 +15,7 @@ import {
   parseCapturedSessionBundle,
   playwrightTransportAttribution,
   readSessionFromBrowser,
+  readChromiumSessionCookies,
   readSessionWorkerCommand,
   restoreOriginStorage,
   SessionRestoreError,
@@ -30,6 +31,39 @@ import {
 } from "./session.ts";
 
 const PACKAGED_NODE = process.platform === "win32" ? "node.exe" : "node";
+
+test("Chromium cookie capture uses the browser CDP connection without attaching to targets", async () => {
+  const methods: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request, server) {
+      if (server.upgrade(request)) return;
+      return new Response(null, { status: 400 });
+    },
+    websocket: {
+      message(socket, raw) {
+        const request = JSON.parse(String(raw));
+        methods.push(request.method);
+        if (request.method !== "Storage.getCookies") throw new Error(`unexpected command ${request.method}`);
+        socket.send(JSON.stringify({ id: request.id, result: { cookies: [{
+          name: "fixture", value: "value", domain: "example.test", path: "/", expires: -1,
+          httpOnly: true, secure: true,
+          partitionKey: { topLevelSite: "https://example.test", hasCrossSiteAncestor: false },
+        }] } }));
+      },
+    },
+  });
+  try {
+    expect(await readChromiumSessionCookies(`ws://127.0.0.1:${server.port}/devtools/browser/fixture`)).toEqual([{
+      name: "fixture", value: "value", domain: "example.test", path: "/", expires: -1,
+      httpOnly: true, secure: true, sameSite: "Lax", partitionKey: "https://example.test", _crHasCrossSiteAncestor: false,
+    }]);
+    expect(methods).toEqual(["Storage.getCookies"]);
+  } finally {
+    server.stop(true);
+  }
+}, 20_000);
 
 test("playwrightTransportAttribution reads the shared transport counters", () => {
   const key = Symbol.for("aliasmode.playwrightTransportStats");

@@ -973,6 +973,7 @@ export function decodeReadSessionResult(raw: string): ReadSessionResult {
 
 interface ReadSessionSubprocessOptions extends PlaywrightWorkerOptions {
   captureSeed?: SessionCaptureSeed;
+  connectTimeoutMs?: number;
 }
 
 export function readSessionWorkerCommand(
@@ -991,11 +992,20 @@ export async function readSessionInSubprocess(
   const captureSeed = options.captureSeed ?? { origins: [] };
   const bundle = keepUnreadableOrigins(await runPlaywrightWorker<string>("session-capture", {
     endpoint: ws,
-    connectTimeoutMs: 30_000,
+    connectTimeoutMs: options.connectTimeoutMs ?? 30_000,
     captureSeed: workerCaptureSeed(captureSeed),
   }, { ...options, timeoutMs: options.timeoutMs ?? SESSION_SUBPROCESS_TIMEOUT_MS }), captureSeed.saved);
   parseCapturedSessionBundle(bundle);
   return bundle;
+}
+
+/** Read only Chromium's default-context cookies without attaching to page targets. */
+export async function readChromiumSessionCookies(ws: string, options: PlaywrightWorkerOptions = {}): Promise<CookieRecord[]> {
+  const cookies = await runPlaywrightWorker<CookieRecord[]>("session-cookies", {
+    endpoint: ws,
+    connectTimeoutMs: 5_000,
+  }, { ...options, timeoutMs: options.timeoutMs ?? 15_000 });
+  return parseCapturedSessionBundle(JSON.stringify({ cookies, origins: [] })).cookies;
 }
 
 export async function runReadSessionWorker(

@@ -1239,5 +1239,8 @@
   "Cancelled node check. {completed} completed results were saved.": "已取消检测，已完成 {completed} 个节点的结果已自动保存。",
   "Checked {total} nodes: {alive} alive.": "已检测 {total} 个节点，其中 {alive} 个可用。",
   "All selected nodes are failed. Select working or unchecked nodes to assign.": "所选节点均为失效状态，请先勾选可用或未检测节点后再分配。",
-  "Assigned {assigned} profiles ({skipped} skipped, {failed} failed · auto-skipped {dead} dead nodes).": "已分配 {assigned} 个环境（跳过 {skipped} 个，失败 {failed} 个 · 已自动跳过 {dead} 个失效节点）。"
+  "Assigned {assigned} profiles ({skipped} skipped, {failed} failed · auto-skipped {dead} dead nodes).": "已分配 {assigned} 个环境（跳过 {skipped} 个，失败 {failed} 个 · 已自动跳过 {dead} 个失效节点）。",
+  "Ops Center": "运营中心",
+  "Plugins": "插件中心",
+  "Built-in Plugins": "内置插件中心"
 }

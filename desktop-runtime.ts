@@ -69,6 +69,17 @@ export function agentControlNonce(
   return nonce;
 }
 
+export function uiCapabilityNonce(
+  env: Record<string, string | undefined>,
+): string | null {
+  const nonce = env.ALIASMODE_UI_NONCE;
+  if (nonce === undefined) return null;
+  if (!NONCE_RE.test(nonce)) {
+    throw new Error("ALIASMODE_UI_NONCE must be 64 lowercase hexadecimal characters");
+  }
+  return nonce;
+}
+
 export function desktopHealthMetadata(
   env: Record<string, string | undefined>,
   root: string | undefined,

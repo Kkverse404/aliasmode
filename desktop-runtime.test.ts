@@ -9,6 +9,7 @@ import {
   desktopHealthMetadata,
   desktopReadyRecord,
   isDesktopShutdownCommand,
+  uiCapabilityNonce,
 } from "./desktop-runtime.ts";
 
 const NONCE = "ab".repeat(32);
@@ -38,6 +39,14 @@ test("agent control uses a separate validated desktop nonce", () => {
   expect(agentControlNonce({ ALIASMODE_AGENT_NONCE: NONCE })).toBe(NONCE);
   expect(() => agentControlNonce({ ALIASMODE_AGENT_NONCE: "invalid" }))
     .toThrow("ALIASMODE_AGENT_NONCE");
+});
+
+test("desktop UI capability uses a separate validated nonce", () => {
+  expect(uiCapabilityNonce({})).toBeNull();
+  const uiNonce = "cd".repeat(32);
+  expect(uiCapabilityNonce({ ALIASMODE_UI_NONCE: uiNonce })).toBe(uiNonce);
+  expect(() => uiCapabilityNonce({ ALIASMODE_UI_NONCE: "short" }))
+    .toThrow("ALIASMODE_UI_NONCE");
 });
 
 test("desktop readiness is emitted only for a valid owned port and pid", () => {

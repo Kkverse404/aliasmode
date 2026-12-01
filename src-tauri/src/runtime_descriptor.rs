@@ -31,6 +31,8 @@ pub struct RuntimeDescriptor {
 pub struct RuntimeDescriptorState {
     path: PathBuf,
     base: RuntimeDescriptor,
+    /// Desktop UI capability token; kept strictly in memory and never written to agent-runtime.json.
+    ui_nonce: String,
     active: AtomicBool,
     write_lock: Mutex<()>,
 }
@@ -40,11 +42,15 @@ impl RuntimeDescriptorState {
         data_dir: &Path,
         generation: String,
         nonce: String,
+        ui_nonce: String,
         port: u16,
         sidecar_pid: u32,
     ) -> Result<Self, String> {
-        if !valid_nonce(&generation) || !valid_nonce(&nonce) {
+        if !valid_nonce(&generation) || !valid_nonce(&nonce) || !valid_nonce(&ui_nonce) {
             return Err("runtime descriptor nonce is invalid".to_owned());
+        }
+        if ui_nonce == nonce {
+            return Err("desktop UI nonce must differ from agent nonce".to_owned());
         }
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -64,6 +70,7 @@ impl RuntimeDescriptorState {
                 readiness: String::new(),
                 created_at,
             },
+            ui_nonce,
             active: AtomicBool::new(false),
             write_lock: Mutex::new(()),
         })
@@ -128,7 +135,7 @@ pub fn script_capability(
     state: tauri::State<'_, RuntimeDescriptorState>,
 ) -> Result<String, String> {
     crate::credentials::authorize(&window, &origin)?;
-    Ok(state.base.nonce.clone())
+    Ok(state.ui_nonce.clone())
 }
 
 #[tauri::command]
@@ -234,15 +241,23 @@ mod tests {
     #[test]
     fn descriptor_publish_is_replaceable_and_generation_scoped() {
         let dir = tempfile::tempdir().unwrap();
-        let first =
-            RuntimeDescriptorState::new(dir.path(), "a".repeat(64), "c".repeat(64), 50400, 222)
-                .unwrap();
+        let ui_nonce = "f".repeat(64);
+        let first = RuntimeDescriptorState::new(
+            dir.path(),
+            "a".repeat(64),
+            "c".repeat(64),
+            ui_nonce.clone(),
+            50400,
+            222,
+        )
+        .unwrap();
         assert!(first.publish("local").is_err());
         first.activate();
         first.publish("local").unwrap();
         let path = dir.path().join("agent-runtime.json");
-        let local: RuntimeDescriptor =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(&ui_nonce), "ui_nonce must never leak into agent-runtime.json");
+        let local: RuntimeDescriptor = serde_json::from_str(&raw).unwrap();
         assert_eq!(local.protocol, RUNTIME_PROTOCOL);
         assert_eq!(local.readiness, "local");
         assert_eq!(local.sidecar_pid, 222);
@@ -252,9 +267,15 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(updated.readiness, "cloud_authenticated");
 
-        let replacement =
-            RuntimeDescriptorState::new(dir.path(), "b".repeat(64), "d".repeat(64), 50401, 333)
-                .unwrap();
+        let replacement = RuntimeDescriptorState::new(
+            dir.path(),
+            "b".repeat(64),
+            "d".repeat(64),
+            "1".repeat(64),
+            50401,
+            333,
+        )
+        .unwrap();
         replacement.activate();
         replacement.publish("sign_in_required").unwrap();
         first.remove_owned().unwrap();
@@ -264,11 +285,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_same_ui_and_agent_nonce() {
+        let dir = tempfile::tempdir().unwrap();
+        let same = "c".repeat(64);
+        assert!(
+            RuntimeDescriptorState::new(dir.path(), "a".repeat(64), same.clone(), same, 50400, 222)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn rejects_an_unknown_readiness_state() {
         let dir = tempfile::tempdir().unwrap();
-        let state =
-            RuntimeDescriptorState::new(dir.path(), "c".repeat(64), "e".repeat(64), 50400, 222)
-                .unwrap();
+        let state = RuntimeDescriptorState::new(
+            dir.path(),
+            "c".repeat(64),
+            "e".repeat(64),
+            "0".repeat(64),
+            50400,
+            222,
+        )
+        .unwrap();
         state.activate();
         assert!(state.publish("starting").is_err());
         assert!(!dir.path().join("agent-runtime.json").exists());

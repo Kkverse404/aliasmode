@@ -663,6 +663,7 @@ pub fn run() {
             }
             let nonce = hex::encode(random::<[u8; 32]>());
             let agent_nonce = hex::encode(random::<[u8; 32]>());
+            let ui_nonce = hex::encode(random::<[u8; 32]>());
             let handle = app.handle().clone();
             let (sidecar, port) = tauri::async_runtime::block_on(sidecar::launch_and_verify(
                 &handle,
@@ -671,6 +672,7 @@ pub fn run() {
                 &playwright_runtime,
                 &nonce,
                 &agent_nonce,
+                &ui_nonce,
                 background,
             ))
             .map_err(boxed)?;
@@ -683,6 +685,7 @@ pub fn run() {
                 &data_dir,
                 nonce,
                 agent_nonce,
+                ui_nonce,
                 port,
                 sidecar.pid(),
             )

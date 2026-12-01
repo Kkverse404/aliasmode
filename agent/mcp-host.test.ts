@@ -420,3 +420,167 @@ test("browser actions require one selected profile", async () => {
   await client.close();
   await host.close();
 });
+
+test("external MCP hides and blocks browser_run_code, truncates 40K+ outputs, and supports maitian tool tier", async () => {
+  class ExtendedRuntime extends FakeRuntime {
+    override async call(method: string, params: Record<string, unknown> = {}) {
+      if (method === "profiles.list") {
+        // Large workspace (>40K chars) must preserve tail profile IDs intact without truncation
+        return {
+          profiles: Array.from({ length: 450 }, (_, i) => ({
+            id: `prof-${String(i).padStart(4, "0")}`,
+            name: `Workspace Profile Number ${i} — ${"long-description-".repeat(3)}`,
+            group: "default",
+            running: false,
+          })),
+        };
+      }
+      if (method.startsWith("maitian.")) {
+        this.calls.push({ method, params: structuredClone(params) });
+        return { ok: true, method, huge: "x".repeat(45_000) };
+      }
+      return super.call(method, params);
+    }
+  }
+  class ExtendedPlaywright extends FakePlaywright {
+    constructor() {
+      super();
+      this.tools = [
+        ...this.tools,
+        { name: "browser_run_code", description: "run arbitrary code", inputSchema: { type: "object", properties: {} }, annotations: { title: "run", readOnlyHint: false, destructiveHint: true, openWorldHint: true } },
+        { name: "browser_install", description: "install", inputSchema: { type: "object", properties: {} }, annotations: { title: "install", readOnlyHint: false, destructiveHint: true, openWorldHint: true } },
+      ];
+    }
+    override async callTool(name: string) {
+      this.events.push(`call:${name}`);
+      return { content: [{ type: "text", text: "A".repeat(45_000) }] };
+    }
+  }
+
+  // 1. Full profile blocks browser_run_code / browser_install AND truncates oversized Playwright output at 40K
+  const rtFull = new ExtendedRuntime();
+  const pwFull = new ExtendedPlaywright();
+  const hostFull = await createAliasModeMcp({ discovered: { client: rtFull }, playwright: pwFull, profile: "full" });
+  const clientFull = new Client({ name: "test-full", version: "1" }, { capabilities: {} });
+  const [st1, ct1] = InMemoryTransport.createLinkedPair();
+  await Promise.all([hostFull.server.connect(st1), clientFull.connect(ct1)]);
+
+  const fullTools = (await clientFull.listTools()).tools.map((t) => t.name);
+  expect(fullTools).not.toContain("browser_run_code");
+  expect(fullTools).not.toContain("browser_install");
+  expect(fullTools).toContain("maitian_matrix_overview");
+  expect(fullTools).toContain("maitian_fill_draft");
+  expect(fullTools).toContain("aliasmode_profile_delete");
+
+  await clientFull.callTool({ name: "aliasmode_browser_open", arguments: { profileId: "profile1" } });
+  const blockedRunCode = await clientFull.callTool({ name: "browser_run_code", arguments: { code: "process.exit(1)" } });
+  expect(blockedRunCode.isError).toBe(true);
+  expect(pwFull.events).not.toContain("call:browser_run_code");
+
+  const hugeSnap = await clientFull.callTool({ name: "browser_snapshot", arguments: {} });
+  const snapText = String((hugeSnap.content as Array<{ text?: string }>)[0]?.text ?? "");
+  expect(snapText.length).toBeLessThan(41_000);
+  expect(snapText).toContain("[Output truncated at 40000 chars]");
+
+  // Large aliasmode_profiles_list (>40K) preserves tail profiles intact so browser selection never breaks
+  const largeList = await clientFull.callTool({ name: "aliasmode_profiles_list", arguments: {} });
+  expect(largeList.isError).not.toBe(true);
+  const parsedList = JSON.parse(String((largeList.content as Array<{ text?: string }>)[0]?.text ?? ""));
+  expect(parsedList.profiles).toHaveLength(450);
+  expect(parsedList.profiles[449].id).toBe("prof-0449");
+
+  await clientFull.close();
+  await hostFull.close();
+
+  // 2. Maitian slim profile exposes all 8 maitian_* tools + minimal browser inspection tools, hiding destructive profile tools
+  const rtSlim = new ExtendedRuntime();
+  const hostSlim = await createAliasModeMcp({ discovered: { client: rtSlim }, playwright: new ExtendedPlaywright(), profile: "maitian" });
+  const clientSlim = new Client({ name: "test-slim", version: "1" }, { capabilities: {} });
+  const [st2, ct2] = InMemoryTransport.createLinkedPair();
+  await Promise.all([hostSlim.server.connect(st2), clientSlim.connect(ct2)]);
+
+  const slimTools = (await clientSlim.listTools()).tools.map((t) => t.name);
+  for (const name of [
+    "maitian_matrix_overview",
+    "maitian_account_analytics",
+    "maitian_episode_detail",
+    "maitian_scan_episodes",
+    "maitian_collect",
+    "maitian_sync_episode",
+    "maitian_cleanup_browsers",
+    "maitian_fill_draft",
+  ]) {
+    expect(slimTools).toContain(name);
+  }
+  expect(slimTools).not.toContain("aliasmode_profile_delete");
+  expect(slimTools).not.toContain("aliasmode_profile_create");
+
+  const rejectedDelete = await clientSlim.callTool({ name: "aliasmode_profile_delete", arguments: { profileId: "p1" } });
+  expect(rejectedDelete.isError).toBe(true);
+
+  const overview = await clientSlim.callTool({ name: "maitian_matrix_overview", arguments: {} });
+  expect(overview.isError).not.toBe(true);
+  expect(rtSlim.calls.some((c) => c.method === "maitian.matrix")).toBe(true);
+  const overviewText = String((overview.content as Array<{ text?: string }>)[0]?.text ?? "");
+  expect(overviewText).toContain("[Output truncated at 40000 chars]");
+  expect(JSON.parse(overviewText)).toMatchObject({ truncated: true });
+  expect(overview.structuredContent).toMatchObject({ truncated: true });
+
+  await clientSlim.close();
+  await hostSlim.close();
+});
+
+test("MCP host re-checks protected Maitian profile busy state on attach and before page actions even when protection starts mid-session", async () => {
+  let becameProtectedAndBusy = false;
+  class DynamicProtectedRuntime extends FakeRuntime {
+    override async call(method: string, params: Record<string, unknown> = {}) {
+      if (method === "browser.open") {
+        // Initially NOT yet bound to Maitian when opened!
+        return {
+          profileId: params.profileId,
+          ws: "ws://127.0.0.1:9333/devtools/browser/dynamic",
+          port: 9333,
+          headless: false,
+          alreadyOpen: false,
+          ownedByConnection: true,
+        };
+      }
+      if (method === "browser.status") {
+        if (params.forAttach && becameProtectedAndBusy) throw new Error("麦田运营中心正在该环境执行「自动发布」，已避让以防冲突");
+        return {
+          profileId: params.profileId,
+          running: true,
+          ...(becameProtectedAndBusy ? { protectedByMaitian: true, busy: true } : { ws: "ws://127.0.0.1:9333/devtools/browser/dynamic", port: 9333 }),
+          headless: false,
+        };
+      }
+      return super.call(method, params);
+    }
+  }
+
+  const runtime = new DynamicProtectedRuntime();
+  const pw = new FakePlaywright();
+  const host = await createAliasModeMcp({ discovered: { client: runtime }, playwright: pw, profile: "maitian" });
+  const client = new Client({ name: "test-protected", version: "1" }, { capabilities: {} });
+  const [st, ct] = InMemoryTransport.createLinkedPair();
+  await Promise.all([host.server.connect(st), client.connect(ct)]);
+
+  // 1. Open unprotected profile and snapshot succeeds
+  expect((await client.callTool({ name: "aliasmode_browser_open", arguments: { profileId: "prof-ops" } })).isError).not.toBe(true);
+  expect((await client.callTool({ name: "browser_snapshot", arguments: {} })).isError).not.toBe(true);
+
+  // 2. Profile gets bound to Maitian & enters busy mode mid-session -> next page action detaches & blocks BEFORE calling Playwright!
+  becameProtectedAndBusy = true;
+  const blockedSnap = await client.callTool({ name: "browser_snapshot", arguments: {} });
+  expect(blockedSnap.isError).toBe(true);
+  expect(String((blockedSnap.content as Array<{ text?: string }>)[0]?.text ?? "")).toContain("已避让以防冲突");
+  expect(pw.events.filter((e) => e === "call:browser_snapshot")).toHaveLength(1);
+  expect(pw.events).toContain("detach");
+
+  // 3. Re-selecting via aliasmode_browser_select while busy is also blocked
+  const blockedSelect = await client.callTool({ name: "aliasmode_browser_select", arguments: { profileId: "prof-ops" } });
+  expect(blockedSelect.isError).toBe(true);
+
+  await client.close();
+  await host.close();
+});

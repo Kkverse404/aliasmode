@@ -12,10 +12,57 @@ import { PlaywrightToolProxy } from "./playwright-proxy.mjs";
 
 const VERSION = process.env.ALIASMODE_APP_VERSION || "0.1.0-beta.32";
 const EMPTY_SCHEMA = { type: "object", properties: {}, additionalProperties: false };
-const FIREFOX_FILTERED_TOOLS = new Set(["browser_close", "browser_install", "browser_pdf_save"]);
+const FIREFOX_FILTERED_TOOLS = new Set(["browser_close", "browser_install", "browser_pdf_save", "browser_run_code"]);
+/** Align external MCP safety with the built-in AgentRunner: block host-VM code execution & binary installs. */
+const BLOCKED_EXTERNAL_BROWSER_TOOLS = new Set(["browser_run_code", "browser_install"]);
+const TOOL_RESULT_MAX_CHARS = 40_000;
+const MAITIAN_PROFILE_BROWSER_TOOL_NAMES = new Set([
+  "aliasmode_profiles_list",
+  "aliasmode_browser_open",
+  "aliasmode_browser_select",
+  "aliasmode_browser_status",
+  "aliasmode_browser_close",
+  "browser_close",
+]);
 
 function firefoxTools(tools) {
   return tools.filter((tool) => !FIREFOX_FILTERED_TOOLS.has(tool.name) && !/pdf/i.test(tool.name));
+}
+
+function safePlaywrightTools(tools) {
+  return tools.filter((tool) => !BLOCKED_EXTERNAL_BROWSER_TOOLS.has(tool.name));
+}
+
+function truncateToolOutput(result) {
+  if (!result || !Array.isArray(result.content)) return result;
+  let changed = false;
+  const notice = `[Output truncated at ${TOOL_RESULT_MAX_CHARS} chars]`;
+  const content = result.content.map((item) => {
+    if (item && item.type === "text" && typeof item.text === "string" && item.text.length > TOOL_RESULT_MAX_CHARS) {
+      changed = true;
+      return {
+        ...item,
+        text: `${item.text.slice(0, TOOL_RESULT_MAX_CHARS)}\n${notice}`,
+      };
+    }
+    return item;
+  });
+  let structuredContent = result.structuredContent;
+  if (structuredContent !== undefined) {
+    const sJson = JSON.stringify(structuredContent);
+    if (sJson.length > TOOL_RESULT_MAX_CHARS) {
+      changed = true;
+      structuredContent = {
+        truncated: true,
+        notice,
+        originalChars: sJson.length,
+        preview: sJson.slice(0, Math.max(0, TOOL_RESULT_MAX_CHARS - 256)),
+      };
+    }
+  }
+  return changed
+    ? { ...result, content, ...(result.structuredContent !== undefined ? { structuredContent } : {}) }
+    : result;
 }
 
 function safeBrowserResult(value) {
@@ -255,9 +302,142 @@ const ALIAS_TOOLS = [
   },
 ];
 
-function toolResult(value) {
+const MAITIAN_TOOLS = [
+  {
+    name: "maitian_matrix_overview",
+    description: "Read-only local query (<5ms, zero browser popup): get Maitian multi-account KPIs, follower totals, 7-day views, platform login health, audit/limit warnings, and actionable todo items.",
+    annotations: toolAnnotations("Maitian matrix overview", { readOnly: true }),
+    inputSchema: EMPTY_SCHEMA,
+  },
+  {
+    name: "maitian_account_analytics",
+    description: "Read-only local query (<5ms, zero browser popup): get one Maitian account's fans, daily traffic trend, same-age episode ranking, per-platform quality funnel (CTR/bounce/completion), and plain-Chinese insights.",
+    annotations: toolAnnotations("Maitian account analytics", { readOnly: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        accountId: { type: "string", description: "Account ID or name (optional when only one account exists)" },
+        days: { type: "integer", minimum: 7, maximum: 180, default: 30 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "maitian_episode_detail",
+    description: "Read-only local query (<5ms, zero browser popup): inspect one episode's per-platform status, audit rejection/limit reasons, 1/3/7-day cohort reviews, 72h sample curve, and copy snapshot.",
+    annotations: toolAnnotations("Maitian episode detail", { readOnly: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        accountId: { type: "string", description: "Account ID or name" },
+        episodeId: { type: "string", minLength: 1 },
+      },
+      required: ["episodeId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "maitian_scan_episodes",
+    description: "Scan local Maitian project directories for new or updated episodes and register them into the plan. Audit-logged.",
+    annotations: toolAnnotations("Scan Maitian episodes"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        accountId: { type: "string", description: "Optional account ID or name; omit to scan all enabled accounts" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "maitian_collect",
+    description: "Trigger guarded Maitian data collection (metrics, followers, or daily) for an account. Enforces night guard, busy lock, and audit logging.",
+    annotations: toolAnnotations("Collect Maitian metrics or followers", { openWorld: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        accountId: { type: "string" },
+        kind: { type: "string", enum: ["metrics", "followers", "daily"], default: "metrics" },
+        episodeId: { type: "string" },
+        platforms: { type: "array", items: { type: "string", enum: ["douyin", "xhs", "channels"] } },
+        wait: { type: "boolean", default: false },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "maitian_sync_episode",
+    description: "Reconcile real platform publish status, audit state, and published URLs for one episode. Enforces night guard, busy lock, and audit logging.",
+    annotations: toolAnnotations("Sync Maitian episode status", { openWorld: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        accountId: { type: "string" },
+        episodeId: { type: "string", minLength: 1 },
+        platforms: { type: "array", items: { type: "string", enum: ["douyin", "xhs", "channels"] } },
+        wait: { type: "boolean", default: false },
+      },
+      required: ["episodeId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "maitian_cleanup_browsers",
+    description: "Safely close idle Maitian browsers (mode='idle') or clean stray tabs on one account (mode='tabs') without touching active tasks. Audit-logged.",
+    annotations: toolAnnotations("Cleanup Maitian browsers or tabs"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["idle", "tabs"], default: "idle" },
+        accountId: { type: "string", description: "Required when mode='tabs'" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "maitian_fill_draft",
+    description: "Fill video, cover, title, and tags into platform creator pages WITHOUT clicking publish (forces fillOnly/manual draft pause on all target platforms for human confirmation). Blocked during night guard hours and audit-logged.",
+    annotations: toolAnnotations("Fill Maitian draft without publishing", { destructive: true, openWorld: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        accountId: { type: "string" },
+        episodeId: { type: "string", minLength: 1 },
+        platforms: { type: "array", items: { type: "string", enum: ["douyin", "xhs", "channels"] } },
+        wait: { type: "boolean", default: false },
+      },
+      required: ["episodeId"],
+      additionalProperties: false,
+    },
+  },
+];
+
+const MAITIAN_TOOL_TO_RPC = {
+  maitian_matrix_overview: "maitian.matrix",
+  maitian_account_analytics: "maitian.account",
+  maitian_episode_detail: "maitian.episode",
+  maitian_scan_episodes: "maitian.scan",
+  maitian_collect: "maitian.collect",
+  maitian_sync_episode: "maitian.sync",
+  maitian_cleanup_browsers: "maitian.cleanup_browsers",
+  maitian_fill_draft: "maitian.fill_draft",
+};
+
+function toolResult(value, options = {}) {
+  const json = JSON.stringify(value);
+  if (options.truncate === true && json.length > TOOL_RESULT_MAX_CHARS) {
+    const truncatedPayload = {
+      truncated: true,
+      notice: `[Output truncated at ${TOOL_RESULT_MAX_CHARS} chars]`,
+      originalChars: json.length,
+      preview: json.slice(0, Math.max(0, TOOL_RESULT_MAX_CHARS - 256)),
+    };
+    return {
+      content: [{ type: "text", text: JSON.stringify(truncatedPayload) }],
+      structuredContent: truncatedPayload,
+    };
+  }
   return {
-    content: [{ type: "text", text: JSON.stringify(value) }],
+    content: [{ type: "text", text: json }],
     structuredContent: value,
   };
 }
@@ -280,6 +460,9 @@ function profileInput(args) {
 }
 
 export async function createAliasModeMcp(options = {}) {
+  const profileMode = options.profile === "maitian" || process.env.ALIASMODE_MCP_PROFILE === "maitian"
+    ? "maitian"
+    : "full";
   const playwright = options.playwright ?? new PlaywrightToolProxy(VERSION);
   await playwright.initialize();
   const discovered = options.discovered ?? await discoverRuntime(options.runtime);
@@ -294,10 +477,15 @@ export async function createAliasModeMcp(options = {}) {
   const ownedProfileIds = new Set();
   let closing;
 
-  const selectedTools = () => selectedEngine === "firefox" ? selectedFirefoxTools : playwright.listTools();
+  const baseAliasTools = profileMode === "maitian"
+    ? ALIAS_TOOLS.filter((tool) => MAITIAN_PROFILE_BROWSER_TOOL_NAMES.has(tool.name))
+    : ALIAS_TOOLS;
+  const selectedTools = () => selectedEngine === "firefox"
+    ? selectedFirefoxTools
+    : safePlaywrightTools(playwright.listTools());
 
   const selectBrowser = async (profileId, knownStatus) => {
-    const status = knownStatus ?? await runtime.call("browser.status", { profileId });
+    const status = knownStatus ?? await runtime.call("browser.status", { profileId, forAttach: true });
     if (!status.running) throw new Error("open this AliasMode profile before selecting it");
     const wasChromium = selectedEngine === "chromium";
     selectedProfileId = undefined;
@@ -319,7 +507,8 @@ export async function createAliasModeMcp(options = {}) {
       profileId,
       selected: true,
       running: true,
-      port: status.port,
+      ...(status.protectedByMaitian || status.port === undefined ? {} : { port: status.port }),
+      ...(status.protectedByMaitian ? { protectedByMaitian: true } : {}),
       headless: status.headless,
     };
   };
@@ -352,13 +541,23 @@ export async function createAliasModeMcp(options = {}) {
   };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [...ALIAS_TOOLS, ...selectedTools()],
+    tools: [
+      ...baseAliasTools,
+      ...MAITIAN_TOOLS,
+      ...(profileMode === "maitian" && !selectedProfileId ? [] : selectedTools()),
+    ],
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const name = request.params.name;
     const args = request.params.arguments ?? {};
     try {
+      if (Object.hasOwn(MAITIAN_TOOL_TO_RPC, name)) {
+        return toolResult(await runtime.call(MAITIAN_TOOL_TO_RPC[name], args), { truncate: true });
+      }
+      if (profileMode === "maitian" && ALIAS_TOOLS.some((tool) => tool.name === name) && !MAITIAN_PROFILE_BROWSER_TOOL_NAMES.has(name)) {
+        throw new Error(`tool ${name} is disabled in maitian MCP profile; use full profile for profile administration`);
+      }
       if (name === "aliasmode_profiles_list") {
         return toolResult(await runtime.call("profiles.list"));
       }
@@ -385,6 +584,7 @@ export async function createAliasModeMcp(options = {}) {
           try {
             await selectBrowser(args.profileId, {
               running: true,
+              protectedByMaitian: opened.protectedByMaitian === true,
               ...(opened.engine === "firefox"
                 ? { engine: "firefox", capabilities: opened.capabilities, headless: opened.headless }
                 : { ws: opened.ws, port: opened.port, headless: opened.headless }),
@@ -402,7 +602,10 @@ export async function createAliasModeMcp(options = {}) {
           profileId: opened.profileId,
           ...(opened.engine === "firefox"
             ? { engine: "firefox", capabilities: opened.capabilities }
-            : { port: opened.port }),
+            : opened.protectedByMaitian || opened.port === undefined
+              ? {}
+              : { port: opened.port }),
+          ...(opened.protectedByMaitian ? { protectedByMaitian: true } : {}),
           headless: opened.headless,
           alreadyOpen: opened.alreadyOpen,
           selected: args.select !== false,
@@ -422,17 +625,30 @@ export async function createAliasModeMcp(options = {}) {
         return toolResult(await closeBrowser(args.profileId));
       }
       if (!selectedProfileId) throw new Error("select an open AliasMode browser first");
-      if (!selectedTools().some((tool) => tool.name === name)) {
+      if (BLOCKED_EXTERNAL_BROWSER_TOOLS.has(name) || !selectedTools().some((tool) => tool.name === name)) {
         throw new Error(`unknown AliasMode tool: ${name}`);
       }
       if (selectedEngine === "firefox") {
-        return await runtime.call("firefox.tools.call", {
+        return truncateToolOutput(await runtime.call("firefox.tools.call", {
           profileId: selectedProfileId,
           name,
           arguments: args,
-        });
+        }));
       }
-      return await playwright.callTool(name, args);
+      // Unconditionally verify runtime guard before EVERY Chromium page call,
+      // so a profile bound to Maitian after attachment cannot bypass busy/night guards.
+      try {
+        const check = await runtime.call("browser.status", { profileId: selectedProfileId, forAttach: true });
+        if (!check.running || !check.ws) {
+          throw new Error("浏览器已关闭或进入保护状态，已断开页面操作");
+        }
+      } catch (guardError) {
+        await playwright.detach().catch(() => {});
+        selectedProfileId = undefined;
+        selectedEngine = undefined;
+        throw guardError;
+      }
+      return truncateToolOutput(await playwright.callTool(name, args));
     } catch (error) {
       return errorResult(error);
     }
@@ -464,7 +680,7 @@ export function sanitizeEnvironment(env = process.env) {
   const allowed = new Set([
     "APPDATA", "HOME", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATH",
     "ALIASMODE_APP_VERSION", "ALIASMODE_DESKTOP_EXE", "ALIASMODE_MCP_DIAGNOSTICS",
-    "ALIASMODE_RUNTIME_DESCRIPTOR",
+    "ALIASMODE_MCP_PROFILE", "ALIASMODE_RUNTIME_DESCRIPTOR",
     "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE",
     // Linux: the app that the host may start needs the desktop session, and the data folder.
     "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
@@ -476,6 +692,9 @@ export function sanitizeEnvironment(env = process.env) {
 
 async function main() {
   sanitizeEnvironment();
+  const profileArgIdx = process.argv.indexOf("--profile");
+  const cliProfile = profileArgIdx >= 0 ? process.argv[profileArgIdx + 1] : undefined;
+  const profile = cliProfile === "maitian" || process.env.ALIASMODE_MCP_PROFILE === "maitian" ? "maitian" : "full";
   const desktopExecutable = join(
     dirname(fileURLToPath(import.meta.url)),
     "..",
@@ -484,7 +703,7 @@ async function main() {
     ...(process.platform === "darwin" ? ["..", "MacOS", "aliasmode"]
       : process.platform === "linux" ? ["..", "..", "bin", "aliasmode"] : ["AliasMode.exe"]),
   );
-  const host = await createAliasModeMcp({ runtime: { desktopExecutable } });
+  const host = await createAliasModeMcp({ runtime: { desktopExecutable }, profile });
   let shuttingDown = false;
   const shutdown = (event = "signal") => {
     if (shuttingDown) return;
