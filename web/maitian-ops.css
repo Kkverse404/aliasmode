@@ -336,12 +336,26 @@
   color: var(--warn-ink);
 }
 
+.ops-state-pill.audit-acked {
+  background: var(--surface-sunken);
+  border-color: var(--line);
+  color: var(--muted);
+}
+
 .ops-audit-box {
   padding: 7px 10px;
   border-radius: var(--r-sm);
   font-size: 12px;
   line-height: 1.45;
   border: 1px solid var(--line);
+}
+
+.ops-audit-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
 }
 
 .ops-audit-box.rejected {
@@ -354,6 +368,12 @@
   background: var(--warn-soft);
   border-color: var(--warn-line);
   color: var(--warn-ink);
+}
+
+.ops-audit-box.acked {
+  background: var(--surface-sunken);
+  border-color: var(--line);
+  color: var(--muted);
 }
 
 .ops-funnel-tags {
@@ -863,6 +883,44 @@
 .mt-todo-btn.danger { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-ink); }
 .mt-todo-btn.warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn-ink); }
 .mt-todo-btn.accent { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-ink); }
+.mt-todo-group {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  transition: transform 100ms var(--ease);
+}
+.mt-todo-group:hover { transform: translateY(-1px); }
+.mt-todo-group.danger { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-ink); }
+.mt-todo-group.warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn-ink); }
+.mt-todo-group-main,
+.mt-todo-group-dismiss {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  padding: 3px 10px;
+  line-height: 1.35;
+}
+.mt-todo-group-dismiss {
+  padding: 3px 9px;
+  border-left: 1px solid currentColor;
+  border-left-color: color-mix(in srgb, currentColor 24%, transparent);
+  opacity: 0.82;
+}
+.mt-todo-group-main:hover,
+.mt-todo-group-dismiss:hover {
+  background: color-mix(in srgb, currentColor 11%, transparent);
+  opacity: 1;
+}
+.mt-todo-group-dismiss:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 
 /* Matrix 5-Card KPI Strip & Dual Visual Row */
 .mt-kpi-5 {

@@ -4444,3 +4444,171 @@ test("Protected CDP proxy guard: hides raw CDP endpoint and severs an already-op
     await f.close();
   }
 });
+
+test("Audit alert ack/unack guard: strict scope & fingerprint checks reject stale/malformed acks, single & bulk dismiss clears Today Action Strip while preserving history, restores cleanly, and clears ack on A->B->A recurrence", async () => {
+  const f = opsFixture();
+  try {
+    const a = f.account({ name: "告警归档测试号", platforms: ["douyin", "xhs", "channels"] });
+    const dir1 = f.writeProject(a, "ep-ack-1", { episode: 1, name: "旧作1", platforms: { douyin: { title: "旧作1" }, xhs: { title: "旧作1" } } });
+    const dir2 = f.writeProject(a, "ep-ack-2", { episode: 2, name: "旧作2", platforms: { douyin: { title: "旧作2" }, xhs: { title: "旧作2" } } });
+    f.runtime.registerPlannedDir(a, dir1);
+    f.runtime.registerPlannedDir(a, dir2);
+
+    f.runtime.store.setTask(a.id, "ep-ack-1", "xhs", "published", "已发布", { publishedAt: "2026-11-25T10:00:00.000Z" });
+    f.runtime.store.setTask(a.id, "ep-ack-1", "douyin", "published", "已发布", { publishedAt: "2026-11-25T10:00:00.000Z" });
+    f.runtime.store.setTask(a.id, "ep-ack-2", "xhs", "published", "已发布", { publishedAt: "2026-11-26T10:00:00.000Z" });
+    f.runtime.store.setTaskAudit(a.id, "ep-ack-1", "xhs", "rejected", "疑似托管运营");
+    f.runtime.store.setTaskAudit(a.id, "ep-ack-1", "douyin", "limited", "流量减少：建议优化标题");
+    f.runtime.store.setTaskAudit(a.id, "ep-ack-2", "xhs", "rejected", "站外导流提示");
+
+    // 0. Baseline: Matrix todoItems & account warnings show 2 rejected + 1 limited with fingerprints
+    const m0 = await (await f.request("/matrix", "GET")).json() as any;
+    const rejTodo0 = m0.todoItems.find((t: any) => t.kind === "audit_rejected");
+    const limTodo0 = m0.todoItems.find((t: any) => t.kind === "audit_limited");
+    expect(rejTodo0?.count).toBe(2);
+    expect(limTodo0?.count).toBe(1);
+    expect(rejTodo0?.auditFingerprint).toMatch(/^[a-f0-9]{16}$/);
+    const a0 = await (await f.request(`/accounts/${a.id}/overview`, "GET")).json() as any;
+    expect(a0.auditWarningCount).toBe(3);
+    expect(a0.ackedAuditCount).toBe(0);
+    expect(a0.auditFingerprint).toMatch(/^[a-f0-9]{16}$/);
+
+    // 1. Blocker 2 guard: blank episodeId/platform or omitted scope MUST fail with 400 and NEVER bulk-ack!
+    const badBlank = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "ack-audit",
+      episodeId: "   ",
+      platform: "  ",
+      expectedFingerprint: a0.auditFingerprint,
+    });
+    expect(badBlank.status).toBe(400);
+    const badMixed = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "ack-audit",
+      scope: "account",
+      episodeId: "",
+      auditStatus: "all",
+      expectedFingerprint: a0.auditFingerprint,
+    });
+    expect(badMixed.status).toBe(400);
+    expect((await (await f.request(`/accounts/${a.id}/overview`, "GET")).json() as any).auditWarningCount).toBe(3);
+
+    // 2. Blocker 1 guard: single-task ack with stale expectedFingerprint (after status escalates limited -> rejected) MUST return 409!
+    const ep1Before = await (await f.request(`/accounts/${a.id}/episodes/ep-ack-1`, "GET")).json() as any;
+    const dyOldFp = ep1Before.episode.tasks.find((t: any) => t.platform === "douyin").auditFingerprint;
+    expect(dyOldFp).toMatch(/^[a-f0-9]{16}$/);
+    // Simulate background sync escalating douyin to rejected before user clicks old modal's 已知悉
+    f.runtime.store.setTaskAudit(a.id, "ep-ack-1", "douyin", "rejected", "复审不通过并下架");
+    const staleSingle = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "ack-audit",
+      scope: "task",
+      episodeId: "ep-ack-1",
+      platform: "douyin",
+      expectedFingerprint: dyOldFp,
+    });
+    expect(staleSingle.status).toBe(409);
+    // Escalated rejection MUST still be active & unacknowledged!
+    const ep1AfterStale = await (await f.request(`/accounts/${a.id}/episodes/ep-ack-1`, "GET")).json() as any;
+    const dyEsc = ep1AfterStale.episode.tasks.find((t: any) => t.platform === "douyin");
+    expect(dyEsc.auditStatus).toBe("rejected");
+    expect(dyEsc.auditAcked).toBe(false);
+
+    // Also verify bulk ack with old rejTodo0.auditFingerprint MUST return 409 now that douyin escalated into rejected!
+    const staleBulk = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "ack-audit",
+      scope: "account",
+      auditStatus: "rejected",
+      expectedFingerprint: rejTodo0.auditFingerprint,
+    });
+    expect(staleBulk.status).toBe(409);
+
+    // Restore douyin back to limited for single-task happy path test
+    f.runtime.store.setTaskAudit(a.id, "ep-ack-1", "douyin", "limited", "流量减少：建议优化标题");
+    const ep1Fresh = await (await f.request(`/accounts/${a.id}/episodes/ep-ack-1`, "GET")).json() as any;
+    const dyFreshFp = ep1Fresh.episode.tasks.find((t: any) => t.platform === "douyin").auditFingerprint;
+
+    // 3. Single-item ack with matching fingerprint removes ONLY ep-ack-1/douyin while keeping full auditReason in detail
+    const rSingle = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "ack-audit",
+      scope: "task",
+      episodeId: "ep-ack-1",
+      platform: "douyin",
+      expectedFingerprint: dyFreshFp,
+    });
+    expect(rSingle.status).toBe(200);
+    expect((await rSingle.json()).acknowledgedCount).toBe(1);
+
+    const m1 = await (await f.request("/matrix", "GET")).json() as any;
+    expect(m1.todoItems.find((t: any) => t.kind === "audit_limited")).toBeUndefined();
+    const rejTodo1 = m1.todoItems.find((t: any) => t.kind === "audit_rejected");
+    expect(rejTodo1?.count).toBe(2);
+    const epDetail = await (await f.request(`/accounts/${a.id}/episodes/ep-ack-1`, "GET")).json() as any;
+    const dyTask = epDetail.episode.tasks.find((t: any) => t.platform === "douyin");
+    expect(dyTask.auditStatus).toBe("limited");
+    expect(dyTask.auditReason).toBe("流量减少：建议优化标题");
+    expect(dyTask.auditAcked).toBe(true);
+
+    // 4. Bulk ack by scope="account" + auditStatus="rejected" + fresh bundle fingerprint clears both rejected items atomically
+    const rBulk = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "ack-audit",
+      scope: "account",
+      auditStatus: "rejected",
+      expectedFingerprint: rejTodo1.auditFingerprint,
+    });
+    expect(rBulk.status).toBe(200);
+    expect((await rBulk.json()).acknowledgedCount).toBe(2);
+    const m2 = await (await f.request("/matrix", "GET")).json() as any;
+    expect(m2.todoItems.filter((t: any) => t.kind === "audit_rejected" || t.kind === "audit_limited")).toEqual([]);
+    const a2 = await (await f.request(`/accounts/${a.id}/overview`, "GET")).json() as any;
+    expect(a2.auditWarningCount).toBe(0);
+    expect(a2.ackedAuditCount).toBe(3);
+    const an2 = await (await f.request(`/accounts/${a.id}/analytics?days=30`, "GET")).json() as any;
+    expect(an2.analytics.insights.some((i: any) => i.tag === "风控")).toBe(false);
+
+    // 5. Unack restores the alert immediately into todoItems and warnings
+    const rUnack = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "unack-audit",
+      episodeId: "ep-ack-2",
+      platform: "xhs",
+    });
+    expect(rUnack.status).toBe(200);
+    const m3 = await (await f.request("/matrix", "GET")).json() as any;
+    expect(m3.todoItems.find((t: any) => t.kind === "audit_rejected")?.count).toBe(1);
+
+    // 6. Round 2 Blocker guard (A(v1) -> B(v2) -> A(v3) monotonic version):
+    //    Changing reason clears old ack atomically AND bumps auditVersion so stale v1 single/bulk fingerprints return 409!
+    const preRecurrenceEp = await (await f.request(`/accounts/${a.id}/episodes/ep-ack-1`, "GET")).json() as any;
+    const staleSingleV1Fp = preRecurrenceEp.episode.tasks.find((t: any) => t.platform === "douyin").auditFingerprint;
+    f.runtime.store.setTaskAudit(a.id, "ep-ack-1", "douyin", "limited", "流量减少：新原因 B");
+    expect(f.runtime.store.getMeta(a.id, "auditAck:ep-ack-1:douyin")).toBeNull();
+    f.runtime.store.setTaskAudit(a.id, "ep-ack-1", "douyin", "limited", "流量减少：建议优化标题");
+    const m4 = await (await f.request("/matrix", "GET")).json() as any;
+    const limTodo4 = m4.todoItems.find((t: any) => t.kind === "audit_limited");
+    expect(limTodo4?.count).toBe(1);
+    expect(limTodo4?.auditFingerprint).not.toBe(limTodo0.auditFingerprint);
+    // Stale v1 single-task AND stale v1 bulk fingerprints MUST both be rejected with 409!
+    const staleRecurrenceSingle = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "ack-audit",
+      scope: "task",
+      episodeId: "ep-ack-1",
+      platform: "douyin",
+      expectedFingerprint: staleSingleV1Fp,
+    });
+    expect(staleRecurrenceSingle.status).toBe(409);
+    const staleRecurrenceBulk = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "ack-audit",
+      scope: "account",
+      auditStatus: "limited",
+      expectedFingerprint: limTodo0.auditFingerprint,
+    });
+    expect(staleRecurrenceBulk.status).toBe(409);
+    // Stale expectedAckedAt on unack-audit also returns 409!
+    const staleUnack = await f.request(`/accounts/${a.id}/action`, "POST", {
+      type: "unack-audit",
+      episodeId: "ep-ack-1",
+      platform: "xhs",
+      expectedAckedAt: "2020-01-01T00:00:00.000Z",
+    });
+    expect(staleUnack.status).toBe(409);
+  } finally {
+    await f.close();
+  }
+});

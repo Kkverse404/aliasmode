@@ -138,11 +138,15 @@ function bjDateKey(isoOrNull: string | null | undefined): string {
   return new Date(ms + 8 * 3_600_000).toISOString().slice(0, 10);
 }
 
-function taskPillMeta(t: Pick<MaitianEpisodeTaskView, "state" | "stateCn" | "auditStatus">): { cls: string; label: string } {
-  if (t.auditStatus === "rejected") return { cls: "audit-rejected", label: "未通过/下架" };
+function taskPillMeta(t: Pick<MaitianEpisodeTaskView, "state" | "stateCn" | "auditStatus" | "auditAcked">): { cls: string; label: string } {
+  if (t.auditStatus === "rejected") {
+    return t.auditAcked ? { cls: "audit-acked", label: "已知悉 · 未通过" } : { cls: "audit-rejected", label: "未通过/下架" };
+  }
   if (t.auditStatus === "deleted") return { cls: "audit-rejected", label: "已删除" };
   if (t.auditStatus === "private") return { cls: "audit-limited", label: "已转私密" };
-  if (t.auditStatus === "limited") return { cls: "audit-limited", label: "流量减少" };
+  if (t.auditStatus === "limited") {
+    return t.auditAcked ? { cls: "audit-acked", label: "已知悉 · 流量减少" } : { cls: "audit-limited", label: "流量减少" };
+  }
   if (t.state === "submission_unknown") return { cls: "awaiting_user", label: "待确认发布结果" };
   return { cls: t.state, label: t.stateCn };
 }
@@ -188,7 +192,7 @@ function formatFunnelEntries(extra: Record<string, unknown> | undefined): Array<
     }
   }
   for (const [key, val] of Object.entries(extra)) {
-    if (seen.has(key) || key === "审核状态" || key === "审核建议" || key === "dataPermission") continue;
+    if (seen.has(key) || key === "审核状态" || key === "审核建议" || key === "审核原因" || key === "dataPermission") continue;
     const formatted = formatVal(key, val);
     if (formatted !== null) out.push({ label: key, value: formatted });
   }
@@ -197,8 +201,7 @@ function formatFunnelEntries(extra: Record<string, unknown> | undefined): Array<
 
 function episodeNeedsAttention(ep: MaitianEpisodeView): boolean {
   return ep.tasks.some((t) =>
-    t.auditStatus === "rejected"
-    || t.auditStatus === "limited"
+    ((t.auditStatus === "rejected" || t.auditStatus === "limited") && !t.auditAcked)
     || t.auditStatus === "deleted"
     || t.auditStatus === "private"
     || t.state === "failed"
@@ -669,6 +672,8 @@ export function MaitianOpsPage({
         accountView.episodes.length,
         accountView.fans.total,
         accountView.recentJobs.filter((j) => j.done).length,
+        accountView.auditWarningCount ?? 0,
+        accountView.ackedAuditCount ?? 0,
       ].join("|")
     : "";
 
@@ -915,6 +920,12 @@ export function MaitianOpsPage({
           delete next[String(payload.platform)];
           return next;
         });
+      } else if (payload.type === "ack-audit") {
+        const count = Number(res.acknowledgedCount ?? 0);
+        const targetLabel = successHint || "审核/流量提醒";
+        setBannerMsg(count > 0 ? `已将 ${count} 项${targetLabel}标记为已知悉（作品详情中可随时恢复）` : "当前没有待处理的审核提醒");
+      } else if (payload.type === "unack-audit") {
+        setBannerMsg(successHint || "已恢复该项审核/流量提醒");
       } else {
         setBannerMsg(successHint || `已启动任务：${res.job?.label ?? payload.type}`);
       }
@@ -968,6 +979,67 @@ export function MaitianOpsPage({
     if (item.episodeId) {
       void openEpisodeModal(item.accountId, item.episodeId, "publish");
     }
+  };
+
+  const dismissAuditTodo = (item: MatrixTodoItem) => {
+    if (item.kind !== "audit_rejected" && item.kind !== "audit_limited") return;
+    if (!item.auditFingerprint) return;
+    const auditStatus = item.kind === "audit_rejected" ? "rejected" : "limited";
+    const kindLabel = auditStatus === "rejected" ? "审核未通过" : "流量减少提醒";
+    void runAccountOp(
+      item.accountId,
+      { type: "ack-audit", scope: "account", auditStatus, expectedFingerprint: item.auditFingerprint },
+      `「${item.accountName}」${kindLabel}`,
+    );
+  };
+
+  const renderTaskAuditBox = (accountId: string, episodeId: string, t: MaitianEpisodeTaskView) => {
+    if (t.auditStatus !== "rejected" && t.auditStatus !== "limited") return null;
+    const acked = Boolean(t.auditAcked);
+    const shortTitle = t.auditStatus === "rejected" ? "审核未通过 / 下架" : "流量减少 / 需优化";
+    return (
+      <div className={`ops-audit-box ${acked ? "acked" : t.auditStatus}`}>
+        <div className="ops-audit-box-head">
+          <strong style={{ minWidth: 0 }}>
+            {acked
+              ? `✓ 已知悉 · ${shortTitle}`
+              : t.auditStatus === "rejected"
+                ? `⛔ ${shortTitle}`
+                : `⚠️ ${shortTitle}`}
+          </strong>
+          {acked ? (
+            <button
+              type="button"
+              className="btn xs ghost"
+              style={{ flexShrink: 0 }}
+              disabled={busyAction !== null}
+              onClick={() => void runAccountOp(
+                accountId,
+                { type: "unack-audit", episodeId, platform: t.platform, expectedAckedAt: t.auditAckedAt ?? "" },
+                `已恢复「${t.name}」的审核提醒`,
+              )}
+            >
+              恢复提醒
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn xs"
+              style={{ flexShrink: 0 }}
+              disabled={busyAction !== null || !t.auditFingerprint}
+              onClick={() => void runAccountOp(
+                accountId,
+                { type: "ack-audit", scope: "task", episodeId, platform: t.platform, expectedFingerprint: t.auditFingerprint },
+                `「${t.name}」审核提醒`,
+              )}
+            >
+              已知悉
+            </button>
+          )}
+        </div>
+        {t.auditReason && <div style={{ marginTop: 4 }}>{t.auditReason}</div>}
+      </div>
+    );
   };
 
   const renderHealthLamp = (h: MaitianPlatformHealthView, accountId: string, compact = false) => {
@@ -1232,16 +1304,42 @@ export function MaitianOpsPage({
                   </span>
                 ) : (
                   <div className="mt-todo-pills">
-                    {matrix.todoItems.map((item, idx) => (
-                      <button
-                        key={`${item.kind}-${item.accountId}-${item.episodeId ?? item.platform ?? idx}`}
-                        type="button"
-                        className={`mt-todo-btn ${item.severity}`}
-                        onClick={() => jumpToTodo(item)}
-                      >
-                        {item.label} →
-                      </button>
-                    ))}
+                    {matrix.todoItems.map((item, idx) => {
+                      const key = `${item.kind}-${item.accountId}-${item.episodeId ?? item.platform ?? idx}`;
+                      if (item.kind === "audit_rejected" || item.kind === "audit_limited") {
+                        return (
+                          <span key={key} className={`mt-todo-group ${item.severity}`}>
+                            <button
+                              type="button"
+                              className="mt-todo-group-main"
+                              onClick={() => jumpToTodo(item)}
+                            >
+                              {item.label} →
+                            </button>
+                            <button
+                              type="button"
+                              className="mt-todo-group-dismiss"
+                              disabled={busyAction !== null}
+                              title="标记这组历史提醒为已知悉，从今日待办收走（作品详情里可随时恢复）"
+                              aria-label={`忽略 ${item.label}`}
+                              onClick={() => dismissAuditTodo(item)}
+                            >
+                              忽略
+                            </button>
+                          </span>
+                        );
+                      }
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`mt-todo-btn ${item.severity}`}
+                          onClick={() => jumpToTodo(item)}
+                        >
+                          {item.label} →
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1805,7 +1903,23 @@ export function MaitianOpsPage({
               )}
               {accountView.warnings.length > 0 && (
                 accountView.warnings.length === 1 ? (
-                  <div className="error" role="alert" style={{ margin: 0 }}>{accountView.warnings[0]}</div>
+                  <div className="error" role="alert" style={{ margin: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                    <span>{accountView.warnings[0]}</span>
+                    {(accountView.auditWarningCount ?? 0) > 0 && accountView.auditFingerprint && (
+                      <button
+                        type="button"
+                        className="btn xs"
+                        disabled={busyAction !== null}
+                        onClick={() => void runAccountOp(
+                          accountView.account.id,
+                          { type: "ack-audit", scope: "account", auditStatus: "all", expectedFingerprint: accountView.auditFingerprint },
+                          `「${accountView.account.name}」审核与流量提醒`,
+                        )}
+                      >
+                        审核提醒全部已知悉
+                      </button>
+                    )}
+                  </div>
                 ) : (
                   <details className="error" role="alert" style={{ margin: 0, display: "block" }}>
                     <summary style={{ cursor: "pointer", fontWeight: 600 }}>
@@ -1814,6 +1928,22 @@ export function MaitianOpsPage({
                     <ul style={{ margin: "6px 0 0 18px", padding: 0, display: "flex", flexDirection: "column", gap: 4 }}>
                       {accountView.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
                     </ul>
+                    {(accountView.auditWarningCount ?? 0) > 0 && accountView.auditFingerprint && (
+                      <div style={{ marginTop: 8 }}>
+                        <button
+                          type="button"
+                          className="btn xs"
+                          disabled={busyAction !== null}
+                          onClick={() => void runAccountOp(
+                            accountView.account.id,
+                            { type: "ack-audit", scope: "account", auditStatus: "all", expectedFingerprint: accountView.auditFingerprint },
+                            `「${accountView.account.name}」审核与流量提醒`,
+                          )}
+                        >
+                          审核提醒全部已知悉
+                        </button>
+                      </div>
+                    )}
                   </details>
                 )
               )}
@@ -2196,7 +2326,7 @@ export function MaitianOpsPage({
                           {cell.day.slice(5)} {cell.isToday ? "· 今天" : ""}
                         </div>
                         {cell.items.map((ep) => {
-                          const hasAudit = ep.tasks.some((t) => t.auditStatus === "rejected" || t.auditStatus === "limited");
+                          const hasAudit = ep.tasks.some((t) => (t.auditStatus === "rejected" || t.auditStatus === "limited") && !t.auditAcked);
                           return (
                             <button
                               key={ep.id}
@@ -3117,6 +3247,7 @@ export function MaitianOpsPage({
                                 </span>
                                 <span className={`ops-state-pill ${pill.cls}`}>{pill.label}</span>
                               </div>
+                              {renderTaskAuditBox(detailModal.accountId, ep.id, t)}
                               {t.metric ? (
                                 <>
                                   <div style={{ fontSize: 12.5 }}>
@@ -3241,12 +3372,7 @@ export function MaitianOpsPage({
                                 </span>
                                 <span className={`ops-state-pill ${pill.cls}`}>{pill.label}</span>
                               </div>
-                              {(t.auditStatus === "rejected" || t.auditStatus === "limited") && (
-                                <div className={`ops-audit-box ${t.auditStatus}`}>
-                                  <strong>{t.auditStatus === "rejected" ? "⛔ 平台审核未通过 / 已下架" : "⚠️ 平台提示流量减少 / 需优化"}</strong>
-                                  {t.auditReason && <div style={{ marginTop: 2 }}>{t.auditReason}</div>}
-                                </div>
-                              )}
+                              {renderTaskAuditBox(detailModal.accountId, ep.id, t)}
                               {hasUnconfirmedEvidence && (
                                 <div className="notice" role="status">
                                   {t.state === "failed"

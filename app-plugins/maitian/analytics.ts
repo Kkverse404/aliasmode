@@ -146,6 +146,7 @@ export interface EpisodeRankItem {
     state: string;
     auditStatus: string;
     auditReason: string;
+    auditAcked: boolean;
     url: string;
     funnel: NormalizedFunnelMetrics | null;
   }>;
@@ -175,6 +176,7 @@ export interface MatrixTodoItem {
   platform?: string;
   label: string;
   count: number;
+  auditFingerprint?: string;
 }
 
 export interface AccountAnalyticsPayload {
@@ -694,8 +696,11 @@ export function buildAccountAnalytics(
     const byPlatform: EpisodeRankItem["byPlatform"] = {};
 
     for (const t of tasks) {
-      if (t.auditStatus === "rejected") auditSeverity = "rejected";
-      else if (t.auditStatus === "limited" && auditSeverity !== "rejected") auditSeverity = "limited";
+      const ack = store.getAuditAck(account.id, ep.id, t.platform, t.auditStatus, t.auditReason);
+      if (!ack.acked) {
+        if (t.auditStatus === "rejected") auditSeverity = "rejected";
+        else if (t.auditStatus === "limited" && auditSeverity !== "rejected") auditSeverity = "limited";
+      }
 
       const m = store.latestEpisodeMetric(account.id, ep.id, t.platform);
       const views = m?.views ?? 0;
@@ -734,6 +739,7 @@ export function buildAccountAnalytics(
         state: t.state,
         auditStatus: t.auditStatus,
         auditReason: t.auditReason,
+        auditAcked: ack.acked,
         url: t.url,
         funnel,
       };

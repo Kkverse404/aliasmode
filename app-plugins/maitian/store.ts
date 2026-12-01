@@ -7,6 +7,7 @@
  */
 
 import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -195,6 +196,23 @@ export function resolveMaitianPluginAdapter(
     adapters: [],
     error: "尚未检测到 maitian-plugin 目录，请在插件设置中填写本地插件路径或在浏览器扩展中安装麦田发布助手",
   };
+}
+
+export function auditIssueFingerprint(auditStatus: string, auditReason: string, auditVersion = 0): string {
+  return createHash("sha256")
+    .update(`${auditVersion}|${auditStatus}|${String(auditReason ?? "").trim()}`, "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export function auditBundleFingerprint(
+  items: ReadonlyArray<{ episodeId: string; platform: string; auditStatus: string; auditReason: string; auditVersion?: number }>,
+): string {
+  const canonical = items
+    .map((item) => `${item.episodeId}\t${item.platform}\t${auditIssueFingerprint(item.auditStatus, item.auditReason, item.auditVersion ?? 0)}`)
+    .sort()
+    .join("\n");
+  return createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 16);
 }
 
 export function bjDayOf(ms = Date.now()): string {
@@ -794,10 +812,70 @@ export class MaitianOpsStore {
     if (old.auditStatus === auditStatus && old.auditReason === cleanReason) {
       return { changed: false, prevStatus: old.auditStatus };
     }
-    this.query(
-      "UPDATE ops_tasks SET audit_status = ?, audit_reason = ?, updated_at = ? WHERE account_id = ? AND episode_id = ? AND platform = ?",
-    ).run(auditStatus, cleanReason, new Date().toISOString(), accountId, episodeId, platform);
+    this.transaction(() => {
+      this.query(
+        "UPDATE ops_tasks SET audit_status = ?, audit_reason = ?, updated_at = ? WHERE account_id = ? AND episode_id = ? AND platform = ?",
+      ).run(auditStatus, cleanReason, new Date().toISOString(), accountId, episodeId, platform);
+      const nextVer = this.getAuditVersion(accountId, episodeId, platform) + 1;
+      this.setMeta(accountId, `auditVer:${episodeId}:${platform}`, nextVer);
+      // Clear any previous acknowledgment atomically whenever audit status or normalized reason changes (handles A -> B -> A recurrence).
+      this.clearTaskAuditAck(accountId, episodeId, platform);
+    });
     return { changed: true, prevStatus: old.auditStatus };
+  }
+
+  getAuditVersion(accountId: string, episodeId: string, platform: string): number {
+    const raw = this.getMeta(accountId, `auditVer:${episodeId}:${platform}`);
+    const n = raw ? Number(raw) : 0;
+    return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  }
+
+  getAuditAck(
+    accountId: string,
+    episodeId: string,
+    platform: string,
+    auditStatus: string,
+    auditReason: string,
+  ): { acked: boolean; ackedAt: string; auditVersion: number; fingerprint: string } {
+    const auditVersion = this.getAuditVersion(accountId, episodeId, platform);
+    if (auditStatus !== "rejected" && auditStatus !== "limited") {
+      return { acked: false, ackedAt: "", auditVersion, fingerprint: "" };
+    }
+    const expectedFp = auditIssueFingerprint(auditStatus, auditReason, auditVersion);
+    const raw = this.getMeta(accountId, `auditAck:${episodeId}:${platform}`);
+    if (!raw) return { acked: false, ackedAt: "", auditVersion, fingerprint: expectedFp };
+    try {
+      const parsed = JSON.parse(raw) as { status?: unknown; fingerprint?: unknown; ackedAt?: unknown };
+      if (parsed.status === auditStatus && parsed.fingerprint === expectedFp) {
+        return { acked: true, ackedAt: typeof parsed.ackedAt === "string" ? parsed.ackedAt : "", auditVersion, fingerprint: expectedFp };
+      }
+    } catch {}
+    return { acked: false, ackedAt: "", auditVersion, fingerprint: expectedFp };
+  }
+
+  ackTaskAudit(
+    accountId: string,
+    episodeId: string,
+    platform: string,
+    auditStatus: "rejected" | "limited",
+    auditReason: string,
+    nowIso = new Date().toISOString(),
+  ): void {
+    const auditVersion = this.getAuditVersion(accountId, episodeId, platform);
+    this.setMeta(
+      accountId,
+      `auditAck:${episodeId}:${platform}`,
+      JSON.stringify({
+        status: auditStatus,
+        version: auditVersion,
+        fingerprint: auditIssueFingerprint(auditStatus, auditReason, auditVersion),
+        ackedAt: nowIso,
+      }),
+    );
+  }
+
+  clearTaskAuditAck(accountId: string, episodeId: string, platform: string): void {
+    this.deleteMeta(accountId, `auditAck:${episodeId}:${platform}`);
   }
 
   getEpisodePublishedAt(accountId: string, episodeId: string): string | null {
@@ -862,6 +940,10 @@ export class MaitianOpsStore {
     this.query(
       "INSERT INTO ops_meta (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT(account_id, key) DO UPDATE SET value = excluded.value",
     ).run(accountId, key, String(value));
+  }
+
+  deleteMeta(accountId: string, key: string): void {
+    this.query("DELETE FROM ops_meta WHERE account_id = ? AND key = ?").run(accountId, key);
   }
 
   // ---- Metrics, Samples, Followers ----

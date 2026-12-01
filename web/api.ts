@@ -1913,6 +1913,9 @@ export interface MaitianEpisodeTaskView {
   publishedAt?: string;
   auditStatus?: string;
   auditReason?: string;
+  auditAcked?: boolean;
+  auditAckedAt?: string;
+  auditFingerprint?: string;
   syncMissCount?: number;
   metric: {
     day: string;
@@ -1999,6 +2002,8 @@ export interface MaitianMatrixAccountCardView {
   rootPathExists: boolean;
   warnings: string[];
   auditWarningCount?: number;
+  ackedAuditCount?: number;
+  auditFingerprint?: string;
   xhsDataPermission?: string;
   platformHealth: MaitianPlatformHealthView[];
   fans: Omit<AccountFollowerAnalytics, "series" | "dailyNet">;
@@ -2089,6 +2094,8 @@ export interface MaitianAccountOverview {
   rootPathExists: boolean;
   warnings: string[];
   auditWarningCount?: number;
+  ackedAuditCount?: number;
+  auditFingerprint?: string;
   xhsDataPermission?: string;
   metricsDay?: string;
   platformHealth: MaitianPlatformHealthView[];

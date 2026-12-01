@@ -17,6 +17,7 @@ import {
 } from "./analytics.ts";
 import { sendMaitianFeishuNotification } from "./feishu.ts";
 import {
+  auditBundleFingerprint,
   bjDayOf,
   maitianDatabasePath,
   MaitianOpsStore,
@@ -1952,6 +1953,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
         totalInteractions += (m.likes ?? 0) + (m.comments ?? 0) + (m.favorites ?? 0) + (m.shares ?? 0);
       }
       const pCopy = pj?.platforms?.[t.platform];
+      const ack = this.store.getAuditAck(account.id, ep.id, t.platform, t.auditStatus, t.auditReason);
       return {
         platform: t.platform,
         name: PLATFORM_NAMES[t.platform] || t.platform,
@@ -1963,6 +1965,10 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
         publishedAt: t.publishedAt,
         auditStatus: t.auditStatus,
         auditReason: t.auditReason,
+        auditAcked: ack.acked,
+        auditAckedAt: ack.ackedAt,
+        auditVersion: ack.auditVersion,
+        auditFingerprint: ack.fingerprint,
         syncMissCount: Number(this.store.getMeta(account.id, `syncMiss:${ep.id}:${t.platform}`) || 0),
         metric: m
           ? {
@@ -2153,8 +2159,8 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
       );
       const auditIssues = episodeViews.flatMap((ev) =>
         ev.tasks
-          .filter((t) => t.auditStatus === "rejected" || t.auditStatus === "limited")
-          .map((t) => ({ episodeId: ev.id, episodeName: ev.name, platform: t.platform, auditStatus: t.auditStatus, auditReason: t.auditReason })),
+          .filter((t) => (t.auditStatus === "rejected" || t.auditStatus === "limited") && !t.auditAcked)
+          .map((t) => ({ episodeId: ev.id, episodeName: ev.name, platform: t.platform, auditStatus: t.auditStatus, auditReason: t.auditReason, auditVersion: t.auditVersion })),
       );
       const warnings = this.accountWarnings(account, !!profile, rootPathExists, platformHealth, failedTaskCount, auditIssues);
       warningCount += warnings.length;
@@ -2171,6 +2177,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
           platform: rejected[0]!.platform,
           label: `${account.name} · 审核未通过 ${rejected.length} 篇`,
           count: rejected.length,
+          auditFingerprint: auditBundleFingerprint(rejected),
         });
       }
       const limited = auditIssues.filter((i) => i.auditStatus === "limited");
@@ -2184,6 +2191,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
           platform: limited[0]!.platform,
           label: `${account.name} · 流量减少提醒 ${limited.length} 篇`,
           count: limited.length,
+          auditFingerprint: auditBundleFingerprint(limited),
         });
       }
       const awaiting = episodeViews.flatMap((ev) =>
@@ -2360,8 +2368,12 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
       t.state === "failed" || t.state === "not_logged_in" || t.state === "submission_unknown").length, 0);
     const auditIssues = episodes.flatMap((ep) =>
       ep.tasks
-        .filter((t) => t.auditStatus === "rejected" || t.auditStatus === "limited")
-        .map((t) => ({ episodeName: ep.name, platform: t.platform, auditStatus: t.auditStatus, auditReason: t.auditReason })),
+        .filter((t) => (t.auditStatus === "rejected" || t.auditStatus === "limited") && !t.auditAcked)
+        .map((t) => ({ episodeId: ep.id, episodeName: ep.name, platform: t.platform, auditStatus: t.auditStatus, auditReason: t.auditReason, auditVersion: t.auditVersion })),
+    );
+    const ackedAuditCount = episodes.reduce(
+      (n, ep) => n + ep.tasks.filter((t) => (t.auditStatus === "rejected" || t.auditStatus === "limited") && t.auditAcked).length,
+      0,
     );
 
     const activeJob = this.activeByAccount.get(account.id);
@@ -2383,6 +2395,8 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
       rootPathExists,
       warnings: this.accountWarnings(account, !!profile, rootPathExists, platformHealth, failedTaskCount, auditIssues),
       auditWarningCount: auditIssues.length,
+      ackedAuditCount,
+      auditFingerprint: auditIssues.length > 0 ? auditBundleFingerprint(auditIssues) : "",
       xhsDataPermission: this.store.getMeta(account.id, "xhs:dataPermission") ?? "",
       metricsDay: this.store.getMeta(account.id, "metricsDay") ?? "",
       platformHealth,
@@ -3026,6 +3040,106 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
               this.store.setTaskAudit(account.id, episodeId, platform, "", "");
             }
             this.store.log(account.id, episodeId, platform, "mark", `${state} ${body.detail ?? ""}`);
+            return noStoreJson({ ok: true });
+          }
+
+          if (type === "ack-audit") {
+            const nowIso = new Date(this.nowFn()).toISOString();
+            const scope = typeof body.scope === "string" ? body.scope.trim() : "";
+            const expectedFp = typeof body.expectedFingerprint === "string" ? body.expectedFingerprint.trim().toLowerCase() : "";
+            if (!/^[a-f0-9]{16}$/.test(expectedFp)) {
+              return noStoreJson({ ok: false, error: "缺少有效的告警指纹 expectedFingerprint，请刷新后重试" }, 400);
+            }
+            if (scope === "task") {
+              const epId = typeof body.episodeId === "string" ? body.episodeId.trim() : "";
+              const pf = typeof body.platform === "string" ? body.platform.trim() : "";
+              if (!epId || !pf) {
+                return noStoreJson({ ok: false, error: "单条归档必须提供非空的 episodeId 和 platform" }, 400);
+              }
+              const ep = this.store.getEpisode(account.id, epId);
+              if (!ep) return noStoreJson({ ok: false, error: "未找到该期内容" }, 404);
+              const task = this.store.getTask(account.id, epId, pf);
+              if (!task || (task.auditStatus !== "rejected" && task.auditStatus !== "limited")) {
+                return noStoreJson({ ok: false, error: "该平台当前没有可归档的审核或流量提醒" }, 400);
+              }
+              const currentAck = this.store.getAuditAck(account.id, epId, pf, task.auditStatus, task.auditReason);
+              if (currentAck.fingerprint !== expectedFp) {
+                return noStoreJson({ ok: false, error: "该作品的审核或流量提醒已变化，请刷新查看最新平台提示后再确认" }, 409);
+              }
+              this.store.ackTaskAudit(account.id, epId, pf, task.auditStatus, task.auditReason, nowIso);
+              this.store.log(
+                account.id,
+                epId,
+                pf,
+                "audit-ack",
+                `标记已知悉：${ep.name}（${PLATFORM_NAMES[pf] || pf} · ${AUDIT_STATUS_CN[task.auditStatus] || task.auditStatus}）`,
+              );
+              return noStoreJson({ ok: true, acknowledgedCount: 1 });
+            }
+            if (scope === "account") {
+              if (body.episodeId !== undefined || body.platform !== undefined) {
+                return noStoreJson({ ok: false, error: "批量归档（scope=account）不允许携带单条字段 episodeId 或 platform" }, 400);
+              }
+              const rawStatus = typeof body.auditStatus === "string" ? body.auditStatus.trim() : "";
+              if (rawStatus !== "rejected" && rawStatus !== "limited" && rawStatus !== "all") {
+                return noStoreJson({ ok: false, error: "批量归档的 auditStatus 必须是 rejected、limited 或 all" }, 400);
+              }
+              const targetStatuses: ReadonlyArray<"rejected" | "limited"> = rawStatus === "all"
+                ? ["rejected", "limited"]
+                : [rawStatus];
+              const outcome = this.store.transaction(() => {
+                const pending: Array<{ episodeId: string; platform: string; auditStatus: "rejected" | "limited"; auditReason: string; auditVersion: number }> = [];
+                for (const ep of this.store.listEpisodes(account.id)) {
+                  for (const t of this.store.listTasks(account.id, ep.id)) {
+                    if (t.auditStatus !== "rejected" && t.auditStatus !== "limited") continue;
+                    if (!targetStatuses.includes(t.auditStatus)) continue;
+                    const ack = this.store.getAuditAck(account.id, ep.id, t.platform, t.auditStatus, t.auditReason);
+                    if (ack.acked) continue;
+                    pending.push({
+                      episodeId: ep.id,
+                      platform: t.platform,
+                      auditStatus: t.auditStatus,
+                      auditReason: t.auditReason,
+                      auditVersion: ack.auditVersion,
+                    });
+                  }
+                }
+                if (pending.length === 0 || auditBundleFingerprint(pending) !== expectedFp) {
+                  return { conflict: true as const, acknowledgedCount: 0 };
+                }
+                for (const item of pending) {
+                  this.store.ackTaskAudit(account.id, item.episodeId, item.platform, item.auditStatus, item.auditReason, nowIso);
+                }
+                const label = rawStatus === "all" ? "审核与流量提醒" : (AUDIT_STATUS_CN[rawStatus] || rawStatus);
+                this.store.log(account.id, "", "", "audit-ack", `批量标记已知悉（${pending.length} 项 · ${label}）`);
+                return { conflict: false as const, acknowledgedCount: pending.length };
+              });
+              if (outcome.conflict) {
+                return noStoreJson({ ok: false, error: "该账号的审核或流量提醒已发生变化，请刷新查看最新提醒后再操作" }, 409);
+              }
+              return noStoreJson({ ok: true, acknowledgedCount: outcome.acknowledgedCount });
+            }
+            return noStoreJson({ ok: false, error: "请明确指定归档范围 scope（task 或 account）" }, 400);
+          }
+
+          if (type === "unack-audit") {
+            const epId = typeof body.episodeId === "string" ? body.episodeId.trim() : "";
+            const pf = typeof body.platform === "string" ? body.platform.trim() : "";
+            if (!epId || !pf) {
+              return noStoreJson({ ok: false, error: "请提供有效的 episodeId 和 platform" }, 400);
+            }
+            const ep = this.store.getEpisode(account.id, epId);
+            if (!ep) return noStoreJson({ ok: false, error: "未找到该期内容" }, 404);
+            const task = this.store.getTask(account.id, epId, pf);
+            if (!task) {
+              return noStoreJson({ ok: false, error: "未找到该平台的任务记录" }, 404);
+            }
+            const currentAck = this.store.getAuditAck(account.id, epId, pf, task.auditStatus, task.auditReason);
+            if (body.expectedAckedAt !== undefined && String(body.expectedAckedAt) !== currentAck.ackedAt) {
+              return noStoreJson({ ok: false, error: "该审核确认记录已变化，请刷新后再操作" }, 409);
+            }
+            this.store.clearTaskAuditAck(account.id, epId, pf);
+            this.store.log(account.id, epId, pf, "audit-unack", `恢复审核提醒：${ep.name}（${PLATFORM_NAMES[pf] || pf}）`);
             return noStoreJson({ ok: true });
           }
 
