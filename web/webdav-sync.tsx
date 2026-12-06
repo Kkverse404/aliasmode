@@ -229,7 +229,7 @@ export function WebDavSyncPanel({
       <section className="settings-card">
         <header><h2>{t("WebDAV sync configuration")}</h2></header>
         <div className="card-body">
-          <p>{t("Sync profiles, portable login sessions (cookies & localStorage), and your sing-box proxy pool across devices with client-side AES-256-GCM encryption.")}</p>
+          <p>{t("Sync profiles, portable login sessions (cookies & localStorage), and your Mihomo proxy pool across devices with client-side AES-256-GCM encryption.")}</p>
           <div className="settings-row"><span>{t("Local profiles")}</span><strong>{profileCount}</strong></div>
           {config?.lastSyncAt ? (
             <div className="settings-row">
@@ -433,7 +433,8 @@ export function LocalNetworkPanel({
 }) {
   const { t } = useTranslation();
   const [localClashUrl, setLocalClashUrl] = useState("http://127.0.0.1:7897");
-  const [routeNodesViaSingBox, setRouteNodesViaSingBox] = useState(true);
+  const [localClashDirty, setLocalClashDirty] = useState(false);
+  const [routeNodesViaMihomo, setRouteNodesViaMihomo] = useState(true);
   const [clashTunRules, setClashTunRules] = useState("");
   const [clashVergeScript, setClashVergeScript] = useState("");
   const [ruleFormat, setRuleFormat] = useState<"yaml" | "verge-js">("yaml");
@@ -447,7 +448,8 @@ export function LocalNetworkPanel({
     fetchLocalNetwork()
       .then((res) => {
         setLocalClashUrl(res.settings.localClashUrl);
-        setRouteNodesViaSingBox(res.settings.routeNodesViaSingBox);
+        setLocalClashDirty(false);
+        setRouteNodesViaMihomo(res.settings.routeNodesViaMihomo);
         setClashTunRules(res.clashTunRules);
         setClashVergeScript(res.clashVergeScript);
         onChanged?.(res.settings);
@@ -461,9 +463,13 @@ export function LocalNetworkPanel({
     setErr(null);
     setNotice(null);
     try {
-      const res = await saveLocalNetwork({ localClashUrl, routeNodesViaSingBox });
+      const res = await saveLocalNetwork({
+        ...(localClashDirty ? { localClashUrl } : {}),
+        routeNodesViaMihomo,
+      });
       setLocalClashUrl(res.settings.localClashUrl);
-      setRouteNodesViaSingBox(res.settings.routeNodesViaSingBox);
+      setLocalClashDirty(false);
+      setRouteNodesViaMihomo(res.settings.routeNodesViaMihomo);
       setClashTunRules(res.clashTunRules);
       setClashVergeScript(res.clashVergeScript);
       onChanged?.(res.settings);
@@ -484,6 +490,7 @@ export function LocalNetworkPanel({
       setDetected(found);
       if (found.length > 0) {
         setLocalClashUrl(found[0]!.url);
+        setLocalClashDirty(true);
         setNotice(t("Detected {count} local proxy port(s).", { count: found.length }));
       } else {
         setNotice(t("No common local Clash / v2rayN ports were detected on 127.0.0.1."));
@@ -499,14 +506,14 @@ export function LocalNetworkPanel({
     <section className="settings-card">
       <header><h2>{t("Local Clash & TUN routing")}</h2></header>
       <div className="card-body">
-        <p>{t("Profiles support 3 modes: Direct (bypasses system proxy), Local Clash (uses the address below), and Proxy Node (independent sing-box / chained node bypassing Clash TUN).")}</p>
+        <p>{t("Profiles support 3 modes: Direct (bypasses system proxy), Local Clash (uses the address below), and Proxy Node (independent Mihomo / chained node bypassing Clash TUN).")}</p>
         <div className="fld-row">
           <label className="fld grow">
             <span>{t("Local Clash proxy address")}</span>
             <input
               value={localClashUrl}
               placeholder="http://127.0.0.1:7897"
-              onChange={(e) => setLocalClashUrl(e.target.value)}
+              onChange={(e) => { setLocalClashUrl(e.target.value); setLocalClashDirty(true); }}
             />
           </label>
         </div>
@@ -517,7 +524,7 @@ export function LocalNetworkPanel({
                 key={item.port}
                 type="button"
                 className="btn xs"
-                onClick={() => setLocalClashUrl(item.url)}
+                onClick={() => { setLocalClashUrl(item.url); setLocalClashDirty(true); }}
               >
                 {item.url} ({item.hint})
               </button>
@@ -527,10 +534,10 @@ export function LocalNetworkPanel({
         <label className="extchk">
           <input
             type="checkbox"
-            checked={routeNodesViaSingBox}
-            onChange={(e) => setRouteNodesViaSingBox(e.target.checked)}
+            checked={routeNodesViaMihomo}
+            onChange={(e) => setRouteNodesViaMihomo(e.target.checked)}
           />
-          <span>{t("Route single-hop HTTP/SOCKS5 proxy nodes via sing-box.exe (recommended for Clash TUN bypass)")}</span>
+          <span>{t("Route single-hop HTTP/SOCKS5 proxy nodes via Mihomo (recommended for Clash TUN bypass)")}</span>
         </label>
         <div className="proxy-actions" style={{ marginTop: 8 }}>
           <button type="button" className="btn primary" disabled={busy !== null} onClick={() => void handleSave()}>
@@ -555,7 +562,7 @@ export function LocalNetworkPanel({
                   type="button"
                   role="tab"
                   aria-selected={ruleFormat === "yaml"}
-                  className={ruleFormat === "yaml" ? "on" : ""}
+                  className={ruleFormat === "yaml" ? "active" : ""}
                   onClick={() => setRuleFormat("yaml")}
                 >
                   {t("Clash YAML rules")}
@@ -564,7 +571,7 @@ export function LocalNetworkPanel({
                   type="button"
                   role="tab"
                   aria-selected={ruleFormat === "verge-js"}
-                  className={ruleFormat === "verge-js" ? "on" : ""}
+                  className={ruleFormat === "verge-js" ? "active" : ""}
                   onClick={() => setRuleFormat("verge-js")}
                 >
                   {t("Clash Verge JS override")}

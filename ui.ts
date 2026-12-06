@@ -27,6 +27,7 @@ import { CloudApiError, CloudRequestError } from "./cloud-client.ts";
 import { EmailVerificationRequiredError, SupabaseAuthRequestError } from "./supabase-auth.ts";
 import {
   CloudProfileEditor,
+  CloudProfileEditorError,
   cloudProfileEditorErrorStatus,
 } from "./cloud-profile-editor.ts";
 import type { PendingSyncRuntime } from "./pending-sync.ts";
@@ -59,14 +60,17 @@ import {
   type ExtensionFetch,
 } from "./extensions.ts";
 import { decodePortableProfile } from "./portable-profile.ts";
+import { flattenProxyChain } from "./mihomo-config.ts";
+import { normalizeMihomoScheme } from "./mihomo-uri.ts";
 import { isSafeProfileId, PROFILE_ID_ERROR } from "./profile-id.ts";
-import { isSingBoxProxy, normalizeProxySpec, parseProxySpec, proxyDisplaySummary, proxyHostPort, proxyIdentityKey, proxyLegacyString, type ProxyInput } from "./proxy.ts";
+import { isMihomoProxy, normalizeProxySpec, parseProxySpec, proxyDisplaySummary, proxyHostPort, proxyIdentityKey, proxyLegacyString, type ProxyInput } from "./proxy.ts";
 import {
   buildClashTunRules,
   buildClashVergeScript,
   buildLocalClashProxySpec,
   detectLocalClashProxies,
   readLocalNetworkSettings,
+  redactLocalNetworkSettings,
   writeLocalNetworkSettings,
 } from "./local-network.ts";
 import {
@@ -148,6 +152,55 @@ export interface UiProfile {
   fpCapturedAt: string;
 }
 
+function resolveManualPreProxyType(rawType: unknown, rawValue: unknown): unknown {
+  if (typeof rawValue !== "string") return rawType;
+  const trimmed = rawValue.trim();
+  if (!trimmed || /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return rawType;
+  const candidate = String(rawType ?? "").trim().toLowerCase();
+  return normalizeMihomoScheme(candidate) ? "http" : rawType;
+}
+
+function assertCloudAllowedProxy(proxy: ProxySpec | null | undefined): void {
+  if (!proxy) return;
+  for (const hop of flattenProxyChain(proxy)) {
+    if (hop.mode === "local-clash") {
+      throw new CloudProfileEditorError("Local Clash proxy is only available in Local mode", 400);
+    }
+  }
+}
+
+function assertCloudAllowedProxySet(set: Record<string, unknown>): void {
+  const modeRaw = typeof set.proxyMode === "string" ? set.proxyMode.trim().toLowerCase() : "";
+  const preModeRaw = typeof set.preProxyMode === "string" ? set.preProxyMode.trim().toLowerCase() : "";
+  if (modeRaw === "local-clash" || preModeRaw === "local-clash") {
+    throw new CloudProfileEditorError("Local Clash proxy is only available in Local mode", 400);
+  }
+  const typeRaw = typeof set.proxyType === "string" ? set.proxyType.trim().toLowerCase() : "";
+  const preTypeRaw = typeof set.preProxyType === "string" ? set.preProxyType.trim().toLowerCase() : "";
+  if (typeRaw === "local-clash" || preTypeRaw === "local-clash") {
+    throw new CloudProfileEditorError("Local Clash proxy is only available in Local mode", 400);
+  }
+  try {
+    if ("proxy" in set && set.proxy !== undefined && set.proxy !== null) {
+      if (typeof set.proxy === "string" && set.proxy.trim()) {
+        assertCloudAllowedProxy(parseStrictProxy(set.proxyType ?? "http", set.proxy));
+      } else if (typeof set.proxy === "object") {
+        assertCloudAllowedProxy(normalizeProxySpec(set.proxy as ProxyInput));
+      }
+    }
+    if ("preProxy" in set && set.preProxy !== undefined && set.preProxy !== null) {
+      if (typeof set.preProxy === "string" && set.preProxy.trim()) {
+        assertCloudAllowedProxy(parseStrictProxy(resolveManualPreProxyType(set.preProxyType ?? "http", set.preProxy), set.preProxy));
+      } else if (typeof set.preProxy === "object") {
+        assertCloudAllowedProxy(normalizeProxySpec(set.preProxy as ProxyInput));
+      }
+    }
+  } catch (err) {
+    if (err instanceof CloudProfileEditorError) throw err;
+    throw new CloudProfileEditorError(msg(err), 400);
+  }
+}
+
 function profileEngine(profile: unknown): "chromium" | "firefox" {
   return typeof profile === "object" && profile !== null && "engine" in profile && profile.engine === "firefox"
     ? "firefox"
@@ -187,7 +240,7 @@ export function listUiProfiles(store: ProfileStore): UiProfile[] {
       group: p.group,
       platform: p.platform ?? "",
       tags: p.tags ?? [],
-      proxy: p.proxy ? (isSingBoxProxy(p.proxy) ? proxyDisplaySummary(p.proxy) : proxyHostPort(p.proxy)) : null,
+      proxy: p.proxy ? (isMihomoProxy(p.proxy) ? proxyDisplaySummary(p.proxy) : proxyHostPort(p.proxy)) : null,
       ...(p.proxyError ? { proxyError: p.proxyError } : {}),
       timezone: p.timezone,
       cookieCount: p.cookies.length,
@@ -337,13 +390,38 @@ function storeSrc(value: unknown): string | null {
   return typeof value === "string" && /^[a-z0-9-]{1,64}$/.test(value) ? value : null;
 }
 
+function rejectUntrustedCrossOrigin(req: Request): Response | null {
+  const origin = req.headers.get("origin");
+  const fetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (origin !== null && origin !== new URL(req.url).origin) {
+    return Response.json({ ok: false, error: "cross-origin requests are forbidden" }, { status: 403 });
+  }
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    return Response.json({ ok: false, error: "cross-site requests are forbidden" }, { status: 403 });
+  }
+  return null;
+}
+
 function rejectUntrustedJsonMutation(req: Request): Response | null {
   if (!req.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
     return Response.json({ ok: false, error: "application/json is required" }, { status: 415 });
   }
+  return rejectUntrustedCrossOrigin(req);
+}
+
+/**
+ * CSRF guard for legacy profile mutation routes: blocks every cross-origin,
+ * sandboxed (`Origin: null`), cross-site (`Sec-Fetch-Site: cross-site`), or
+ * non-JSON browser POST while staying compatible with local non-browser callers
+ * that omit Content-Type.
+ */
+function rejectUntrustedProfileMutation(req: Request): Response | null {
+  const cross = rejectUntrustedCrossOrigin(req);
+  if (cross) return cross;
   const origin = req.headers.get("origin");
-  if (origin && origin !== new URL(req.url).origin) {
-    return Response.json({ ok: false, error: "cross-origin requests are forbidden" }, { status: 403 });
+  const fetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if ((origin !== null || fetchSite) && !req.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
+    return Response.json({ ok: false, error: "application/json is required" }, { status: 415 });
   }
   return null;
 }
@@ -620,11 +698,18 @@ function applyEdits(p: Profile, set: Record<string, unknown>): boolean {
     } else if (requestedMode === "local-clash") {
       nextProxy = buildLocalClashProxySpec();
     } else {
-      nextProxy = "proxy" in set
-        ? (typeof set.proxy === "object" && set.proxy !== null
-            ? normalizeProxySpec(set.proxy as ProxyInput)
-            : parseStrictProxy(set.proxyType ?? p.proxy?.type ?? "http", set.proxy))
-        : p.proxy ? { ...p.proxy } : null;
+      const keepExistingPrimaryMihomo = "proxy" in set
+        && typeof set.proxy === "string"
+        && !!p.proxy?.mihomo
+        && set.proxy.trim() === proxyLegacyString(p.proxy)
+        && String(set.proxyType ?? p.proxy.type).trim().toLowerCase() === p.proxy.type;
+      nextProxy = keepExistingPrimaryMihomo
+        ? structuredClone(p.proxy)
+        : "proxy" in set
+          ? (typeof set.proxy === "object" && set.proxy !== null
+              ? normalizeProxySpec(set.proxy as ProxyInput)
+              : parseStrictProxy(set.proxyType ?? p.proxy?.type ?? "http", set.proxy))
+          : p.proxy ? structuredClone(p.proxy) : null;
       const requestedPreMode = typeof set.preProxyMode === "string" ? set.preProxyMode.trim().toLowerCase() : "";
       if (requestedPreMode === "none") {
         if (nextProxy) {
@@ -635,9 +720,18 @@ function applyEdits(p: Profile, set: Record<string, unknown>): boolean {
         if (!nextProxy) throw new Error("pre-proxy requires a primary proxy");
         nextProxy = normalizeProxySpec({ ...nextProxy, preProxy: buildLocalClashProxySpec() });
       } else if ("preProxy" in set) {
-        const nextPre = typeof set.preProxy === "object" && set.preProxy !== null
-          ? normalizeProxySpec(set.preProxy as ProxyInput)
-          : parseProxySpec(set.preProxyType ?? p.proxy?.preProxy?.type ?? "http", set.preProxy);
+        const keepExistingPreMihomo = typeof set.preProxy === "string"
+          && !!p.proxy?.preProxy?.mihomo
+          && set.preProxy.trim() === proxyLegacyString(p.proxy.preProxy)
+          && String(set.preProxyType ?? p.proxy.preProxy.type).trim().toLowerCase() === p.proxy.preProxy.type;
+        const nextPre = keepExistingPreMihomo
+          ? structuredClone(p.proxy!.preProxy!)
+          : typeof set.preProxy === "object" && set.preProxy !== null
+            ? normalizeProxySpec(set.preProxy as ProxyInput)
+            : parseProxySpec(
+                resolveManualPreProxyType(set.preProxyType ?? p.proxy?.preProxy?.type ?? "http", set.preProxy),
+                set.preProxy,
+              );
         if (nextPre && !nextProxy) throw new Error("pre-proxy requires a primary proxy");
         if (nextProxy) {
           if (nextPre) nextProxy = normalizeProxySpec({ ...nextProxy, preProxy: nextPre });
@@ -939,13 +1033,18 @@ export async function handleUiRequest(
     return noStoreJson({ ok: true, hidden: config.servicesHidden === true });
   }
 
+  const isCloudModeRuntime = Boolean(options.cloudBrowser || options.appConfig?.read().mode === "cloud");
+
   // Local 3-mode network routing settings (Local Clash proxy URL + TUN rules helper).
   if (pathname === "/ui/api/network" && req.method === "GET") {
+    if (isCloudModeRuntime) {
+      return noStoreJson({ ok: false, error: "Local network settings are available in Local mode only" }, 400);
+    }
     const root = options.paths?.root ?? APPLICATION_ROOT;
     const ruleOpts = options.paths?.browser ? { browserRoot: options.paths.browser } : {};
     return noStoreJson({
       ok: true,
-      settings: readLocalNetworkSettings(),
+      settings: redactLocalNetworkSettings(readLocalNetworkSettings()),
       clashTunRules: buildClashTunRules(root, ruleOpts),
       clashVergeScript: buildClashVergeScript(root, ruleOpts),
     });
@@ -954,17 +1053,28 @@ export async function handleUiRequest(
   if (pathname === "/ui/api/network" && req.method === "POST") {
     const rejected = rejectUntrustedJsonMutation(req);
     if (rejected) return rejected;
+    if (isCloudModeRuntime) {
+      return noStoreJson({ ok: false, error: "Local network settings are available in Local mode only" }, 400);
+    }
     try {
-      const body = (await req.json().catch(() => ({}))) as { localClashUrl?: unknown; routeNodesViaSingBox?: unknown };
+      const body = (await req.json().catch(() => ({}))) as {
+        localClashUrl?: unknown;
+        routeNodesViaMihomo?: unknown;
+        routeNodesViaSingBox?: unknown;
+      };
       const settings = writeLocalNetworkSettings({
         ...(body.localClashUrl !== undefined ? { localClashUrl: String(body.localClashUrl) } : {}),
-        ...(typeof body.routeNodesViaSingBox === "boolean" ? { routeNodesViaSingBox: body.routeNodesViaSingBox } : {}),
+        ...(typeof body.routeNodesViaMihomo === "boolean"
+          ? { routeNodesViaMihomo: body.routeNodesViaMihomo }
+          : typeof body.routeNodesViaSingBox === "boolean"
+            ? { routeNodesViaMihomo: body.routeNodesViaSingBox }
+            : {}),
       });
       const root = options.paths?.root ?? APPLICATION_ROOT;
       const ruleOpts = options.paths?.browser ? { browserRoot: options.paths.browser } : {};
       return noStoreJson({
         ok: true,
-        settings,
+        settings: redactLocalNetworkSettings(settings),
         clashTunRules: buildClashTunRules(root, ruleOpts),
         clashVergeScript: buildClashVergeScript(root, ruleOpts),
       });
@@ -974,6 +1084,11 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/network/detect-clash" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
+    if (isCloudModeRuntime) {
+      return noStoreJson({ ok: false, error: "Local Clash detection is available in Local mode only" }, 400);
+    }
     const detected = await detectLocalClashProxies();
     return noStoreJson({ ok: true, detected });
   }
@@ -1003,6 +1118,8 @@ export async function handleUiRequest(
         });
       }
       if (pathname === "/ui/api/webdav/test" && req.method === "POST") {
+        const rejected = rejectUntrustedJsonMutation(req);
+        if (rejected) return rejected;
         const body = (await req.json().catch(() => ({}))) as WebDavSyncConfigPatch;
         const saved = readWebDavConfig(stateRoot);
         const merged = {
@@ -1017,6 +1134,8 @@ export async function handleUiRequest(
         return noStoreJson(result);
       }
       if (pathname === "/ui/api/webdav/preview" && req.method === "POST") {
+        const rejected = rejectUntrustedJsonMutation(req);
+        if (rejected) return rejected;
         const body = (await req.json().catch(() => ({}))) as { captureLive?: boolean };
         const preview = await previewWebDavSync(stateRoot, store, { captureLiveSession }, {
           captureLive: body?.captureLive !== false,
@@ -1073,9 +1192,10 @@ export async function handleUiRequest(
         throw new Error("invalid proxy input");
       }
       const normalized = normalizeProxySpec(body.proxy as ProxyInput);
-      if (!normalized || (!isSingBoxProxy(normalized) && normalized.type !== "http" && normalized.type !== "socks5")) {
+      if (!normalized || (!isMihomoProxy(normalized) && normalized.type !== "http" && normalized.type !== "https" && normalized.type !== "socks5")) {
         throw new Error("unsupported proxy input");
       }
+      if (isCloudModeRuntime) assertCloudAllowedProxy(normalized);
       proxy = normalized;
     } catch {
       return noStoreJson({ ok: false, error: "Invalid proxy settings" }, 400);
@@ -1620,7 +1740,9 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/proxy-pool" || pathname.startsWith("/ui/api/proxy-pool/")) {
-    if (remote) return noStoreJson({ ok: false, error: "Proxy pool is unavailable in legacy remote mode" }, 400);
+    if (remote || isCloudModeRuntime) {
+      return noStoreJson({ ok: false, error: "Proxy pool is available in Local mode only" }, 400);
+    }
     if (req.method !== "GET") {
       const rejected = rejectUntrustedJsonMutation(req);
       if (rejected) return rejected;
@@ -1660,7 +1782,7 @@ export async function handleUiRequest(
     (pathname === "/ui/api/profiles/cookies" && req.method === "POST");
   const cloudEditorRoute =
     (req.method === "GET" && /^\/ui\/api\/profiles\/[^/]+$/.test(pathname)) ||
-    (req.method === "POST" && /^\/ui\/api\/profiles\/[^/]+\/update$/.test(pathname));
+    (req.method === "POST" && /^\/ui\/api\/profiles\/[^/]+\/(update|check-proxy)$/.test(pathname));
   // The extension registry stores files on this device. Cloud profiles and
   // folders sync assignment ids, then resolve matching local installs at launch.
   const cloudExtensionRoute =
@@ -1722,6 +1844,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/profiles" && req.method === "POST") {
+    const rejected = rejectUntrustedProfileMutation(req);
+    if (rejected) return rejected;
     // Create a new profile: unique id → unique seed → unique fingerprint/UA.
     try {
       const input = (await req.json()) as NewProfileInput;
@@ -1731,6 +1855,7 @@ export async function handleUiRequest(
         return Response.json({ ok: true, id });
       }
       const profile = buildNewProfile(input, (id) => !!store.getProfile(id));
+      if (options.cloudBrowser) assertCloudAllowedProxy(profile.proxy);
       if (!options.cloudBrowser) store.applyGroupExtensionDefaults(profile, null, false);
       // Best-effort: match the browser clock to the proxy's exit location. A
       // failed lookup keeps the host timezone.
@@ -1748,6 +1873,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/profiles/move" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     try {
       const body = (await req.json()) as { ids?: unknown; group?: unknown };
       const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
@@ -1770,6 +1897,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/profiles/delete" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     try {
       const body = (await req.json()) as { ids?: unknown };
       const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
@@ -1840,6 +1969,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/import" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     // In remote mode the local inbox isn't the source of truth — importing there
     // would write to the local launch-cache, never reaching the hub roster.
     if (remote) return Response.json({ ok: false, error: "remote mode: import via the hub (upload in the dashboard)" }, { status: 400 });
@@ -1853,6 +1984,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/import/upload" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     try {
       const form = await req.formData();
       const uploads: { name: string; bytes: Uint8Array }[] = [];
@@ -1865,7 +1998,10 @@ export async function handleUiRequest(
       }
       if (uploads.length === 0) return Response.json({ ok: false, error: "no files uploaded" }, { status: 400 });
       if (options.cloudBrowser) {
-        const prepared = await prepareImportBuffers(uploads, console.log, override, undefined, options.timezoneFetch);
+        const prepared = await prepareImportBuffers(uploads, console.log, override, undefined, options.timezoneFetch, undefined, true);
+        for (const { profile } of prepared.imports) {
+          assertCloudAllowedProxy(profile.proxy);
+        }
         await options.cloudBrowser.importProfiles(override.group!, prepared.imports.map(({ profile, sessionBundle }) => ({ ...profile, sessionBundle })));
         launcher.prefetchFirefoxFontPacks?.(prepared.imports.map(({ profile }) => profile));
         return Response.json({ ok: true, ...prepared.result });
@@ -1888,6 +2024,7 @@ export async function handleUiRequest(
         ? error.status
         : error instanceof CloudApiError ? error.status
         : error instanceof CloudRequestError ? 502
+        : /Local Clash proxy is only available in Local mode/i.test(msg(error)) ? 400
         : 500;
       return Response.json({ ok: false, error: msg(error) }, { status });
     }
@@ -1910,6 +2047,8 @@ export async function handleUiRequest(
   const CLOUD_EXPORT_BATCH = 16;
 
   if (pathname === "/ui/api/profiles/export" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     // Export selected profiles for offline editing. Replies with the finished
     // file directly (not JSON) so the browser saves it; the dashboard opts into
     // `stream: true` for newline-delimited progress + file records instead.
@@ -2065,6 +2204,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/profiles/update-file" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     // File-based bulk update (AdsPower "Update profile"): re-upload an edited
     // export. Rows matched to existing profiles by `id`; only columns present in
     // the file change. Unknown ids reported, never created.
@@ -2097,6 +2238,12 @@ export async function handleUiRequest(
           if (options.cloudBrowser) {
             const set = { ...cloudPending.get(u.id), ...u.set };
             delete set.customNo;
+            try {
+              assertCloudAllowedProxySet(set);
+            } catch (error) {
+              errors.push({ id: u.id, error: msg(error) });
+              continue;
+            }
             cloudPending.set(u.id, set);
             continue;
           }
@@ -2171,6 +2318,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/groups/create" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     if (remote) return Response.json({ ok: false, error: "remote mode: not supported" }, { status: 400 });
     try {
       const body = (await req.json()) as { name?: unknown; parentName?: unknown };
@@ -2185,6 +2334,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/groups/rename" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     if (remote) return Response.json({ ok: false, error: "remote mode: not supported" }, { status: 400 });
     try {
       const body = (await req.json()) as { from?: unknown; to?: unknown };
@@ -2219,6 +2370,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/groups/delete" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     if (remote) return Response.json({ ok: false, error: "remote mode: not supported" }, { status: 400 });
     try {
       const body = (await req.json()) as { name?: unknown };
@@ -2355,6 +2508,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/extensions/delete" && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     if (remote) return Response.json({ ok: false, error: "remote mode: not supported" }, { status: 400 });
     try {
       const body = (await req.json()) as { id?: unknown };
@@ -2598,9 +2753,14 @@ export async function handleUiRequest(
     return Response.json({ ok: true, code: r.code, secondsRemaining: r.secondsRemaining, period: r.period });
   }
 
-  // Single-profile edit detail (WITH secrets) for the Edit modal.
+  // Single-profile edit detail (WITH secrets) for the Edit modal (no-store + same-origin guarded; P1-7 fix).
   const single = pathname.match(/^\/ui\/api\/profiles\/([^/]+)$/);
   if (single && req.method === "GET") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) {
+      rejected.headers.set("Cache-Control", "no-store");
+      return rejected;
+    }
     const id = decodeURIComponent(single[1]!);
     if (options.cloudBrowser) {
       // A profile open on THIS device is edited live: its decrypted copy in the
@@ -2610,32 +2770,129 @@ export async function handleUiRequest(
       // Cloud connection is needed — so this branch stays ahead of that guard.
       if (options.cloudBrowser.canEditLive?.(id) === true) {
         const live = store.getProfile(id);
-        if (!live) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
-        return Response.json({ ok: true, profile: { ...profileEditView(live), liveEdit: true } });
+        if (!live) return noStoreJson({ ok: false, error: "no such profile" }, 404);
+        return noStoreJson({ ok: true, profile: { ...profileEditView(live), liveEdit: true } });
       }
       if (!options.cloudConnection) {
-        return Response.json({ ok: false, error: "AliasMode Cloud connection is unavailable" }, { status: 503 });
+        return noStoreJson({ ok: false, error: "AliasMode Cloud connection is unavailable" }, 503);
       }
       try {
         const editor = new CloudProfileEditor(options.cloudConnection.client, store, options.timezoneFetch);
-        return Response.json({ ok: true, profile: await editor.get(id) });
+        return noStoreJson({ ok: true, profile: await editor.get(id) });
       } catch (error) {
-        return Response.json(
+        return noStoreJson(
           { ok: false, error: msg(error) },
-          { status: cloudProfileEditorErrorStatus(error) },
+          cloudProfileEditorErrorStatus(error),
         );
       }
     }
     const p = remote
       ? await remote.getProfile(id).catch(() => null)
       : store.getProfile(id);
-    if (!p) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
-    return Response.json({ ok: true, profile: profileEditView(p) });
+    if (!p) return noStoreJson({ ok: false, error: "no such profile" }, 404);
+    return noStoreJson({ ok: true, profile: profileEditView(p) });
+  }
+
+  // Server-side proxy check for an already-saved profile (preserves full Mihomo/chain config without echoing secrets on GET; P1-7 / P2-8 fix).
+  const checkSaved = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/check-proxy$/);
+  if (checkSaved && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) {
+      rejected.headers.set("Cache-Control", "no-store");
+      return rejected;
+    }
+    const id = decodeURIComponent(checkSaved[1]!);
+    if (!isSafeProfileId(id)) return noStoreJson({ ok: false, error: PROFILE_ID_ERROR }, 400);
+    let p: Profile | null = null;
+    if (options.cloudBrowser) {
+      if (options.cloudBrowser.canEditLive?.(id) === true) {
+        p = store.getProfile(id);
+      } else {
+        if (!options.cloudConnection) {
+          return noStoreJson({ ok: false, error: "AliasMode Cloud connection is unavailable" }, 503);
+        }
+        try {
+          const authoritative = await options.cloudConnection.client.getProfile(id);
+          p = decodePortableProfile(authoritative.payload).profile;
+        } catch (error) {
+          return noStoreJson({ ok: false, error: msg(error) }, cloudProfileEditorErrorStatus(error));
+        }
+      }
+    } else {
+      p = remote
+        ? await remote.getProfile(id).catch(() => null)
+        : store.getProfile(id);
+    }
+    if (!p) return noStoreJson({ ok: false, error: "no such profile" }, 404);
+    let proxyToCheck: ProxySpec | null = p.proxy ? structuredClone(p.proxy) : null;
+    // Optional partial hop overrides allow Edit modal to test a changed pre-proxy or primary
+    // while preserving the unmodified saved native Mihomo hop server-side (P2-5 fix).
+    let body: Record<string, unknown> = {};
+    try {
+      const rawBody = await req.json();
+      if (rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)) {
+        body = rawBody as Record<string, unknown>;
+      }
+    } catch {}
+    try {
+      const hasPrimaryOverride = body.proxyMode !== undefined || body.proxy !== undefined;
+      const hasPreOverride = body.preProxyMode !== undefined || body.preProxy !== undefined;
+      if (hasPrimaryOverride || hasPreOverride) {
+        const savedPre = proxyToCheck?.preProxy ? structuredClone(proxyToCheck.preProxy) : undefined;
+        let nextPrimary: ProxySpec | null = proxyToCheck;
+        if (hasPrimaryOverride) {
+          const reqMode = typeof body.proxyMode === "string" ? body.proxyMode.trim().toLowerCase() : "";
+          if (reqMode === "direct") nextPrimary = null;
+          else if (reqMode === "local-clash") nextPrimary = buildLocalClashProxySpec();
+          else if (body.proxy && typeof body.proxy === "object") nextPrimary = normalizeProxySpec(body.proxy as ProxyInput);
+          else if (typeof body.proxy === "string") nextPrimary = parseStrictProxy(body.proxyType ?? "http", body.proxy);
+          if (nextPrimary && !hasPreOverride && savedPre && nextPrimary.mode !== "local-clash") {
+            nextPrimary = normalizeProxySpec({ ...nextPrimary, preProxy: savedPre });
+          }
+        }
+        if (hasPreOverride) {
+          const preMode = typeof body.preProxyMode === "string" ? body.preProxyMode.trim().toLowerCase() : "";
+          if (preMode === "none") {
+            if (nextPrimary?.preProxy) {
+              const { preProxy: _rm, ...rest } = nextPrimary;
+              nextPrimary = normalizeProxySpec(rest);
+            }
+          } else if (preMode === "local-clash") {
+            if (!nextPrimary || nextPrimary.mode === "local-clash") throw new Error("pre-proxy requires a primary proxy");
+            nextPrimary = normalizeProxySpec({ ...nextPrimary, preProxy: buildLocalClashProxySpec() });
+          } else if (body.preProxy !== undefined) {
+            if (!nextPrimary || nextPrimary.mode === "local-clash") throw new Error("pre-proxy requires a primary proxy");
+            const nextPre = typeof body.preProxy === "object" && body.preProxy !== null
+              ? normalizeProxySpec(body.preProxy as ProxyInput)
+              : parseStrictProxy(resolveManualPreProxyType(body.preProxyType ?? "http", body.preProxy), body.preProxy);
+            if (nextPre) {
+              nextPrimary = normalizeProxySpec({ ...nextPrimary, preProxy: nextPre });
+            } else if (nextPrimary.preProxy) {
+              const { preProxy: _rm, ...rest } = nextPrimary;
+              nextPrimary = normalizeProxySpec(rest);
+            }
+          }
+        }
+        proxyToCheck = nextPrimary;
+      }
+      if (options.cloudBrowser) assertCloudAllowedProxy(proxyToCheck);
+    } catch {
+      return noStoreJson({ ok: false, error: "Invalid proxy settings" }, 400);
+    }
+    if (!proxyToCheck) return noStoreJson({ ok: false, error: "Profile has no proxy configured" }, 400);
+    try {
+      const result = await (options.proxyCheck ?? ((px: ProxySpec) => runProxyCheck(px, { includeRisk: true })))(proxyToCheck);
+      return noStoreJson({ ok: true, ...proxyCheckView(result) });
+    } catch {
+      return noStoreJson({ ok: false, error: "Proxy check failed" }, 500);
+    }
   }
 
   // Apply edits to one profile (Edit modal save).
   const upd = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/update$/);
   if (upd && req.method === "POST") {
+    const rejected = rejectUntrustedProfileMutation(req);
+    if (rejected) return rejected;
     try {
       const id = decodeURIComponent(upd[1]!);
       if (!isSafeProfileId(id)) return Response.json({ ok: false, error: PROFILE_ID_ERROR }, { status: 400 });
@@ -2646,6 +2903,7 @@ export async function handleUiRequest(
         const set = body.set && typeof body.set === "object" && !Array.isArray(body.set)
           ? body.set as Record<string, unknown>
           : {};
+        assertCloudAllowedProxySet(set);
         // Open on this device → live edit of the local cached copy; the running
         // session's checkpoint/close sync carries the change to Cloud. The
         // coordinator commits through the same transition fence as close.
@@ -2657,7 +2915,14 @@ export async function handleUiRequest(
           // it, like the closed-profile Cloud editor does.
           delete set.customNo;
           // The open browser keeps its launch identity; a changed proxy or fingerprint applies at its next start.
-          const liveProxyChanged = applyEdits(live, set) && !live.timezoneManual;
+          let liveProxyChanged: boolean;
+          try {
+            liveProxyChanged = applyEdits(live, set) && !live.timezoneManual;
+          } catch (err) {
+            if (err instanceof CloudProfileEditorError) throw err;
+            throw new CloudProfileEditorError(msg(err), 400);
+          }
+          assertCloudAllowedProxy(live.proxy);
           if (liveProxyChanged && live.proxy && !("timezone" in set)) {
             const location = await lookupExitLocation(live.proxy, options.timezoneFetch);
             if (location) live.timezone = location.timezone;
@@ -2767,6 +3032,8 @@ export async function handleUiRequest(
 
   const restore = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/restore-session$/);
   if (restore && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     if (!options.cloudBrowser) {
       return Response.json({ ok: false, error: "Saved sessions are a Cloud feature" }, { status: 400 });
     }
@@ -2782,6 +3049,8 @@ export async function handleUiRequest(
 
   const action = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/(open|close|clear-cache)$/);
   if (action && req.method === "POST") {
+    const rejected = rejectUntrustedCrossOrigin(req);
+    if (rejected) return rejected;
     const id = decodeURIComponent(action[1]!);
     if (options.cloudBrowser) {
       try {

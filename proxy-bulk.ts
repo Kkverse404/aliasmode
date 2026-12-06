@@ -1,7 +1,8 @@
 import { parse } from "csv-parse/sync";
 import { checkProxy, type ProxyCheckOptions, type ProxyCheckResult } from "./proxy-check.ts";
 import { fetchDirectEgress, type EgressInfo } from "./egress.ts";
-import { isSingBoxProxy, normalizeProxySpec, parseProxySpec, proxyDisplaySummary, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
+import { flattenProxyChain } from "./mihomo-config.ts";
+import { isMihomoProxy, normalizeProxySpec, parseProxySpec, proxyDisplaySummary, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
 import { parseProxyReplacementCsv } from "./proxy-replacements.ts";
 import type { ProxySpec } from "./types.ts";
 import type { ProxyCheckView, ProxyPreviewInput, ProxyProgressEvent, ProxyReplacementView, ProxyScope } from "./proxy-tools-types.ts";
@@ -46,13 +47,24 @@ export function replacementState(profile: ProxyInventoryProfile | undefined, nex
   return { status: "ready" };
 }
 
-export function buildProxyPreview(profiles: ProxyInventoryProfile[], input: ProxyPreviewInput): { rows: PlannedProxyReplacement[]; unusedProxies: number } {
+export function buildProxyPreview(
+  profiles: ProxyInventoryProfile[],
+  input: ProxyPreviewInput,
+  options: { allowLocalClash?: boolean } = {},
+): { rows: PlannedProxyReplacement[]; unusedProxies: number } {
+  const allowLocalClash = options.allowLocalClash !== false;
   if (!input || typeof input.input !== "string" || !input.input.trim()) throw new ProxyToolsError("Paste or upload replacement proxies");
   const selected = selectProxyProfiles(profiles, input.scope).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const byId = new Map(selected.map((p) => [p.id, p]));
   const rows: PlannedProxyReplacement[] = [];
   let unusedProxies = 0;
+  const assertAllowedNext = (next?: ProxySpec) => {
+    if (!allowLocalClash && next && flattenProxyChain(next).some((hop) => hop.mode === "local-clash")) {
+      throw new ProxyToolsError("Local Clash proxy is only available in Local mode");
+    }
+  };
   const add = (profile: ProxyInventoryProfile | undefined, next?: ProxySpec, code?: string) => {
+    assertAllowedNext(next);
     rows.push({
       view: {
         index: rows.length,
@@ -94,6 +106,7 @@ export function buildProxyPreview(profiles: ProxyInventoryProfile[], input: Prox
       const proxies = input.input.split(/\r?\n/).filter((line) => line.trim()).map((line) => {
         const proxy = parseProxySpec("http", line);
         if (!proxy) throw new Error("empty");
+        assertAllowedNext(proxy);
         return proxy;
       });
       const perProxy = input.profilesPerProxy ?? 1;
@@ -101,7 +114,8 @@ export function buildProxyPreview(profiles: ProxyInventoryProfile[], input: Prox
       selected.forEach((profile, index) => add(profile, proxies[Math.floor(index / perProxy)]));
       unusedProxies = Math.max(0, proxies.length - Math.ceil(selected.length / perProxy));
     } else throw new Error("mode");
-  } catch {
+  } catch (err) {
+    if (err instanceof ProxyToolsError) throw err;
     throw new ProxyToolsError("Invalid proxy input. Check the selected format and proxy settings.");
   }
   const targets = new Map<string, number>();
@@ -119,8 +133,10 @@ export async function checkProfileProxies(
   deps: {
     direct?: () => Promise<EgressInfo | null>;
     check?: (proxy: ProxySpec, options: ProxyCheckOptions) => Promise<ProxyCheckResult>;
+    allowLocalClash?: boolean;
   } = {},
 ): Promise<void> {
+  const allowLocalClash = deps.allowLocalClash !== false;
   const unique = new Map<string, { proxy: ProxySpec; row: ProxyCheckView }>();
   const excluded: ProxyCheckView[] = [];
   for (const profile of profiles) {
@@ -130,15 +146,28 @@ export async function checkProfileProxies(
       excluded.push({ ...base, status: profile.proxyError ? "invalid" : "missing" });
       continue;
     }
+    if (!allowLocalClash && flattenProxyChain(profile.proxy).some((hop) => hop.mode === "local-clash")) {
+      excluded.push({ ...base, status: "unsupported" });
+      continue;
+    }
+    const supported = isMihomoProxy(profile.proxy)
+      || profile.proxy.type === "http"
+      || profile.proxy.type === "https"
+      || profile.proxy.type === "socks5";
+    if (!supported) {
+      excluded.push({ ...base, status: "unsupported" });
+      continue;
+    }
     const key = proxyIdentityKey(profile.proxy);
     const group = unique.get(key);
     if (group) group.row.profiles.push(ref);
-    else unique.set(key, { proxy: profile.proxy, row: { ...base, status: !isSingBoxProxy(profile.proxy) && profile.proxy.type === "https" ? "unsupported" : "unavailable" } });
+    else unique.set(key, { proxy: profile.proxy, row: { ...base, status: "unavailable" } });
   }
   send({ type: "summary", selectedProfiles: profiles.length, uniqueProxies: unique.size, duplicatesSkipped: profiles.length - excluded.length - unique.size });
   for (const row of excluded) send({ type: "check", row });
   const items = [...unique.values()];
-  const direct = items.some((item) => item.row.status !== "unsupported") && !cancelled()
+  const shouldSkipDirect = (p: ProxySpec) => isMihomoProxy(p) || p.type === "https" || !!p.preProxy || p.mode === "local-clash";
+  const direct = items.some((item) => item.row.status !== "unsupported" && !shouldSkipDirect(item.proxy)) && !cancelled()
     ? await (deps.direct ?? (() => fetchDirectEgress()))().catch(() => null) : null;
   let index = 0, completed = 0;
   send({ type: "progress", phase: "checking", completed, total: items.length });
@@ -147,9 +176,14 @@ export async function checkProfileProxies(
       const item = items[index++]!;
       if (item.row.status !== "unsupported") {
         try {
+          const skipDirect = shouldSkipDirect(item.proxy);
+          const checkOpts: ProxyCheckOptions = {
+            direct: skipDirect ? null : direct,
+            ...(skipDirect ? { skipDirect: true } : {}),
+          };
           const result = await (deps.check
-            ? deps.check(item.proxy, { direct })
-            : checkProxy(item.proxy, { direct, includeRisk: true }));
+            ? deps.check(item.proxy, checkOpts)
+            : checkProxy(item.proxy, { ...checkOpts, includeRisk: true }));
           item.row = {
             ...item.row,
             status: result.status,

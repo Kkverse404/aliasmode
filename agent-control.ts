@@ -350,7 +350,7 @@ export class AgentControlSession {
       if (this.deps.store.getLaunch(profileId)) throw agentError("profile_open", "close the profile before editing it");
       let proxyChanged: boolean;
       try {
-        proxyChanged = applyProfileEdits(profile, set);
+        proxyChanged = applyProfileEdits(profile, set, { allowLocalClash: true, preservePreProxy: true });
       } catch (error) {
         throw agentError("invalid_request", error instanceof Error ? error.message : String(error));
       }

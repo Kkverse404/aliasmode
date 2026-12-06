@@ -26,6 +26,7 @@ import type { RemoteCoordinator } from "./remote.ts";
 import type { Profile, ProxySpec } from "./types.ts";
 import { buildNewProfile, type NewProfileInput } from "./create.ts";
 import { attachTimezones, lookupExitLocation } from "./geoip.ts";
+import { flattenProxyChain } from "./mihomo-config.ts";
 import { normalizeProxySpec, proxyIdentityKey } from "./proxy.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
 import { isValidProfileName } from "./profile-validation.ts";
@@ -271,6 +272,10 @@ export async function handleUserApi(
         return ok({ id });
       }
       const profile = buildNewProfile(input, (id) => !!store.getProfile(id));
+      // Reject Cloud-forbidden local-clash BEFORE GeoIP lookup so no local 127.0.0.1 probe fires (R8 P1-6 fix).
+      if (roster?.createProfile && profile.proxy && flattenProxyChain(profile.proxy).some((hop) => hop.mode === "local-clash")) {
+        throw new Error("Local Clash proxy is only available in Local mode");
+      }
       // Match the browser clock to the proxy's geo, exactly as /ui/api create and
       // AdsPower's automatic_timezone do. Best-effort: never fail create on geoip.
       if (profile.proxy) {

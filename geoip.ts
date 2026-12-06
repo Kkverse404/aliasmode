@@ -69,8 +69,11 @@ export async function openSocks5Tunnel(
   port: number,
   timeoutMs: number,
   onSocket?: (socket: Socket) => void,
+  connectSocket?: () => Socket,
 ): Promise<Socket> {
-  const socket = netConnect({ host: proxy.host, port: Number(proxy.port) });
+  const socket = connectSocket
+    ? connectSocket()
+    : netConnect({ host: proxy.host, port: Number(proxy.port) });
   onSocket?.(socket);
   socket.setNoDelay(true);
   try {

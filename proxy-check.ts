@@ -8,8 +8,8 @@ import {
   type EgressLookupOptions,
 } from "./egress.ts";
 import { lookupIpRisk, type IpNetworkType, type IpRiskInfo, type IpRiskLevel } from "./ip-risk.ts";
-import { resolveRuntimeProxy, shouldRouteNodesViaSingBox } from "./local-network.ts";
-import { isSingBoxProxy, normalizeProxySpec, type ProxyInput } from "./proxy.ts";
+import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.ts";
+import { isMihomoProxy, normalizeProxySpec, type ProxyInput } from "./proxy.ts";
 import { startProxyRelay, startProxyRelayForSpec, type ProxyRelay, type RelayOptions, type UpstreamProxy } from "./proxy-relay.ts";
 import type { ProxySpec } from "./types.ts";
 
@@ -65,7 +65,7 @@ export interface ProxyCheckOptions extends EgressLookupOptions {
   specRelayFactory?: SpecRelayFactory;
   /** Number of egress check attempts (default 3 for single-proxy check; set 1 for fast node pool checks). */
   attempts?: number;
-  /** Reuse a single relay across latency probe and egress attempt(s). Defaults to true for sing-box, local-clash, or 1-attempt checks. */
+  /** Reuse a single relay across latency probe and egress attempt(s). Defaults to true for Mihomo, local-clash, or 1-attempt checks. */
   reuseRelay?: boolean;
   /** Decouple latency testing onto lightweight Anycast HTTP 204 endpoints (default true when using default egress endpoints). */
   measureLatency?: boolean;
@@ -77,14 +77,18 @@ export interface ProxyCheckOptions extends EgressLookupOptions {
   includeRisk?: boolean;
   /** Bulk runs share the direct-IP lookup, including a failed lookup (null). */
   direct?: EgressInfo | null;
-  /** True when direct-IP comparison was intentionally skipped (e.g. sing-box or chained pool nodes) rather than offline. */
+  /** True when direct-IP comparison was intentionally skipped (e.g. Mihomo or chained pool nodes) rather than offline. */
   skipDirect?: boolean;
 }
 
 function safeFailureReason(logs: readonly string[]): ProxyConnectionFailureReason {
   const text = logs.join("\n");
-  if (/\b407\b|auth(?:entication)?|credential/i.test(text)) return "authentication_failed";
-  if (/ENOTFOUND|EAI_AGAIN|no such host|name.+resolv/i.test(text)) return "dns_failed";
+  if (/\b407\b|\bauth(?:entication)?\b|credential|rejected\s+username\/password|invalid\s+(?:username|password|auth)\b|socks5.*\bauth(?:entication)?\b/i.test(text)) {
+    return "authentication_failed";
+  }
+  if (/ENOTFOUND|EAI_AGAIN|no such host|name.+resolv|dns\s+resolve\s+failed|couldn't\s+find\s+ip|lookup\s+.*no\s+such\s+host|host\s+could\s+not\s+be\s+(?:safely\s+)?resolved/i.test(text)) {
+    return "dns_failed";
+  }
   if (/timed?\s*out|timeout|deadline exceeded/i.test(text)) return "timeout";
   if (/ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|refused|network is unreachable/i.test(text)) return "unreachable";
   return "connection_failed";
@@ -256,7 +260,9 @@ async function proxyAttempt(
     const fastFail = options.measure204 === true && latency204Ms === null && hasRelayOutboundError(logs);
     const attempt = await runEgressAttempt(proxiedFetch, options, logs, fastFail);
     return { attempt, latency204Ms };
-  } catch {
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (errMsg) logs.push(errMsg);
     return { attempt: { info: null, reason: safeFailureReason(logs) }, latency204Ms: null };
   } finally {
     relay?.close();
@@ -302,7 +308,9 @@ async function runAttemptsOnSharedRelay(
       Array.from({ length: attemptCount }, () => runEgressAttempt(proxiedFetch, options, logs, fastFail)),
     );
     return { attempts, latency204Ms };
-  } catch {
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (errMsg) logs.push(errMsg);
     const reason = safeFailureReason(logs);
     return {
       attempts: Array.from({ length: attemptCount }, () => ({ info: null, reason })),
@@ -321,14 +329,15 @@ export async function checkProxy(
   const normalized = normalizeProxySpec(input);
   if (!normalized) throw new Error("proxy is required");
   const proxy = resolveRuntimeProxy(normalized) ?? normalized;
-  if (!isSingBoxProxy(proxy) && proxy.type !== "http" && proxy.type !== "socks5") {
-    throw new Error("unsupported proxy type (use http or socks5)");
+  if (!isMihomoProxy(proxy) && proxy.type !== "http" && proxy.type !== "https" && proxy.type !== "socks5") {
+    throw new Error("unsupported proxy type (use http, https, socks5, or a Mihomo protocol)");
   }
 
   const fetchFn = options.fetchFn ?? fetch;
   const relayFactory = options.relayFactory ?? startProxyRelay;
-  const useSpecRelay = isSingBoxProxy(proxy)
-    || (!options.relayFactory && proxy.mode !== "local-clash" && shouldRouteNodesViaSingBox(proxy));
+  const useSpecRelay = isMihomoProxy(proxy)
+    || proxy.type === "https"
+    || (!options.relayFactory && proxy.mode !== "local-clash" && shouldRouteNodesViaMihomo(proxy));
   const attemptCount = Number.isInteger(options.attempts) && options.attempts! >= 1 ? options.attempts! : ATTEMPT_COUNT;
   const reuseRelay = options.reuseRelay ?? (useSpecRelay || attemptCount === 1 || proxy.mode === "local-clash");
   const measure204 = options.measureLatency ?? (options.endpoints === undefined || options.latencyEndpoints !== undefined);
@@ -337,7 +346,7 @@ export async function checkProxy(
     options.skipDirect
     || proxy.mode === "local-clash"
     || normalized.mode === "local-clash"
-    || (options.direct === null && (isSingBoxProxy(proxy) || !!proxy.preProxy)),
+    || (options.direct === null && (isMihomoProxy(proxy) || proxy.type === "https" || !!proxy.preProxy)),
   );
 
   const [direct, probeRun] = await Promise.all([

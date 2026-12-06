@@ -45,8 +45,10 @@ import {
   platformFromUA, proxyServerFlag,
 } from "./fingerprint.ts";
 export { isMobileUserAgent } from "./fingerprint.ts";
-import { isSingBoxProxy } from "./proxy.ts";
-import { resolveRuntimeProxy, shouldRouteNodesViaSingBox } from "./local-network.ts";
+import { isMihomoProxy, labelContainsProxySecret, proxyIdentityKey } from "./proxy.ts";
+import { flattenProxyChain } from "./mihomo-config.ts";
+import { isMihomoProxyType } from "./mihomo-uri.ts";
+import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.ts";
 import { startProxyRelayForSpec, type ProxyRelay } from "./proxy-relay.ts";
 import type { SearchProviderBootstrapOptions, SearchProviderSetupResult } from "./search-provider.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
@@ -96,13 +98,14 @@ function webRtcPolicy(profile: Profile): string {
   return profile.proxy ? "disable_non_proxied_udp" : "default_public_interface_only";
 }
 
-function needsProxyRelay(profile: Profile): boolean {
+export function needsProxyRelay(profile: Profile): boolean {
   const p = resolveRuntimeProxy(profile.proxy);
   return !!p && (
-    isSingBoxProxy(p)
+    isMihomoProxy(p)
+    || p.type === "https"
     || p.type === "socks5"
     || (p.type === "http" && !!p.user)
-    || (p.mode !== "local-clash" && p.type === "http" && shouldRouteNodesViaSingBox(p))
+    || (p.mode !== "local-clash" && p.type === "http" && shouldRouteNodesViaMihomo(p))
   );
 }
 
@@ -375,12 +378,87 @@ export const LAUNCH_PERSONA_KEYS = [
   "timezone", "locale", "screenWidth", "screenHeight", "displayScale", "fingerprintSeed", "extensions",
 ] as const satisfies readonly (keyof LaunchPersona)[];
 
+function launchProxyDigest(proxy: ProxySpec | null | undefined): string {
+  if (!proxy) return "";
+  return createHash("sha256").update(proxyIdentityKey(proxy)).digest("hex");
+}
+
+function hasProxyCredentialsOrUri(proxy: ProxySpec | null | undefined): boolean {
+  if (!proxy) return false;
+  if (proxy.user || proxy.pass || proxy.uri || proxy.mihomo) return true;
+  return proxy.preProxy ? hasProxyCredentialsOrUri(proxy.preProxy) : false;
+}
+
+/** Strip plaintext credentials, raw share URIs, secret labels, and Mihomo secret maps before writing launches.persona_json. */
+function redactLaunchProxy(proxy: ProxySpec | null | undefined, rootProxy: ProxySpec | null | undefined = proxy): ProxySpec | null {
+  if (!proxy) return null;
+  const checkRoot = rootProxy ?? proxy;
+  const safeLabel = proxy.label && !labelContainsProxySecret(proxy.label, checkRoot) ? proxy.label : undefined;
+  return {
+    type: proxy.type,
+    host: proxy.host,
+    port: proxy.port,
+    user: "",
+    pass: "",
+    ...(proxy.mode ? { mode: proxy.mode } : {}),
+    ...(safeLabel ? { label: safeLabel } : {}),
+    ...(proxy.preProxy ? { preProxy: redactLaunchProxy(proxy.preProxy, checkRoot)! } : {}),
+  };
+}
+
 export function launchPersona(profile: Profile): LaunchPersona {
   const persona: Record<string, unknown> = {};
   for (const key of LAUNCH_PERSONA_KEYS) {
+    if (key === "proxy") {
+      persona.proxy = redactLaunchProxy(profile.proxy);
+      persona.proxyDigest = launchProxyDigest(profile.proxy);
+      if (hasProxyCredentialsOrUri(profile.proxy)) persona.proxyRedacted = true;
+      continue;
+    }
     if (profile[key] !== undefined) persona[key] = structuredClone(profile[key]);
   }
   return persona as LaunchPersona;
+}
+
+function stripProxyLabels(proxy: ProxySpec | null | undefined): ProxySpec | null {
+  if (!proxy) return null;
+  const { label: _l, preProxy, ...rest } = proxy;
+  return {
+    ...rest,
+    ...(preProxy ? { preProxy: stripProxyLabels(preProxy)! } : {}),
+  };
+}
+
+function applyClaimedProxyLabels(target: ProxySpec, claimed: ProxySpec): void {
+  if (claimed.label !== undefined) target.label = claimed.label;
+  else delete target.label;
+  if (target.preProxy && claimed.preProxy) {
+    applyClaimedProxyLabels(target.preProxy, claimed.preProxy);
+  }
+}
+
+function hasStrippedLabelInChain(
+  full: ProxySpec | null | undefined,
+  redacted: ProxySpec | null | undefined,
+  depth = 0,
+): boolean {
+  if (!full || !redacted || depth > 16) return false;
+  if (full.label !== redacted.label) return true;
+  return hasStrippedLabelInChain(full.preProxy, redacted.preProxy, depth + 1);
+}
+
+/** True when a launch persona stripped proxy credentials/URI/mihomo and requires matching stored credentials (R9 P2-4 / R10 P2-4 / R13 P2-3 fix). */
+function launchProxyNeedsSecretRestore(launch: LaunchInfo): boolean {
+  if (launch.persona?.proxyDigest === undefined) return false;
+  if (launch.persona.proxyRedacted) return true;
+  const claimed = launch.persona.proxy ?? null;
+  if (claimed === null) return false;
+  if (flattenProxyChain(claimed).some((hop) => isMihomoProxyType(hop.type))) return true;
+  try {
+    return launchProxyDigest(redactLaunchProxy(claimed)) !== launch.persona.proxyDigest;
+  } catch {
+    return true;
+  }
 }
 
 /** The profile as its running browser was launched: stored values with the launch-time identity. */
@@ -388,6 +466,28 @@ export function launchedProfile(profile: Profile, launch: Pick<LaunchInfo, "pers
   if (!launch?.persona) return profile;
   const launched: Record<string, unknown> = { ...profile };
   for (const key of LAUNCH_PERSONA_KEYS) {
+    if (key === "proxy" && launch.persona.proxyDigest !== undefined) {
+      const claimedRedacted = launch.persona.proxy ?? null;
+      // Only reuse the full in-store ProxySpec when the launch record claims a matching non-null
+      // redacted proxy (ignoring display label) AND matches the launch-time identity digest.
+      // Preserve the launch-time label so label-only edits keep launchPersonaDigest intact while
+      // tampered launch.persona.proxy values are strictly rejected (P0-3 & P1-1 fix).
+      if (
+        claimedRedacted !== null
+        && !hasProxyCredentialsOrUri(claimedRedacted)
+        && profile.proxy !== null
+        && launchProxyDigest(profile.proxy) === launch.persona.proxyDigest
+        && isDeepStrictEqual(claimedRedacted, redactLaunchProxy(claimedRedacted, profile.proxy))
+        && isDeepStrictEqual(stripProxyLabels(redactLaunchProxy(profile.proxy)), stripProxyLabels(claimedRedacted))
+      ) {
+        const restored = structuredClone(profile.proxy);
+        applyClaimedProxyLabels(restored, claimedRedacted);
+        launched.proxy = restored;
+      } else {
+        launched.proxy = claimedRedacted ? redactLaunchProxy(claimedRedacted) : null;
+      }
+      continue;
+    }
     if (launch.persona[key] === undefined) delete launched[key];
     else launched[key] = structuredClone(launch.persona[key]);
   }
@@ -401,7 +501,13 @@ export function launchedProfile(profile: Profile, launch: Pick<LaunchInfo, "pers
 export function launchIdentityChanged(profile: Profile, launch: Pick<LaunchInfo, "persona"> | null | undefined): boolean {
   if (!launch?.persona) return false;
   const value = (v: unknown) => JSON.stringify(v === undefined || v === "" || (Array.isArray(v) && !v.length) ? null : v);
-  return LAUNCH_PERSONA_KEYS.some((key) => key !== "platform" && value(profile[key]) !== value(launch.persona![key]));
+  return LAUNCH_PERSONA_KEYS.some((key) => {
+    if (key === "platform") return false;
+    if (key === "proxy" && launch.persona!.proxyDigest !== undefined) {
+      return launchProxyDigest(profile.proxy) !== launch.persona!.proxyDigest;
+    }
+    return value(profile[key]) !== value(launch.persona![key]);
+  });
 }
 
 function cookieIsCurrent(c: CookieRecord): boolean {
@@ -1329,7 +1435,14 @@ export class Launcher {
    * Durable, secret-safe revision of every input that determines the browser
    * persona. Proxy credentials are covered by the hash but never persisted.
    */
-  private launchPersonaDigest(profile: Profile, binarySha256: string, headless: boolean, autofill = !!this.autofill): string {
+  private launchPersonaDigest(
+    profile: Profile,
+    binarySha256: string,
+    headless: boolean,
+    autofill = !!this.autofill,
+    proxyDigestOverride?: string,
+    legacyUnredactedProxy = false,
+  ): string {
     const extensions = (profile.extensions ?? []).map((id) => ({
       id,
       loadDir: this.store.getExtension(id)?.loadDir ?? null,
@@ -1343,7 +1456,8 @@ export class Launcher {
       windowScale: [this.windowWidthScale, this.windowHeightScale],
       ua: profile.ua,
       platform: profile.platform,
-      proxy: profile.proxy,
+      proxy: legacyUnredactedProxy ? profile.proxy : redactLaunchProxy(profile.proxy),
+      ...(!legacyUnredactedProxy && profile.proxy ? { proxyDigest: proxyDigestOverride ?? launchProxyDigest(profile.proxy) } : {}),
       ...(profile.proxy ? { proxyWebRtcPolicy: webRtcPolicy(profile) } : { webRtcPolicy: webRtcPolicy(profile) }),
       timezone: profile.timezone,
       ...(profile.locale ? { locale: profile.locale } : {}),
@@ -1378,10 +1492,73 @@ export class Launcher {
     if (launch.headless === undefined) {
       throw new Error("legacy launch is missing its headless mode");
     }
-    const expectedPersona = this.launchPersonaDigest(profile, approvedSha256, launch.headless);
-    // Pre-autofill browsers keep their exact persona and gain the helper only after a fresh launch.
-    const preAutofillPersona = this.launchPersonaDigest(profile, approvedSha256, launch.headless, false);
-    if (!launch.personaDigest || (launch.personaDigest !== expectedPersona && launch.personaDigest !== preAutofillPersona)) {
+    // Reject tampered launch.persona.proxy containing injected credentials/URI/mihomo fields (R8 P1-1 fix).
+    // Only use stored.proxy as the redaction root when its identity digest still matches launch.persona.proxyDigest
+    // so hot-editing a survivor to a new proxy whose credentials are a substring of the old benign label does not false-reject (R12 P2-3 fix).
+    if (
+      launch.persona?.proxyDigest !== undefined
+      && launch.persona.proxy !== undefined
+      && launch.persona.proxy !== null
+    ) {
+      const redactionRoot = (
+        stored.proxy
+        && launchProxyDigest(stored.proxy) === launch.persona.proxyDigest
+      )
+        ? stored.proxy
+        : launch.persona.proxy;
+      if (
+        hasProxyCredentialsOrUri(launch.persona.proxy)
+        || !isDeepStrictEqual(launch.persona.proxy, redactLaunchProxy(launch.persona.proxy, redactionRoot))
+      ) {
+        throw new Error("live browser launch persona proxy contains unexpected unredacted fields");
+      }
+    }
+    const proxyDigestOverride = launch.persona?.proxyDigest;
+    const accepted = new Set([
+      this.launchPersonaDigest(profile, approvedSha256, launch.headless, undefined, proxyDigestOverride),
+      // Pre-autofill browsers keep their exact persona and gain the helper only after a fresh launch.
+      this.launchPersonaDigest(profile, approvedSha256, launch.headless, false, proxyDigestOverride),
+    ]);
+    // 2dee2f5 legacy proxied survivors recorded schema:2 with unredacted `proxy` and no `proxyDigest`;
+    // keep this fallback valid even after first verification backfills `launch.persona` (P1-8 / P1-9 / R8 P2-3 fix).
+    if (profile.proxy) {
+      accepted.add(this.launchPersonaDigest(profile, approvedSha256, launch.headless, undefined, undefined, true));
+      accepted.add(this.launchPersonaDigest(profile, approvedSha256, launch.headless, false, undefined, true));
+      // If the legacy 2dee2f5 profile had a host-bearing display label stripped (at any hop in the chain)
+      // by redactLaunchProxy during persona backfill, also accept the unredacted stored.proxy digest ONLY
+      // when launch.persona.proxy exactly matches redactLaunchProxy(stored.proxy) and proxyDigest still matches
+      // (closes R9 P1-1 tampered-proxy hijack and R9 P2-3 chained preProxy.label Pass 2 failure).
+      if (
+        stored.proxy
+        && launch.persona?.proxyDigest !== undefined
+        && launchProxyDigest(stored.proxy) === launch.persona.proxyDigest
+        && isDeepStrictEqual(redactLaunchProxy(stored.proxy), launch.persona.proxy ?? null)
+        && hasStrippedLabelInChain(stored.proxy, profile.proxy)
+      ) {
+        const withStoredLabel: Profile = { ...profile, proxy: stored.proxy };
+        accepted.add(this.launchPersonaDigest(withStoredLabel, approvedSha256, launch.headless, undefined, undefined, true));
+        accepted.add(this.launchPersonaDigest(withStoredLabel, approvedSha256, launch.headless, false, undefined, true));
+      }
+      // 2dee2f5 legacy survivors without launch.persona whose raw stored proxy_json had an uppercase hostname before normalizeHost lowercasing (R14 P3-2 fix).
+      if (!launch.persona) {
+        const rawProxy = typeof this.store.getRawStoredProxy === "function" ? this.store.getRawStoredProxy(stored.id) : null;
+        if (
+          rawProxy
+          && typeof rawProxy.host === "string"
+          && rawProxy.host !== profile.proxy.host
+          && rawProxy.host.toLowerCase() === profile.proxy.host.toLowerCase()
+          && rawProxy.type === profile.proxy.type
+          && String(rawProxy.port ?? "") === profile.proxy.port
+          && String(rawProxy.user ?? "") === profile.proxy.user
+          && String(rawProxy.pass ?? "") === profile.proxy.pass
+        ) {
+          const withRawHost: Profile = { ...profile, proxy: rawProxy };
+          accepted.add(this.launchPersonaDigest(withRawHost, approvedSha256, launch.headless, undefined, undefined, true));
+          accepted.add(this.launchPersonaDigest(withRawHost, approvedSha256, launch.headless, false, undefined, true));
+        }
+      }
+    }
+    if (!launch.personaDigest || !accepted.has(launch.personaDigest)) {
       throw new Error("live browser persona or launch mode differs from the current approved profile revision");
     }
   }
@@ -1921,9 +2098,6 @@ export class Launcher {
     try {
       // A running browser is checked with the identity it was launched with; saved edits wait for its next start.
       const checked = launchedProfile(profile, this.store.getLaunch(profileId));
-      if (checked.proxy?.type === "https" && checked.proxy.user && !checked.proxy.preProxy) {
-        throw new BrowserLaunchError("preflight", "proxy_https_auth");
-      }
       this.assertHostCompatibility(checked);
       if (profile.engine === "firefox" && chromeArgs.length) throw new BrowserLaunchError("preflight", "firefox_arguments");
       approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
@@ -2114,9 +2288,6 @@ export class Launcher {
       profile = current!;
       profileSnapshot = JSON.stringify(profile);
       // The checks above saw the identity of the browser that ran; this launch uses the saved one.
-      if (profile.proxy?.type === "https" && profile.proxy.user && !profile.proxy.preProxy) {
-        throw new BrowserLaunchError("preflight", "proxy_https_auth");
-      }
       this.assertHostCompatibility(profile);
     }
     // The proxy exit is looked up once per launch. A missing or stale saved timezone (an import
@@ -2707,7 +2878,12 @@ export class Launcher {
     try {
       if (needsProxyRelay(profile)) {
         const proxy = profile.proxy!;
-        const relay = await startProxyRelayForSpec(proxy, { log: (m) => this.log(m) });
+        let relay: ProxyRelay;
+        try {
+          relay = await startProxyRelayForSpec(proxy, { log: (m) => this.log(m) });
+        } catch {
+          throw new BrowserLaunchError("relay_setup");
+        }
         this.closeRelay(profileId);
         this.relays.set(profileId, relay);
         launch.relayPort = relay.port;
@@ -3481,10 +3657,19 @@ export class Launcher {
    */
   /** True when this call reattached the relay. */
   private async ensureSurvivorRelay(stored: Profile, launch: LaunchInfo): Promise<boolean> {
+    if (this.relays.has(stored.id)) return false;
+    // Check redacted-secret mismatch BEFORE needsProxyRelay, because an authenticated HTTP
+    // proxy whose credentials were stripped from persona_json would otherwise look unauthenticated.
+    if (
+      launchProxyNeedsSecretRestore(launch)
+      && launch.persona?.proxyDigest !== undefined
+      && launchProxyDigest(stored.proxy) !== launch.persona.proxyDigest
+    ) {
+      throw new BrowserLaunchError("relay_setup");
+    }
     // The browser points at the relay for the proxy it was launched with.
     const profile = launchedProfile(stored, launch);
     if (!needsProxyRelay(profile)) return false;
-    if (this.relays.has(profile.id)) return false;
     if (!launch.relayPort) {
       throw new Error(`proxied survivor ${profile.id} predates the required relay; close it and reopen with the current manager`);
     }
@@ -3906,6 +4091,15 @@ export class Launcher {
       const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
       if (!launch || `${launch.debugPort}:${launch.startedAt}` !== generation) return null;
       this.assertStoredLaunchPersona(profile, launch, approvedBinarySha256);
+      // Hot-changed credentials on a redacted survivor cannot reattach its relay (P2-7 / R9 P2-4 fix).
+      if (
+        !this.relays.has(profileId)
+        && launchProxyNeedsSecretRestore(launch)
+        && launch.persona?.proxyDigest !== undefined
+        && launchProxyDigest(profile.proxy) !== launch.persona.proxyDigest
+      ) {
+        throw new Error("live proxied browser credentials changed while running and its relay cannot be restored");
+      }
       if (
         launch.engine !== "firefox"
         && launch.headless !== true

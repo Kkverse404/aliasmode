@@ -13,3 +13,12 @@ in web/fonts/Inter-LICENSE.txt.
 The speech voice and media device data in firefox-data/ comes from Camoufox,
 Copyright (c) 2024-2026 daijro and the Camoufox contributors, licensed under the
 MIT License. The full license text is in firefox-data/LICENSE.
+
+Mihomo (Clash Meta, https://github.com/MetaCubeX/mihomo, release tag v1.19.34)
+is third-party proxy software licensed under the GNU General Public License v3.0
+(https://www.gnu.org/licenses/gpl-3.0.html). It is NOT bundled in this repository
+or in AliasMode installers. When the user initiates installation or uses a
+Mihomo-routed proxy node without an existing local Mihomo binary, AliasMode
+downloads the pinned official release asset, verifies both the archive and
+extracted executable SHA-256 checksums, and verifies the managed executable
+SHA-256 before launch.

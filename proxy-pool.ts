@@ -1,5 +1,5 @@
 /**
- * Local proxy node pool, subscription sync, sing-box kernel management,
+ * Local proxy node pool, subscription sync, Mihomo kernel management,
  * node checking, and one-click batch profile assignment (including chain proxies).
  */
 
@@ -9,15 +9,30 @@ import { startProxyRelay, type ProxyRelay } from "./proxy-relay.ts";
 import { attachTimezones, type FetchLike } from "./geoip.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
 import { selectProxyProfiles, type ProxyInventoryProfile } from "./proxy-bulk.ts";
-import { isSingBoxProxy, normalizeProxySpec, proxyDisplaySummary, proxyIdentityKey, proxyLegacyString } from "./proxy.ts";
+import { isMihomoProxy, labelContainsProxySecret, normalizeProxySpec, proxyDisplaySummary, proxyIdentityKey, proxyLegacyString, proxyRedactedLabel } from "./proxy.ts";
 import { buildLocalClashProxySpec, readLocalNetworkSettings } from "./local-network.ts";
-import { fetchProxySubscription, parseSubscriptionContent } from "./proxy-subscription.ts";
-import { defaultSingBoxRuntimeRoot, ensureSingBoxBinary, singBoxKernelStatus } from "./singbox-runtime.ts";
+import { fetchProxySubscription, parseSubscriptionContent, sanitizeSubscriptionError } from "./proxy-subscription.ts";
+import { defaultMihomoRuntimeRoot, ensureMihomoBinary, mihomoKernelStatus } from "./mihomo-runtime.ts";
 import type { Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
 import type { UiRuntimeOptions } from "./ui.ts";
 import type { ProxyPoolNode, ProxySpec, ProxySubscription } from "./types.ts";
 import type { ProxyScope } from "./proxy-tools-types.ts";
+
+export interface ProxySubscriptionView {
+  id: string;
+  name: string;
+  /** Masked subscription URL (scheme + host only; query tokens & path secrets stripped). */
+  url: string;
+  hasUrl: boolean;
+  nodeCount: number;
+  /** Count of profiles currently using a proxy matching any node in this subscription. */
+  affectedProfiles?: number;
+  lastUpdatedAt: number;
+  lastError: string;
+  userInfo?: ProxySubscription["userInfo"];
+  createdAt: number;
+}
 
 export interface ProxyPoolNodeView {
   id: string;
@@ -28,9 +43,6 @@ export interface ProxyPoolNodeView {
   port: string;
   summary: string;
   hasChain: boolean;
-  /** Loopback-only editable value (share URI or host:port[:user:pass]) for quick profile fill. */
-  value: string;
-  proxy: ProxySpec;
   tags: string[];
   lastStatus: ProxyPoolNode["lastStatus"];
   lastReason: string;
@@ -45,6 +57,63 @@ export interface ProxyPoolNodeView {
   lastLatencyMs: number | null;
   lastCheckedAt: number;
   createdAt: number;
+}
+
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+
+function maskSubscriptionUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const hasPathOrQuery = (parsed.pathname && parsed.pathname !== "/") || !!parsed.search;
+    return `${parsed.protocol}//${parsed.host}${hasPathOrQuery ? "/…" : ""}`;
+  } catch {
+    return "[redacted]";
+  }
+}
+
+export function proxySubscriptionView(sub: ProxySubscription, affectedProfiles?: number): ProxySubscriptionView {
+  return {
+    id: sub.id,
+    name: sub.name,
+    url: maskSubscriptionUrl(sub.url),
+    hasUrl: Boolean(sub.url.trim()),
+    nodeCount: sub.nodeCount,
+    ...(affectedProfiles !== undefined ? { affectedProfiles } : {}),
+    lastUpdatedAt: sub.lastUpdatedAt,
+    lastError: sub.lastError,
+    ...(sub.userInfo ? { userInfo: sub.userInfo } : {}),
+    createdAt: sub.createdAt,
+  };
+}
+
+function countAffectedProfilesBySub(store: ProfileStore, allNodes: ProxyPoolNode[]): Map<string, number> {
+  const keysBySub = new Map<string, Set<string>>();
+  for (const node of allNodes) {
+    if (!node.subscriptionId) continue;
+    let set = keysBySub.get(node.subscriptionId);
+    if (!set) {
+      set = new Set();
+      keysBySub.set(node.subscriptionId, set);
+    }
+    set.add(proxyIdentityKey(node.proxy));
+  }
+  const counts = new Map<string, number>();
+  if (!keysBySub.size) return counts;
+  for (const profile of store.listProfiles()) {
+    if (!profile.proxy) continue;
+    const pKey = proxyIdentityKey(profile.proxy);
+    const { preProxy: _pre, ...primaryOnly } = profile.proxy;
+    const primaryKey = profile.proxy.preProxy ? proxyIdentityKey(primaryOnly) : null;
+    const preKey = profile.proxy.preProxy ? proxyIdentityKey(profile.proxy.preProxy) : null;
+    for (const [subId, keys] of keysBySub) {
+      if (keys.has(pKey) || (primaryKey && keys.has(primaryKey)) || (preKey && keys.has(preKey))) {
+        counts.set(subId, (counts.get(subId) ?? 0) + 1);
+      }
+    }
+  }
+  return counts;
 }
 
 export interface ProxyPoolCheckResultItem {
@@ -70,17 +139,18 @@ export type ProxyPoolCheckStreamEvent =
   | { type: "error"; error: string };
 
 export function proxyPoolNodeView(node: ProxyPoolNode): ProxyPoolNodeView {
+  const safeName = node.name && !labelContainsProxySecret(node.name, node.proxy)
+    ? node.name
+    : proxyRedactedLabel({ ...node.proxy, preProxy: undefined, label: "" });
   return {
     id: node.id,
-    name: node.name,
+    name: safeName,
     subscriptionId: node.subscriptionId,
     type: node.proxy.type,
     host: node.proxy.host,
     port: node.proxy.port,
     summary: proxyDisplaySummary(node.proxy),
     hasChain: !!node.proxy.preProxy,
-    value: proxyLegacyString(node.proxy),
-    proxy: node.proxy,
     tags: node.tags,
     lastStatus: node.lastStatus,
     lastReason: node.lastReason ?? "",
@@ -127,7 +197,7 @@ async function fetchSubscriptionViaOptionalClash(
 }
 
 function shouldSkipDirectCompare(proxy: ProxySpec): boolean {
-  return isSingBoxProxy(proxy) || !!proxy.preProxy || proxy.mode === "local-clash";
+  return isMihomoProxy(proxy) || proxy.type === "https" || !!proxy.preProxy || proxy.mode === "local-clash";
 }
 
 function noStoreJson(body: unknown, status = 200): Response {
@@ -156,16 +226,20 @@ export async function handleProxyPoolRequest(
   deps: ProxyPoolRequestDeps = {},
 ): Promise<Response> {
   const { pathname } = new URL(req.url);
-  const runtimeRoot = options.paths?.browser ?? defaultSingBoxRuntimeRoot();
+  const runtimeRoot = options.paths?.browser ?? defaultMihomoRuntimeRoot();
 
   try {
     // GET /ui/api/proxy-pool
     if (pathname === "/ui/api/proxy-pool" && req.method === "GET") {
-      const subscriptions = store.listProxySubscriptions();
-      const nodes = store.listProxyNodes().map(proxyPoolNodeView);
+      const rawNodes = store.listProxyNodes();
+      const affectedCounts = countAffectedProfilesBySub(store, rawNodes);
+      const subscriptions = store.listProxySubscriptions().map((sub) =>
+        proxySubscriptionView(sub, affectedCounts.get(sub.id) ?? 0),
+      );
+      const nodes = rawNodes.map(proxyPoolNodeView);
       return noStoreJson({
         ok: true,
-        kernel: singBoxKernelStatus(runtimeRoot),
+        kernel: mihomoKernelStatus(runtimeRoot),
         subscriptions,
         nodes,
       });
@@ -173,13 +247,13 @@ export async function handleProxyPoolRequest(
 
     // GET /ui/api/proxy-pool/kernel
     if (pathname === "/ui/api/proxy-pool/kernel" && req.method === "GET") {
-      return noStoreJson({ ok: true, kernel: singBoxKernelStatus(runtimeRoot) });
+      return noStoreJson({ ok: true, kernel: mihomoKernelStatus(runtimeRoot) });
     }
 
     // POST /ui/api/proxy-pool/kernel/install
     if (pathname === "/ui/api/proxy-pool/kernel/install" && req.method === "POST") {
-      await ensureSingBoxBinary(runtimeRoot);
-      return noStoreJson({ ok: true, kernel: singBoxKernelStatus(runtimeRoot) });
+      await ensureMihomoBinary(runtimeRoot, { forceManaged: true });
+      return noStoreJson({ ok: true, kernel: mihomoKernelStatus(runtimeRoot) });
     }
 
     // POST /ui/api/proxy-pool/subscriptions  (add & sync)
@@ -221,9 +295,10 @@ export async function handleProxyPoolRequest(
         createdAt: now + idx,
       }));
       store.replaceSubscriptionNodes(subId, poolNodes);
+      const savedSub = store.getProxySubscription(subId);
       return noStoreJson({
         ok: true,
-        subscription: store.getProxySubscription(subId),
+        subscription: savedSub ? proxySubscriptionView(savedSub) : null,
         imported: poolNodes.length,
         skipped: parsed.skipped,
         format: parsed.format,
@@ -285,16 +360,17 @@ export async function handleProxyPoolRequest(
           };
         });
         store.replaceSubscriptionNodes(id, poolNodes);
+        const refreshedSub = store.getProxySubscription(id);
         return noStoreJson({
           ok: true,
-          subscription: store.getProxySubscription(id),
+          subscription: refreshedSub ? proxySubscriptionView(refreshedSub) : null,
           imported: poolNodes.length,
           preserved,
           skipped: parsed.skipped,
           format: parsed.format,
         });
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = sanitizeSubscriptionError(error);
         store.upsertProxySubscription({ ...existing, lastError: message });
         return noStoreJson({ ok: false, error: message }, 502);
       }
@@ -304,9 +380,27 @@ export async function handleProxyPoolRequest(
     const subDeleteMatch = pathname.match(/^\/ui\/api\/proxy-pool\/subscriptions\/([^/]+)$/);
     if (subDeleteMatch && req.method === "DELETE") {
       const id = decodeURIComponent(subDeleteMatch[1]!);
+      const subNodes = store.listProxyNodes(id);
+      const affectedProfiles = countAffectedProfilesBySub(store, subNodes).get(id) ?? 0;
       const deleted = store.deleteProxySubscription(id, true);
       if (!deleted) return noStoreJson({ ok: false, error: "Subscription not found" }, 404);
-      return noStoreJson({ ok: true, deleted: true });
+      return noStoreJson({ ok: true, deleted: true, affectedProfiles });
+    }
+
+    // POST /ui/api/proxy-pool/nodes/:id/reveal  (explicit user action to copy or populate profile editor)
+    const revealMatch = pathname.match(/^\/ui\/api\/proxy-pool\/nodes\/([^/]+)\/reveal$/);
+    if (revealMatch && req.method === "POST") {
+      const id = decodeURIComponent(revealMatch[1]!);
+      const node = store.getProxyNode(id);
+      if (!node) return noStoreJson({ ok: false, error: "Proxy node not found" }, 404);
+      return noStoreJson({
+        ok: true,
+        id: node.id,
+        type: node.proxy.type,
+        value: proxyLegacyString(node.proxy),
+        ...(node.proxy.label ? { label: node.proxy.label } : (node.name ? { label: node.name } : {})),
+        ...(node.proxy.mihomo ? { mihomo: node.proxy.mihomo } : {}),
+      });
     }
 
     // POST /ui/api/proxy-pool/nodes/import  (paste URIs / Base64 / Clash YAML / sing-box JSON)
@@ -314,6 +408,9 @@ export async function handleProxyPoolRequest(
       const body = (await req.json()) as { input?: unknown; tags?: unknown };
       const input = typeof body?.input === "string" ? body.input : "";
       if (!input.trim()) return noStoreJson({ ok: false, error: "Paste at least one proxy URI or node list" }, 400);
+      if (Buffer.byteLength(input, "utf8") > MAX_IMPORT_BYTES) {
+        return noStoreJson({ ok: false, error: "Import payload exceeds the 10 MiB safety limit" }, 413);
+      }
       const tags = Array.isArray(body?.tags) ? body.tags.map(String).map((t) => t.trim()).filter(Boolean) : [];
       const parsed = parseSubscriptionContent(input);
       if (!parsed.nodes.length) {
@@ -417,8 +514,8 @@ export async function handleProxyPoolRequest(
         onItem: (item: ProxyPoolCheckResultItem, completed: number, total: number) => void,
         isCancelled: () => boolean,
       ): Promise<{ results: ProxyPoolCheckResultItem[]; completed: number; cancelled: boolean }> => {
-        // Only fetch direct egress when at least one non-sing-box, non-chained, non-local-clash
-        // plain HTTP/SOCKS5 node is checked; skipping it for sing-box/chained nodes avoids both
+        // Only fetch direct egress when at least one non-Mihomo, non-chained, non-local-clash
+        // plain HTTP/SOCKS5 node is checked; skipping it for Mihomo/chained nodes avoids both
         // extra latency and Clash TUN false `proxy_bypassed` verdicts.
         const needsDirect = !injectedCheck && targets.some((node) => {
           const eff = effectiveById.get(node.id)!;
@@ -440,11 +537,74 @@ export async function handleProxyPoolRequest(
             const checkedAt = Date.now();
             let item: ProxyPoolCheckResultItem;
 
-            if (!isSingBoxProxy(effectiveProxy) && effectiveProxy.type === "https") {
+            const startedAt = Date.now();
+            try {
+              const skipDirect = shouldSkipDirectCompare(effectiveProxy);
+              const checkOpts: ProxyCheckOptions = {
+                attempts: 1,
+                reuseRelay: true,
+                measureLatency: true,
+                includeRisk,
+                direct: skipDirect ? null : sharedDirect,
+                skipDirect,
+                timeoutMs: 8_000,
+              };
+              const res = injectedCheck
+                ? await injectedCheck(effectiveProxy, checkOpts)
+                : await checkProxy(effectiveProxy, checkOpts);
+              const ok = res.status === "working" || res.status === "unstable";
+              const latencyMs = ok
+                ? (typeof res.latencyMs === "number" && Number.isFinite(res.latencyMs)
+                  ? Math.max(1, Math.round(res.latencyMs))
+                  : Math.max(1, Date.now() - startedAt))
+                : null;
+              const ip = res.ip ?? "";
+              const country = res.country ?? "";
+              const reason = res.status === "working" ? "" : (res.reason ?? "");
+              // If risk lookup was disabled and exit IP is unchanged, preserve existing risk metadata.
+              const preserveRisk = !includeRisk && ok && !!ip && ip === node.lastIp && node.lastRiskScore != null;
+              const city = res.city ?? (preserveRisk ? (node.lastCity ?? "") : "");
+              const isp = res.isp ?? (preserveRisk ? (node.lastIsp ?? "") : "");
+              const ipType = ((res.ipType ?? (preserveRisk ? (node.lastIpType ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastIpType"]>;
+              const riskScore = typeof res.riskScore === "number" && Number.isFinite(res.riskScore)
+                ? Math.max(0, Math.min(100, Math.round(res.riskScore)))
+                : (preserveRisk ? (node.lastRiskScore ?? null) : null);
+              const riskLevel = ((res.riskLevel ?? (preserveRisk ? (node.lastRiskLevel ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastRiskLevel"]>;
+              const riskFlags = Array.isArray(res.riskFlags)
+                ? res.riskFlags
+                : (preserveRisk ? (node.lastRiskFlags ?? []) : []);
+              const doneAt = Date.now();
+              store.updateProxyNodeCheck(node.id, res.status, ip, country, latencyMs, doneAt, {
+                reason,
+                city,
+                isp,
+                ipType,
+                riskScore,
+                riskLevel,
+                riskFlags,
+              });
               item = {
                 id: node.id,
-                status: "unavailable",
-                reason: "unsupported",
+                status: res.status,
+                reason,
+                ip,
+                country,
+                city,
+                isp,
+                ipType,
+                riskScore,
+                riskLevel,
+                riskFlags,
+                latencyMs,
+                checkedAt: doneAt,
+              };
+            } catch {
+              const doneAt = Date.now();
+              store.updateProxyNodeCheck(node.id, "failed", "", "", null, doneAt, { reason: "connection_failed" });
+              item = {
+                id: node.id,
+                status: "failed",
+                reason: "connection_failed",
                 ip: "",
                 country: "",
                 city: "",
@@ -454,90 +614,8 @@ export async function handleProxyPoolRequest(
                 riskLevel: "",
                 riskFlags: [],
                 latencyMs: null,
-                checkedAt,
+                checkedAt: doneAt,
               };
-              store.updateProxyNodeCheck(node.id, "unavailable", "", "", null, checkedAt, { reason: "unsupported" });
-            } else {
-              const startedAt = Date.now();
-              try {
-                const skipDirect = shouldSkipDirectCompare(effectiveProxy);
-                const checkOpts: ProxyCheckOptions = {
-                  attempts: 1,
-                  reuseRelay: true,
-                  measureLatency: true,
-                  includeRisk,
-                  direct: skipDirect ? null : sharedDirect,
-                  skipDirect,
-                  timeoutMs: 8_000,
-                };
-                const res = injectedCheck
-                  ? await injectedCheck(effectiveProxy, checkOpts)
-                  : await checkProxy(effectiveProxy, checkOpts);
-                const ok = res.status === "working" || res.status === "unstable";
-                const latencyMs = ok
-                  ? (typeof res.latencyMs === "number" && Number.isFinite(res.latencyMs)
-                    ? Math.max(1, Math.round(res.latencyMs))
-                    : Math.max(1, Date.now() - startedAt))
-                  : null;
-                const ip = res.ip ?? "";
-                const country = res.country ?? "";
-                const reason = res.status === "working" ? "" : (res.reason ?? "");
-                // If risk lookup was disabled and exit IP is unchanged, preserve existing risk metadata.
-                const preserveRisk = !includeRisk && ok && !!ip && ip === node.lastIp && node.lastRiskScore != null;
-                const city = res.city ?? (preserveRisk ? (node.lastCity ?? "") : "");
-                const isp = res.isp ?? (preserveRisk ? (node.lastIsp ?? "") : "");
-                const ipType = ((res.ipType ?? (preserveRisk ? (node.lastIpType ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastIpType"]>;
-                const riskScore = typeof res.riskScore === "number" && Number.isFinite(res.riskScore)
-                  ? Math.max(0, Math.min(100, Math.round(res.riskScore)))
-                  : (preserveRisk ? (node.lastRiskScore ?? null) : null);
-                const riskLevel = ((res.riskLevel ?? (preserveRisk ? (node.lastRiskLevel ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastRiskLevel"]>;
-                const riskFlags = Array.isArray(res.riskFlags)
-                  ? res.riskFlags
-                  : (preserveRisk ? (node.lastRiskFlags ?? []) : []);
-                const doneAt = Date.now();
-                store.updateProxyNodeCheck(node.id, res.status, ip, country, latencyMs, doneAt, {
-                  reason,
-                  city,
-                  isp,
-                  ipType,
-                  riskScore,
-                  riskLevel,
-                  riskFlags,
-                });
-                item = {
-                  id: node.id,
-                  status: res.status,
-                  reason,
-                  ip,
-                  country,
-                  city,
-                  isp,
-                  ipType,
-                  riskScore,
-                  riskLevel,
-                  riskFlags,
-                  latencyMs,
-                  checkedAt: doneAt,
-                };
-              } catch {
-                const doneAt = Date.now();
-                store.updateProxyNodeCheck(node.id, "failed", "", "", null, doneAt, { reason: "connection_failed" });
-                item = {
-                  id: node.id,
-                  status: "failed",
-                  reason: "connection_failed",
-                  ip: "",
-                  country: "",
-                  city: "",
-                  isp: "",
-                  ipType: "",
-                  riskScore: null,
-                  riskLevel: "",
-                  riskFlags: [],
-                  latencyMs: null,
-                  checkedAt: doneAt,
-                };
-              }
             }
             results.push(item);
             completed++;
@@ -571,7 +649,7 @@ export async function handleProxyPoolRequest(
               }, isCancelled);
               send({ type: "done", completed: out.completed, total: targets.length, cancelled: out.cancelled });
             } catch (error) {
-              send({ type: "error", error: error instanceof Error ? error.message : String(error) });
+              send({ type: "error", error: sanitizeSubscriptionError(error) });
             } finally {
               try { controller.close(); } catch {}
             }
@@ -607,7 +685,9 @@ export async function handleProxyPoolRequest(
       const skipFailed = body?.skipFailed !== false;
       const foundNodes = nodeIds.map((id) => store.getProxyNode(id)).filter((n): n is ProxyPoolNode => !!n);
       if (!foundNodes.length) return noStoreJson({ ok: false, error: "None of the selected proxy nodes exist" }, 404);
-      const nodes = skipFailed ? foundNodes.filter((n) => n.lastStatus !== "failed") : foundNodes;
+      const nodes = skipFailed
+        ? foundNodes.filter((n) => n.lastStatus !== "failed" && n.lastStatus !== "unavailable")
+        : foundNodes;
       const skippedFailedNodes = foundNodes.length - nodes.length;
       if (!nodes.length) {
         return noStoreJson({ ok: false, error: "All selected proxy nodes are marked as failed" }, 400);
@@ -662,7 +742,17 @@ export async function handleProxyPoolRequest(
         }
         const landingNode = nodes[nodeIndex]!;
         try {
-          const nextProxy = preProxySpec && preProxyNodeId !== landingNode.id
+          const { preProxy: _lp, ...landingPrimary } = landingNode.proxy;
+          const isSelfLoop = Boolean(
+            preProxySpec && (
+              preProxyNodeId === landingNode.id
+              || proxyIdentityKey(landingPrimary) === proxyIdentityKey(preProxySpec)
+            ),
+          );
+          if (isSelfLoop) {
+            throw new Error("proxy and pre-proxy cannot reference the same node");
+          }
+          const nextProxy = preProxySpec
             ? normalizeProxySpec({ ...landingNode.proxy, preProxy: preProxySpec })!
             : landingNode.proxy;
           const stored = store.getProfile(target.id);
@@ -691,7 +781,7 @@ export async function handleProxyPoolRequest(
             profileId: target.id,
             name: target.name,
             status: "failed",
-            reason: error instanceof Error ? error.message : String(error),
+            reason: sanitizeSubscriptionError(error),
           });
         }
       }
@@ -702,6 +792,6 @@ export async function handleProxyPoolRequest(
     return noStoreJson({ ok: false, error: "Unknown proxy pool operation" }, 404);
   } catch (error) {
     const status = error instanceof SyntaxError ? 400 : 400;
-    return noStoreJson({ ok: false, error: error instanceof Error ? error.message : String(error) }, status);
+    return noStoreJson({ ok: false, error: sanitizeSubscriptionError(error) }, status);
   }
 }

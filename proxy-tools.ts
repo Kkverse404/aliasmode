@@ -72,7 +72,7 @@ export async function handleProxyToolsRequest(
     };
     if (state.applying && action !== "check") throw new ProxyToolsError("Replacement is still running", 409);
     if (action === "preview") {
-      const built = buildProxyPreview(await inventory(), body as ProxyPreviewInput);
+      const built = buildProxyPreview(await inventory(), body as ProxyPreviewInput, { allowLocalClash: !cloud });
       assertCurrent();
       state.preview = { id: crypto.randomUUID(), owner, scope: structuredClone(body.scope), ...built };
       return response(previewView(state.preview));
@@ -113,8 +113,10 @@ export async function handleProxyToolsRequest(
           const profiles = await inventory();
           send({ type: "progress", phase: "loading", completed: 1, total: 1 });
           if (action === "check") {
-            await checkProfileProxies(selectProxyProfiles(profiles, body.scope), send, cancelled,
-              options.proxyCheck ? { check: options.proxyCheck, direct: async () => null } : undefined);
+            await checkProfileProxies(selectProxyProfiles(profiles, body.scope), send, cancelled, {
+              ...(options.proxyCheck ? { check: options.proxyCheck, direct: async () => null } : {}),
+              allowLocalClash: !cloud,
+            });
           } else if (preview) {
             const selectedIds = body.ids ? new Set<string>(body.ids) : null;
             for (const row of preview.rows) {

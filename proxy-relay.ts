@@ -15,10 +15,12 @@
  */
 
 import net from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { openSocks5Tunnel } from "./geoip.ts";
-import { resolveRuntimeProxy, shouldRouteNodesViaSingBox } from "./local-network.ts";
-import { isSingBoxProxy } from "./proxy.ts";
-import { startSingBoxRelay, type SingBoxRelayOptions } from "./singbox-runtime.ts";
+import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.ts";
+import { isForbiddenRemoteServerHost, isLoopbackServerHost, isPrivateOrReservedHost, isTunFakeIp } from "./mihomo-uri.ts";
+import { isMihomoProxy } from "./proxy.ts";
+import { resolvePublicIpsViaDoh, startMihomoRelay, type MihomoRelayOptions } from "./mihomo-runtime.ts";
 import type { ProxySpec } from "./types.ts";
 
 export interface UpstreamProxy {
@@ -44,23 +46,69 @@ export interface RelayOptions {
 }
 
 const MAX_HEAD = 64 * 1024; // cap a request/response head so a never-terminating head can't grow unbounded
+const MAX_PENDING_BODY = 10 * 1024 * 1024; // cap client body chunks buffered while async DNS/DoH & upstream connect run
+
+interface PendingClientBuffer {
+  flushAndPipe(upSock: net.Socket): void;
+  cancel(): void;
+}
+
+/**
+ * Buffer incoming client body bytes while async DNS/DoH resolution & upstream connect are in flight,
+ * WITHOUT pausing the socket (so client FIN/RST abandonment still fires `close` immediately; R8 P2-4 fix).
+ */
+function createPendingClientBuffer(client: net.Socket, initial: Buffer): PendingClientBuffer {
+  const chunks: Buffer[] = initial.length ? [initial] : [];
+  let total = initial.length;
+  let active = true;
+  const onPending = (chunk: Buffer) => {
+    if (!active) return;
+    total += chunk.length;
+    if (total > MAX_PENDING_BODY) {
+      cancel();
+      client.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  };
+  const cancel = () => {
+    if (!active) return;
+    active = false;
+    client.removeListener("data", onPending);
+    chunks.length = 0;
+  };
+  client.on("data", onPending);
+  client.once("close", cancel);
+  return {
+    flushAndPipe(upSock: net.Socket) {
+      if (!active) return;
+      active = false;
+      client.removeListener("data", onPending);
+      for (const c of chunks) upSock.write(c);
+      chunks.length = 0;
+      client.pipe(upSock);
+    },
+    cancel,
+  };
+}
 
 type TrackSocket = (socket: net.Socket) => net.Socket;
 
-/** Start a loopback relay for any ProxySpec: sing-box sidecar for advanced/chained/isolated nodes, light TCP relay otherwise. */
+/** Start a loopback relay for any ProxySpec: Mihomo sidecar for advanced/chained/isolated nodes, light TCP relay otherwise. */
 export function startProxyRelayForSpec(
   proxy: ProxySpec,
-  opts: SingBoxRelayOptions & { preferSingBox?: boolean } = {},
+  opts: MihomoRelayOptions & { preferMihomo?: boolean } = {},
 ): Promise<ProxyRelay> {
   const resolved = resolveRuntimeProxy(proxy) ?? proxy;
-  const useSingBox = isSingBoxProxy(resolved)
+  const useMihomo = isMihomoProxy(resolved)
+    || resolved.type === "https"
     || (
       resolved.mode !== "local-clash"
       && (resolved.type === "http" || resolved.type === "socks5")
-      && (opts.preferSingBox ?? shouldRouteNodesViaSingBox(resolved))
+      && (opts.preferMihomo ?? shouldRouteNodesViaMihomo(resolved))
     );
-  if (useSingBox) {
-    return startSingBoxRelay(resolved, opts);
+  if (useMihomo) {
+    return startMihomoRelay(resolved, opts);
   }
   return startProxyRelay({
     type: resolved.type === "socks5" ? "socks5" : "http",
@@ -128,70 +176,167 @@ function handleClient(
     client.removeListener("data", onData);
     const head = buf.subarray(0, headEnd + 4).toString("latin1");
     const rest = buf.subarray(headEnd + 4); // bytes already past the head (a plain-HTTP body, usually empty)
+    const pending = createPendingClientBuffer(client, rest);
     const firstLine = head.split("\r\n")[0] ?? "";
-    if (/^CONNECT\s/i.test(firstLine)) connectTunnel(client, up, auth, firstLine, rest, log, track);
-    else plainHttp(client, up, auth, head, rest, log, track);
+    if (/^CONNECT\s/i.test(firstLine)) connectTunnel(client, up, auth, firstLine, pending, log, track);
+    else plainHttp(client, up, auth, head, pending, log, track);
   };
   client.on("data", onData);
 }
 
 /** HTTPS: open the upstream tunnel with auth, then pipe raw bytes (TLS is opaque). */
+export interface ValidatedUpstreamTarget {
+  /** Original host (kept for SNI / Happy Eyeballs), or literal IP. */
+  host: string;
+  /** Pre-validated IP addresses for multi-address Happy Eyeballs fallback (P2-7 fix), or null when OS TUN Fake-IP handles routing. */
+  records: Array<{ address: string; family: 4 | 6 }> | null;
+}
+
+export async function resolveSafeUpstreamTarget(
+  host: string,
+  options: {
+    lookupFn?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+    dohFetchFn?: typeof fetch;
+  } = {},
+): Promise<ValidatedUpstreamTarget> {
+  const clean = host.trim().replace(/^\[|\]$/g, "");
+  const literalFamily = net.isIP(clean);
+  if (!clean) return { host: clean, records: null };
+  if (!isLoopbackServerHost(clean) && isForbiddenRemoteServerHost(clean)) {
+    throw new Error("upstream proxy host is a forbidden address");
+  }
+  if (literalFamily !== 0 || isLoopbackServerHost(clean)) {
+    return {
+      host: clean,
+      records: literalFamily === 4 || literalFamily === 6 ? [{ address: clean, family: literalFamily }] : null,
+    };
+  }
+  const rawRecords = options.lookupFn
+    ? await options.lookupFn(clean)
+    : await dnsLookup(clean, { all: true });
+  const nonFake = rawRecords.filter((rec) => !isTunFakeIp(rec.address));
+  for (const rec of nonFake) {
+    if (isForbiddenRemoteServerHost(rec.address) || isPrivateOrReservedHost(rec.address)) {
+      throw new Error("upstream proxy host resolved to a forbidden or private address");
+    }
+  }
+  // Host Clash/Mihomo TUN Fake-IP (198.18.0.0/15): verify real IP via pure-IP DoH instead of misclassifying as SSRF (P0-1 fix).
+  if (rawRecords.length > 0 && nonFake.length === 0) {
+    const doh = await resolvePublicIpsViaDoh(clean, { fetchFn: options.dohFetchFn });
+    if (doh.sawForbidden) {
+      throw new Error("upstream proxy host resolved to a forbidden or private address");
+    }
+    if (doh.publicIps.length > 0) {
+      return {
+        host: clean,
+        records: doh.publicIps.map((ip) => ({ address: ip, family: net.isIP(ip) === 6 ? 6 : 4 })),
+      };
+    }
+    throw new Error("upstream proxy host could not be resolved to a public IP via DoH");
+  }
+  const validated = nonFake
+    .map((rec) => {
+      const fam = net.isIP(rec.address);
+      return fam === 4 || fam === 6 ? { address: rec.address, family: fam as 4 | 6 } : null;
+    })
+    .filter((item): item is { address: string; family: 4 | 6 } => item !== null);
+  if (!validated.length) {
+    throw new Error("upstream proxy host returned no usable IP addresses");
+  }
+  return { host: clean, records: validated };
+}
+
+function connectValidatedUpstream(target: ValidatedUpstreamTarget, port: number): net.Socket {
+  if (!target.records || target.records.length === 0) {
+    return net.connect({ host: target.host, port, autoSelectFamily: true });
+  }
+  if (target.records.length === 1) {
+    return net.connect({ host: target.records[0]!.address, port });
+  }
+  const recs = target.records;
+  // Pass all pre-validated IPv4/IPv6 records to Node's Happy Eyeballs (`autoSelectFamily`) for resilient multi-address fallback (P2-7 fix).
+  return net.connect({
+    host: target.host,
+    port,
+    autoSelectFamily: true,
+    lookup: ((_hostname: string, opts: any, cb: any) => {
+      const callback = typeof opts === "function" ? opts : cb;
+      if (opts && typeof opts === "object" && opts.all) {
+        callback(null, recs);
+      } else {
+        callback(null, recs[0]!.address, recs[0]!.family);
+      }
+    }) as net.LookupFunction,
+  });
+}
+
 function connectTunnel(
   client: net.Socket,
   up: UpstreamProxy,
   auth: string | null,
   firstLine: string,
-  rest: Buffer,
+  pending: PendingClientBuffer,
   log: (m: string) => void,
   track: TrackSocket,
 ): void {
   const target = firstLine.split(/\s+/)[1] ?? ""; // "host:port"
   if (up.type === "socks5") {
-    void connectSocksTunnel(client, up, target, rest, log, track);
+    void connectSocksTunnel(client, up, target, pending, log, track);
     return;
   }
-  const upSock = track(net.connect({ host: up.host, port: up.port }));
-  upSock.on("error", (e) => { log(`upstream CONNECT error for ${target}: ${e.message}`); client.destroy(); });
-  client.on("error", () => upSock.destroy());
-  // In particular, cover a browser abandoning CONNECT before the upstream has
-  // replied: the streams are not piped yet, so normal pipe end-propagation does
-  // not exist and the upstream socket otherwise survives the client.
-  client.once("close", () => upSock.destroy());
-  upSock.on("connect", () => {
-    const headers = [
-      `CONNECT ${target} HTTP/1.1`,
-      `Host: ${target}`,
-      ...(auth ? [`Proxy-Authorization: ${auth}`] : []),
-      "",
-      "",
-    ];
-    upSock.write(headers.join("\r\n"));
-  });
-  let rbuf = Buffer.alloc(0);
-  const onUpData = (chunk: Buffer) => {
-    rbuf = Buffer.concat([rbuf, chunk]);
-    const end = rbuf.indexOf("\r\n\r\n");
-    if (end === -1) {
-      if (rbuf.length > MAX_HEAD) { client.destroy(); upSock.destroy(); }
-      return;
-    }
-    upSock.removeListener("data", onUpData);
-    const status = (rbuf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "");
-    if (!/\s2\d\d\s/.test(status)) { // not 2xx (e.g. 407) → auth/connect failed
-      log(`upstream refused CONNECT ${target}: ${status}`);
+  void (async () => {
+    let resolvedTarget: ValidatedUpstreamTarget;
+    try {
+      resolvedTarget = await resolveSafeUpstreamTarget(up.host);
+    } catch (e) {
+      log(`upstream CONNECT error for ${target}: ${e instanceof Error ? e.message : e}`);
+      pending.cancel();
       client.destroy();
-      upSock.destroy();
       return;
     }
-    client.write("HTTP/1.1 200 Connection established\r\n\r\n");
-    const extra = rbuf.subarray(end + 4); // any tunnel bytes that arrived with the response
-    if (extra.length) client.write(extra);
-    if (rest.length) upSock.write(rest);
-    upSock.pipe(client);
-    client.pipe(upSock);
-  };
-  upSock.on("data", onUpData);
-  upSock.on("close", () => client.destroy());
+    if (client.destroyed) { pending.cancel(); return; }
+    const upSock = track(connectValidatedUpstream(resolvedTarget, up.port));
+    upSock.on("error", (e) => { log(`upstream CONNECT error for ${target}: ${e.message}`); client.destroy(); });
+    client.on("error", () => upSock.destroy());
+    // In particular, cover a browser abandoning CONNECT before the upstream has
+    // replied: the streams are not piped yet, so normal pipe end-propagation does
+    // not exist and the upstream socket otherwise survives the client.
+    client.once("close", () => upSock.destroy());
+    upSock.on("connect", () => {
+      const headers = [
+        `CONNECT ${target} HTTP/1.1`,
+        `Host: ${target}`,
+        ...(auth ? [`Proxy-Authorization: ${auth}`] : []),
+        "",
+        "",
+      ];
+      upSock.write(headers.join("\r\n"));
+    });
+    let rbuf = Buffer.alloc(0);
+    const onUpData = (chunk: Buffer) => {
+      rbuf = Buffer.concat([rbuf, chunk]);
+      const end = rbuf.indexOf("\r\n\r\n");
+      if (end === -1) {
+        if (rbuf.length > MAX_HEAD) { client.destroy(); upSock.destroy(); }
+        return;
+      }
+      upSock.removeListener("data", onUpData);
+      const status = (rbuf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "");
+      if (!/\s2\d\d\s/.test(status)) { // not 2xx (e.g. 407) → auth/connect failed
+        log(`upstream refused CONNECT ${target}: ${status}`);
+        client.destroy();
+        upSock.destroy();
+        return;
+      }
+      client.write("HTTP/1.1 200 Connection established\r\n\r\n");
+      const extra = rbuf.subarray(end + 4); // any tunnel bytes that arrived with the response
+      if (extra.length) client.write(extra);
+      upSock.pipe(client);
+      pending.flushAndPipe(upSock);
+    };
+    upSock.on("data", onUpData);
+    upSock.on("close", () => client.destroy());
+  })();
 }
 
 function parseAuthority(raw: string, defaultPort: number): { host: string; port: number } {
@@ -223,7 +368,7 @@ async function connectSocksTunnel(
   client: net.Socket,
   up: UpstreamProxy,
   target: string,
-  rest: Buffer,
+  pending: PendingClientBuffer,
   log: (m: string) => void,
   track: TrackSocket,
 ): Promise<void> {
@@ -232,14 +377,18 @@ async function connectSocksTunnel(
     const destination = parseAuthority(target, 443);
     client.once("close", () => upSock?.destroy());
     client.on("error", () => upSock?.destroy());
+    const resolvedTarget = await resolveSafeUpstreamTarget(up.host);
+    if (client.destroyed) { pending.cancel(); return; }
     upSock = await openSocks5Tunnel(
       socksSpec(up),
       destination.host,
       destination.port,
       10_000,
       (socket) => { upSock = track(socket); },
+      () => connectValidatedUpstream(resolvedTarget, up.port),
     );
     if (client.destroyed) {
+      pending.cancel();
       upSock.destroy();
       return;
     }
@@ -249,11 +398,11 @@ async function connectSocksTunnel(
     });
     upSock.on("close", () => client.destroy());
     client.write("HTTP/1.1 200 Connection established\r\n\r\n");
-    if (rest.length) upSock.write(rest);
     upSock.pipe(client);
-    client.pipe(upSock);
+    pending.flushAndPipe(upSock);
   } catch (error) {
     log(`SOCKS5 CONNECT failed for ${target}: ${error instanceof Error ? error.message : error}`);
+    pending.cancel();
     upSock?.destroy();
     client.destroy();
   }
@@ -266,12 +415,12 @@ function plainHttp(
   up: UpstreamProxy,
   auth: string | null,
   head: string,
-  rest: Buffer,
+  pending: PendingClientBuffer,
   log: (m: string) => void,
   track: TrackSocket,
 ): void {
   if (up.type === "socks5") {
-    void plainHttpViaSocks(client, up, head, rest, log, track);
+    void plainHttpViaSocks(client, up, head, pending, log, track);
     return;
   }
   const lines = head.split("\r\n");
@@ -289,24 +438,34 @@ function plainHttp(
     "",
   ].join("\r\n");
 
-  const upSock = track(net.connect({ host: up.host, port: up.port }));
-  upSock.on("error", (e) => { log(`upstream HTTP error: ${e.message}`); client.destroy(); });
-  client.on("error", () => upSock.destroy());
-  client.once("close", () => upSock.destroy());
-  upSock.on("connect", () => {
-    upSock.write(rebuilt);
-    if (rest.length) upSock.write(rest);
-    upSock.pipe(client);
-    client.pipe(upSock);
-  });
-  upSock.on("close", () => client.destroy());
+  void (async () => {
+    let resolvedTarget: ValidatedUpstreamTarget;
+    try {
+      resolvedTarget = await resolveSafeUpstreamTarget(up.host);
+    } catch (e) {
+      log(`upstream HTTP error: ${e instanceof Error ? e.message : e}`);
+      client.destroy();
+      return;
+    }
+    if (client.destroyed) { pending.cancel(); return; }
+    const upSock = track(connectValidatedUpstream(resolvedTarget, up.port));
+    upSock.on("error", (e) => { log(`upstream HTTP error: ${e.message}`); pending.cancel(); client.destroy(); });
+    client.on("error", () => upSock.destroy());
+    client.once("close", () => upSock.destroy());
+    upSock.on("connect", () => {
+      upSock.write(rebuilt);
+      upSock.pipe(client);
+      pending.flushAndPipe(upSock);
+    });
+    upSock.on("close", () => client.destroy());
+  })();
 }
 
 async function plainHttpViaSocks(
   client: net.Socket,
   up: UpstreamProxy,
   head: string,
-  rest: Buffer,
+  pending: PendingClientBuffer,
   log: (m: string) => void,
   track: TrackSocket,
 ): Promise<void> {
@@ -338,12 +497,15 @@ async function plainHttpViaSocks(
     ].join("\r\n");
     client.once("close", () => upSock?.destroy());
     client.on("error", () => upSock?.destroy());
+    const resolvedTarget = await resolveSafeUpstreamTarget(up.host);
+    if (client.destroyed) return;
     upSock = await openSocks5Tunnel(
       socksSpec(up),
       destination.host,
       destination.port,
       10_000,
       (socket) => { upSock = track(socket); },
+      () => connectValidatedUpstream(resolvedTarget, up.port),
     );
     if (client.destroyed) {
       upSock.destroy();
@@ -355,11 +517,11 @@ async function plainHttpViaSocks(
     });
     upSock.on("close", () => client.destroy());
     upSock.write(rebuilt);
-    if (rest.length) upSock.write(rest);
     upSock.pipe(client);
-    client.pipe(upSock);
+    pending.flushAndPipe(upSock);
   } catch (error) {
     log(`SOCKS5 HTTP request failed: ${error instanceof Error ? error.message : error}`);
+    pending.cancel();
     upSock?.destroy();
     client.destroy();
   }

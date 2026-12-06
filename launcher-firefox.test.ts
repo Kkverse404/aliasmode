@@ -902,3 +902,31 @@ test("Firefox copies assigned add-ons into its profile and removes only the ones
   expect(existsSync(join(placed, "own@user.example.xpi"))).toBe(true);
   expect(await f.launcher.stop(f.profile.id)).toBe(true);
 });
+
+test("Firefox with authenticated SOCKS5 proxy starts a loopback relay and records relayPort without leaking credentials", async () => {
+  const f = fixture("darwin", "arm64");
+  const authedSocks = {
+    type: "socks5" as const,
+    host: "203.0.113.42",
+    port: "1080",
+    user: "ff-user",
+    pass: "ff-secret-pass",
+  };
+  f.store.upsertProfile({ ...f.profile, proxy: authedSocks });
+  let passedProxyServer: string | undefined;
+  const origStart = f.options.firefoxRuntime!.start;
+  f.options.firefoxRuntime!.start = async (req, opts) => {
+    passedProxyServer = req.proxy?.server;
+    return origStart(req, opts);
+  };
+  try {
+    await f.launcher.start(f.profile.id);
+    const launch = f.store.getLaunch(f.profile.id)!;
+    expect(launch.relayPort).toBeGreaterThan(0);
+    expect(passedProxyServer).toBe(`http://127.0.0.1:${launch.relayPort}`);
+    expect(JSON.stringify(launch.persona)).not.toContain("ff-secret-pass");
+    expect(JSON.stringify(launch.persona)).not.toContain("ff-user");
+  } finally {
+    await f.launcher.stop(f.profile.id);
+  }
+});

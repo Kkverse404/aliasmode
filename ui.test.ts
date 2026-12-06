@@ -231,7 +231,7 @@ test("proxy check route rejects untrusted or invalid input without echoing crede
   for (const body of [
     { proxy: { host: "", port: "" } },
     { proxy: { host: "proxy.example", port: "not-a-port" } },
-    { proxy: { type: "https", host: "proxy.example", port: "8443" } },
+    { proxy: { type: "ftp", host: "proxy.example", port: "8443" } },
     { proxy: { type: "private-password", host: "proxy.example", port: "8080" } },
     "not-json",
   ]) {

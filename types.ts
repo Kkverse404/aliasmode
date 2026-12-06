@@ -23,8 +23,21 @@ export interface CookieRecord {
 }
 
 export type StandardProxyType = "http" | "https" | "socks5";
-export type SingBoxProxyType = "vless" | "vmess" | "trojan" | "ss" | "hysteria2" | "tuic" | "wireguard";
-export type ProxyType = StandardProxyType | SingBoxProxyType;
+export type MihomoProxyType =
+  | "vless"
+  | "vmess"
+  | "trojan"
+  | "ss"
+  | "hysteria2"
+  | "tuic"
+  | "wireguard"
+  | "anytls"
+  | "hysteria"
+  | "ssr"
+  | "snell"
+  | "ssh"
+  | "mieru";
+export type ProxyType = StandardProxyType | MihomoProxyType;
 
 /** Browser engine that owns this profile's identity. Missing legacy values mean Chromium. */
 export type ProfileEngine = "chromium" | "firefox";
@@ -57,8 +70,10 @@ export interface ProxySpec {
   port: string;
   user: string;
   pass: string;
-  /** Full share URI for sing-box protocols (vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://). */
+  /** Full share URI for Mihomo protocols (vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, anytls://). */
   uri?: string;
+  /** Optional sanitized native Mihomo proxy config (from Clash/Mihomo YAML) for lossless protocol fidelity. */
+  mihomo?: Record<string, unknown>;
   /** Optional human-readable label (e.g. node name from URI fragment or subscription). */
   label?: string;
   /** Optional route mode marker: "local-clash" dynamically resolves to this computer's configured local Clash proxy. */
@@ -271,7 +286,12 @@ export interface FingerprintVerdict {
 /** Profile fields a running browser took at launch (see LAUNCH_PERSONA_KEYS in launcher.ts). */
 export type LaunchPersona = Partial<Pick<Profile,
   | "engine" | "chromiumRuntime" | "firefox" | "hardware" | "ua" | "platformOs" | "platform" | "proxy" | "proxyError"
-  | "timezone" | "locale" | "screenWidth" | "screenHeight" | "displayScale" | "fingerprintSeed" | "extensions">>;
+  | "timezone" | "locale" | "screenWidth" | "screenHeight" | "displayScale" | "fingerprintSeed" | "extensions">> & {
+  /** SHA-256 of proxyIdentityKey(profile.proxy) so launches.persona_json never stores plaintext proxy credentials or URIs. */
+  proxyDigest?: string;
+  /** True when launch-time proxy secrets/URI were stripped from persona_json. */
+  proxyRedacted?: boolean;
+};
 
 /** Internal launch ownership. Only Chromium's control address is public CDP. */
 export interface LaunchInfo {

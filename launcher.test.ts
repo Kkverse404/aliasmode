@@ -31,6 +31,7 @@ import {
   parseDarwinKernelArgv,
   parseDarwinPsSnapshot,
   parseLinuxProcStat,
+  launchPersona,
   launchIdentityChanged,
   platformHomeUrl,
   quoteWindowsCommandArg,
@@ -2678,25 +2679,25 @@ test("missing Firefox kernel pin has an engine-specific preflight reason before 
   rmSync(root, { recursive: true, force: true });
 });
 
-test("authenticated HTTPS is rejected before spawn", async () => {
+test("authenticated HTTPS routes via Mihomo relay and launchPersona redacts proxy secrets", async () => {
   const store = seeded();
   const base = store.getProfile("k1d0cd11")!;
-  store.upsertProfile({
-    ...base,
-    proxy: { type: "https", host: "proxy.example", port: "8443", user: "u", pass: "p" },
-  });
-  let spawns = 0;
-  const launcher = new Launcher({
-    store,
-    binaryPath: "/fake/cloak",
-    spawn: () => { spawns++; return { pid: 1, kill() {} }; },
-  });
-
-  await expect(launcher.start("k1d0cd11")).rejects.toMatchObject({
-    failure: "preflight",
-    preflightReason: "proxy_https_auth",
-  });
-  expect(spawns).toBe(0);
+  const secretProxy = {
+    type: "https" as const,
+    host: "proxy.example",
+    port: "8443",
+    user: "secret-user",
+    pass: "super-secret-pass",
+  };
+  store.upsertProfile({ ...base, proxy: secretProxy });
+  const updated = store.getProfile("k1d0cd11")!;
+  const persona = launchPersona(updated);
+  expect(JSON.stringify(persona)).not.toContain("super-secret-pass");
+  expect(JSON.stringify(persona)).not.toContain("secret-user");
+  expect(persona.proxyDigest).toMatch(/^[a-f0-9]{64}$/);
+  expect(persona.proxyRedacted).toBe(true);
+  expect(launchIdentityChanged(updated, { persona })).toBe(false);
+  expect(launchIdentityChanged({ ...updated, proxy: { ...secretProxy, pass: "rotated-pass" } }, { persona })).toBe(true);
   store.close();
 });
 

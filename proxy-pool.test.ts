@@ -49,6 +49,40 @@ describe("proxy pool & subscription API", () => {
       expect(listBody.ok).toBe(true);
       expect(listBody.nodes).toHaveLength(2);
       expect(listBody.nodes.map((n: any) => n.type).sort()).toEqual(["socks5", "vless"]);
+      // GET /ui/api/proxy-pool must never expose raw share URIs or proxy passwords.
+      const listRaw = JSON.stringify(listBody);
+      expect(listRaw).not.toContain("respass");
+      expect(listRaw).not.toContain("11111111-1111-4111-8111-111111111111");
+      expect(listBody.nodes[0].value).toBeUndefined();
+      expect(listBody.nodes[0].proxy).toBeUndefined();
+
+      // Explicit POST /nodes/:id/reveal returns the share URI for Copy / picker selection.
+      const socksNode = listBody.nodes.find((n: any) => n.type === "socks5");
+      const revealRes = await handleProxyPoolRequest(
+        new Request(`http://127.0.0.1/ui/api/proxy-pool/nodes/${socksNode.id}/reveal`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        }),
+        store,
+        mockLauncher,
+      );
+      expect(revealRes.status).toBe(200);
+      const revealBody = await revealRes.json() as any;
+      expect(revealBody.ok).toBe(true);
+      expect(revealBody.value).toBe("203.0.113.20:1080:resuser:respass");
+
+      // Oversized >10 MiB import payload is rejected cleanly with 413.
+      const hugeRes = await handleProxyPoolRequest(
+        new Request("http://127.0.0.1/ui/api/proxy-pool/nodes/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ input: "a".repeat(10 * 1024 * 1024 + 64) }),
+        }),
+        store,
+        mockLauncher,
+      );
+      expect(hugeRes.status).toBe(413);
     } finally {
       store.close();
     }
@@ -81,6 +115,9 @@ describe("proxy pool & subscription API", () => {
       expect(addBody.ok).toBe(true);
       expect(addBody.imported).toBe(2);
       expect(addBody.subscription.name).toBe("My Airport");
+      expect(addBody.subscription.url).toBe("https://sub.example.com/…");
+      expect(addBody.subscription.hasUrl).toBe(true);
+      expect(JSON.stringify(addBody)).not.toContain("token=abc");
       expect(addBody.subscription.userInfo).toEqual({ upload: 100, download: 200, total: 10000, expire: 1900000000 });
 
       // Refresh with only 1 node replaces old subscription nodes atomically.
@@ -313,7 +350,7 @@ describe("proxy pool & subscription API", () => {
     }
   });
 
-  test("streams NDJSON node checks, stores lastReason, skips direct compare for sing-box, supports includeRisk=false and skips failed on assign", async () => {
+  test("streams NDJSON node checks, stores lastReason, skips direct compare for Mihomo, supports includeRisk=false and skips failed on assign", async () => {
     const store = createTestStore();
     try {
       const p1 = buildNewProfile({ name: "P1", group: "G1" }, () => false);
@@ -356,7 +393,7 @@ describe("proxy pool & subscription API", () => {
       expect(lines.filter((e) => e.type === "result")).toHaveLength(2);
       expect(lines.at(-1)).toEqual({ type: "done", completed: 2, total: 2, cancelled: false });
 
-      // Both sing-box nodes must skip direct egress compare (direct === null) and respect includeRisk: false
+      // Both Mihomo nodes must skip direct egress compare (direct === null) and respect includeRisk: false
       expect(seenOpts.every((o) => o.direct === null && o.includeRisk === false)).toBe(true);
 
       const failedNode = store.listProxyNodes().find((n) => n.proxy.type === "hysteria2")!;

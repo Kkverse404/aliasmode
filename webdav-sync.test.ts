@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,14 +78,24 @@ describe("3-mode local network & Local Clash routing", () => {
       const settingsPath = join(root, "network-settings.json");
       expect(normalizeLocalClashUrl("127.0.0.1:7890")).toBe("http://127.0.0.1:7890");
       expect(normalizeLocalClashUrl("socks5://127.0.0.1:10808")).toBe("socks5://127.0.0.1:10808");
-      const saved = writeLocalNetworkSettings({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaSingBox: true }, settingsPath);
+      const saved = writeLocalNetworkSettings({ localClashUrl: "http://alice:secret@127.0.0.1:7897", routeNodesViaMihomo: true }, settingsPath);
       expect(readLocalNetworkSettings(settingsPath)).toEqual(saved);
+      // P2-4 & P3-3: Saving the unchanged redacted URL from UI must preserve existing credentials (including port 80).
+      const afterToggle = writeLocalNetworkSettings({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaMihomo: false }, settingsPath);
+      expect(afterToggle.localClashUrl).toBe("http://alice:secret@127.0.0.1:7897");
+      expect(afterToggle.routeNodesViaMihomo).toBe(false);
+      writeLocalNetworkSettings({ localClashUrl: "http://alice:secret@127.0.0.1:80", routeNodesViaMihomo: true }, settingsPath);
+      const afterPort80Toggle = writeLocalNetworkSettings({ localClashUrl: "http://127.0.0.1:80", routeNodesViaMihomo: false }, settingsPath);
+      expect(afterPort80Toggle.localClashUrl).toBe("http://alice:secret@127.0.0.1:80");
+      // Restore default for remaining assertions.
+      writeLocalNetworkSettings({ localClashUrl: "http://127.0.0.1:7898", routeNodesViaMihomo: true }, settingsPath);
+      writeLocalNetworkSettings({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaMihomo: true }, settingsPath);
 
       const clashSpec = normalizeProxySpec({ mode: "local-clash" })!;
       expect(clashSpec.mode).toBe("local-clash");
       expect(proxyDisplaySummary(clashSpec)).toBe("Local Clash (127.0.0.1:7897)");
 
-      const resolved = resolveRuntimeProxy(clashSpec, { localClashUrl: "socks5://127.0.0.1:10808", routeNodesViaSingBox: true })!;
+      const resolved = resolveRuntimeProxy(clashSpec, { localClashUrl: "socks5://127.0.0.1:10808", routeNodesViaMihomo: true })!;
       expect(resolved.type).toBe("socks5");
       expect(resolved.host).toBe("127.0.0.1");
       expect(resolved.port).toBe("10808");
@@ -100,7 +111,7 @@ describe("3-mode local network & Local Clash routing", () => {
         preProxy: buildLocalClashProxySpec("http://127.0.0.1:7897"),
       })!;
       expect(proxyDisplaySummary(chained)).toBe("socks5://res.example.com:1080 via Local Clash");
-      const resolvedChain = resolveRuntimeProxy(chained, { localClashUrl: "http://127.0.0.1:7890", routeNodesViaSingBox: true })!;
+      const resolvedChain = resolveRuntimeProxy(chained, { localClashUrl: "http://127.0.0.1:7890", routeNodesViaMihomo: true })!;
       expect(resolvedChain.preProxy?.port).toBe("7890");
       expect(resolvedChain.preProxy?.mode).toBe("local-clash");
 
@@ -112,8 +123,8 @@ describe("3-mode local network & Local Clash routing", () => {
       const appDataRules = buildClashTunRuleList("C:\\Users\\Demo\\AppData\\Roaming\\com.aliasmode.desktop", {
         platform: "win32",
       });
-      const singBoxInner = appDataRules[0]!.slice("AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,".length, -")),DIRECT".length);
-      expect(new RegExp(singBoxInner).test("C:\\Users\\Demo\\AppData\\Roaming\\com.aliasmode.desktop\\browser\\sing-box-1.14.4\\sing-box.exe")).toBe(true);
+      const mihomoInner = appDataRules[0]!.slice("AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,".length, -")),DIRECT".length);
+      expect(new RegExp(mihomoInner).test("C:\\Users\\Demo\\AppData\\Roaming\\com.aliasmode.desktop\\browser\\mihomo-v1.19.34\\mihomo.exe")).toBe(true);
     } finally {
       setLocalNetworkStateRoot(null);
       rmSync(root, { recursive: true, force: true });
@@ -142,9 +153,9 @@ describe("3-mode local network & Local Clash routing", () => {
     }
 
     // Verify drive-letter case-insensitivity and exact executable matching
-    expect(extractedRegexes[0]!.test("D:\\aliasmode\\browser\\sing-box-1.14.4\\sing-box.exe")).toBe(true);
-    expect(extractedRegexes[0]!.test("d:\\aliasmode\\browser\\sing-box-1.14.4\\sing-box.exe")).toBe(true);
-    expect(extractedRegexes[0]!.test("C:\\other\\sing-box.exe")).toBe(false);
+    expect(extractedRegexes[0]!.test("D:\\aliasmode\\browser\\mihomo-v1.19.34\\mihomo.exe")).toBe(true);
+    expect(extractedRegexes[0]!.test("d:\\aliasmode\\browser\\mihomo-v1.19.34\\mihomo.exe")).toBe(true);
+    expect(extractedRegexes[0]!.test("C:\\other\\mihomo.exe")).toBe(false);
 
     expect(extractedRegexes[1]!.test("D:\\aliasmode\\runtimes\\chromium-155\\chrome.exe")).toBe(true);
     expect(extractedRegexes[1]!.test("d:\\aliasmode\\runtimes\\cloakbrowser\\chrome.exe")).toBe(true);
@@ -256,7 +267,7 @@ describe("Encrypted sharded WebDAV sync", () => {
       const probe0 = await testWebDavConnection(cfgA, { fetchFn: dav.fetchFn });
       expect(probe0.remoteInitialized).toBe(false);
 
-      // Device A creates a profile (with sing-box proxy + portable session) and a subscription/node.
+      // Device A creates a profile (with Mihomo proxy + portable session) and a subscription/node.
       const p1 = buildNewProfile({
         name: "Google-01",
         group: "US",
@@ -334,6 +345,78 @@ describe("Encrypted sharded WebDAV sync", () => {
       expect(resolvedSync.pulled).toBe(1);
       expect(resolvedSync.unresolvedConflicts).toEqual([]);
       expect(storeB.getProfile(p1.id)!.name).toBe("Google-01-Home");
+
+      // P3-2: Independent 2dee2f5-era legacy encrypted proxy pool shard (without mihomo/lastReason/lastRiskScore) replays cleanly via executeWebDavSync.
+      const legacyDav = createMockWebDavFetch("alice", "dav-pass");
+      const legacyPoolJson = encryptSyncPayload({
+        subscriptions: [{
+          id: "sub_legacy_2dee2f5",
+          name: "Legacy SingBox Airport",
+          url: "https://legacy.example.com/sub",
+          nodeCount: 1,
+          lastUpdatedAt: 1000,
+          lastError: "",
+          createdAt: 1000,
+        }],
+        nodes: [{
+          id: "node_legacy_2dee2f5",
+          name: "Legacy VLESS Node",
+          subscriptionId: "sub_legacy_2dee2f5",
+          proxy: {
+            type: "vless",
+            host: "203.0.113.55",
+            port: "443",
+            user: "",
+            pass: "",
+            uri: "vless://11111111-1111-4111-8111-111111111111@203.0.113.55:443?encryption=none&security=none#LegacyVLESS",
+          },
+          tags: [],
+          lastStatus: "working",
+          lastIp: "203.0.113.55",
+          lastCountry: "US",
+          lastLatencyMs: 88,
+          lastCheckedAt: 1000,
+          createdAt: 1000,
+        }],
+      }, "e2ee-secret-key");
+      const legacyPoolHash = createHash("sha256").update(legacyPoolJson, "utf8").digest("hex");
+      const legacyManifest = {
+        version: 1,
+        updatedAt: 50_000,
+        updatedBy: "Legacy-2dee2f5-Host",
+        profiles: {},
+        proxyPool: {
+          hash: legacyPoolHash,
+          updatedAt: 50_000,
+          deviceName: "Legacy-2dee2f5-Host",
+          subscriptionCount: 1,
+          nodeCount: 1,
+        },
+      };
+      legacyDav.files.set("/dav/aliasmode/manifest.json.enc", encryptSyncPayload(legacyManifest, "e2ee-secret-key"));
+      legacyDav.files.set("/dav/aliasmode/proxy-pool.enc", legacyPoolJson);
+
+      const rootC = mkdtempSync(join(tmpdir(), "aliasmode-dav-c-"));
+      const storeC = new ProfileStore(":memory:");
+      try {
+        saveWebDavConfig(rootC, {
+          url: "https://vps97.example.com/dav/aliasmode",
+          username: "alice",
+          password: "dav-pass",
+          passphrase: "e2ee-secret-key",
+          deviceName: "Mihomo-Client",
+          enabled: true,
+        });
+        const legacyRes = await executeWebDavSync(rootC, storeC, { mode: "pull" }, { fetchFn: legacyDav.fetchFn, now: () => 60_000 });
+        expect(legacyRes.ok).toBe(true);
+        expect(legacyRes.proxyPoolAction).toBe("pulled");
+        expect(storeC.listProxySubscriptions().map((s) => s.id)).toEqual(["sub_legacy_2dee2f5"]);
+        expect(storeC.listProxyNodes().map((n) => n.id)).toEqual(["node_legacy_2dee2f5"]);
+        expect(storeC.listProxyNodes()[0]?.proxy.type).toBe("vless");
+      } finally {
+        storeC.close();
+        rmSync(rootC, { recursive: true, force: true });
+      }
     } finally {
       storeA.close();
       storeB.close();

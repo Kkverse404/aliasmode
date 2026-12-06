@@ -232,8 +232,6 @@ function makeNode(partial: Partial<ProxyPoolNodeView> & { id: string; name: stri
     port: "443",
     summary: "vless://1.1.1.1:443",
     hasChain: false,
-    value: "",
-    proxy: { type: partial.type ?? "vless", host: "1.1.1.1", port: "443" },
     tags: [],
     lastStatus: partial.lastStatus ?? "",
     lastReason: partial.lastReason ?? "",

@@ -47,7 +47,7 @@ import {
 } from "./session.ts";
 import { importBuffers, importInbox, watchInbox } from "./inbox.ts";
 import { ensureStateDirectories, profileDataPaths, resolveStateRoot, statePaths, type StatePaths } from "./paths.ts";
-import { setSingBoxRuntimeRoot } from "./singbox-runtime.ts";
+import { closeAllMihomoRelays, setMihomoRuntimeRoot, sweepStaleMihomoRuns } from "./mihomo-runtime.ts";
 import { setLocalNetworkStateRoot } from "./local-network.ts";
 import { migrateLegacyState, type LegacyMigrationResult, type MigrationOptions } from "./migration.ts";
 import {
@@ -2069,7 +2069,8 @@ function createCloudCrossDeviceSyntheticRuntime(
   device: CloudCrossDeviceFixtureDevice,
 ): CloudCrossDeviceSyntheticRuntime {
   ensureStateDirectories(paths);
-  setSingBoxRuntimeRoot(paths.browser);
+  setMihomoRuntimeRoot(paths.browser);
+  sweepStaleMihomoRuns();
   setLocalNetworkStateRoot(paths.root);
   const store = new ProfileStore(paths.cloudDatabase);
   const queue = new PendingSyncQueue(
@@ -2631,7 +2632,8 @@ async function main() {
   const paths = statePaths(resolveStateRoot(rest));
   if (cmd === "setup") {
     ensureStateDirectories(paths);
-  setSingBoxRuntimeRoot(paths.browser);
+  setMihomoRuntimeRoot(paths.browser);
+  sweepStaleMihomoRuns();
   setLocalNetworkStateRoot(paths.root);
     try {
       await setupSourceRuntime(paths.root);
@@ -2671,7 +2673,8 @@ async function main() {
     ? new DesktopCredentialBridge(desktopHealth.instance)
     : null;
   ensureStateDirectories(paths);
-  setSingBoxRuntimeRoot(paths.browser);
+  setMihomoRuntimeRoot(paths.browser);
+  sweepStaleMihomoRuns();
   setLocalNetworkStateRoot(paths.root);
   if (cmd === "__cloud-cross-device-acceptance") {
     const fixtureUrl = flag(rest, "fixture-url");
@@ -3017,6 +3020,14 @@ async function main() {
       });
       if (!desktopHealth && server.port) process.env.ALIASMODE_PORT = String(server.port);
       startLocalSessionAutoCapture(launcher, store);
+      if (!desktopHealth) {
+        const handleLocalSignal = () => {
+          closeAllMihomoRelays(true);
+          process.exit(0);
+        };
+        process.once("SIGINT", handleLocalSignal);
+        process.once("SIGTERM", handleLocalSignal);
+      }
       if (desktopHealth) {
         const assignedPort = server.port;
         if (!assignedPort) throw new Error("desktop sidecar did not receive a loopback port");
@@ -3056,7 +3067,15 @@ async function main() {
         cloudBrowser,
       });
       if (server.port) process.env.ALIASMODE_PORT = String(server.port);
-      if (savedMode.mode !== "cloud") startLocalSessionAutoCapture(launcher, store);
+      if (savedMode.mode !== "cloud") {
+        startLocalSessionAutoCapture(launcher, store);
+        const handleLocalSignal = () => {
+          closeAllMihomoRelays(true);
+          process.exit(0);
+        };
+        process.once("SIGINT", handleLocalSignal);
+        process.once("SIGTERM", handleLocalSignal);
+      }
       break;
     }
     case "diagnose": {

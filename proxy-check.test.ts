@@ -248,9 +248,37 @@ test("proxy check returns fixed safe failure reasons", async () => {
 
 test("proxy check rejects blank and unsupported proxy input before network activity", async () => {
   await expect(checkProxy({ host: "", port: "" })).rejects.toThrow("proxy is required");
-  await expect(checkProxy({ type: "https", host: "proxy.example", port: "8443" })).rejects.toThrow(
-    "use http or socks5",
+  await expect(checkProxy({ type: "ftp" as any, host: "proxy.example", port: "8443" })).rejects.toThrow(
+    "unsupported proxy type",
   );
+});
+
+test("proxy check routes https upstreams through specRelayFactory (Mihomo TLS) instead of rejecting or downgrading", async () => {
+  let usedSpecRelay = false;
+  let usedPlainRelay = false;
+  const result = await checkProxy(
+    { type: "https", host: "proxy.example", port: "8443", user: "u", pass: "p" },
+    {
+      attempts: 1,
+      direct: { ip: "198.51.100.1", country: "US" },
+      relayFactory: async () => {
+        usedPlainRelay = true;
+        return { port: 42001, close() {} };
+      },
+      specRelayFactory: async (spec) => {
+        usedSpecRelay = true;
+        expect(spec.type).toBe("https");
+        return { port: 42002, close() {} };
+      },
+      fetchFn: (async () => Response.json({ ip: "203.0.113.88", country: "DE" })) as unknown as typeof fetch,
+      endpoints: ["https://egress.test/ip"],
+      measureLatency: false,
+    },
+  );
+  expect(usedSpecRelay).toBe(true);
+  expect(usedPlainRelay).toBe(false);
+  expect(result.status).toBe("working");
+  expect(result.ip).toBe("203.0.113.88");
 });
 
 test("fetchDirectEgressTimed does not accumulate failed/429 endpoint wait time into fallback latency", async () => {
@@ -301,7 +329,7 @@ test("measureHttp204Latency falls back cleanly without accumulating failed endpo
   expect(authCalls).toBe(1);
 });
 
-test("checkProxy reuses a single sing-box relay and decouples 204 latency from slow egress IP lookup", async () => {
+test("checkProxy reuses a single Mihomo relay and decouples 204 latency from slow egress IP lookup", async () => {
   let specRelaysOpened = 0;
   let specRelaysClosed = 0;
   const seenUrls: string[] = [];
@@ -334,7 +362,7 @@ test("checkProxy reuses a single sing-box relay and decouples 204 latency from s
     },
   );
 
-  // Must open and close ONLY ONE sing-box relay (never 3!)
+  // Must open and close ONLY ONE Mihomo relay (never 3!)
   expect(specRelaysOpened).toBe(1);
   expect(specRelaysClosed).toBe(1);
   expect(seenPorts.size).toBe(1);
@@ -396,7 +424,7 @@ test("single-attempt pool mode reuses 1 relay for 204 probe + 1 egress lookup on
   expect(result.latencyMs).toBeGreaterThanOrEqual(1);
 });
 
-test("dead sing-box pool node with skipped direct compare fails fast as timeout/connection_failed instead of unavailable", async () => {
+test("dead Mihomo pool node with skipped direct compare fails fast as timeout/connection_failed instead of unavailable", async () => {
   let egressCalls = 0;
   let probe204Calls = 0;
 
@@ -409,7 +437,7 @@ test("dead sing-box pool node with skipped direct compare fails fast as timeout/
       direct: null,
       skipDirect: true,
       specRelayFactory: async (_proxy, opts) => {
-        opts?.log?.("sing-box: ERROR connection: open connection using outbound/vless[proxy]: dial tcp 43.206.234.181:25331: i/o timeout");
+        opts?.log?.("mihomo: warning dial tcp [redacted]: i/o timeout");
         return { port: 46200, close() {} };
       },
       fetchFn: (async (input: RequestInfo | URL) => {
@@ -434,4 +462,53 @@ test("dead sing-box pool node with skipped direct compare fails fast as timeout/
     successes: 0,
     reason: "timeout",
   });
+});
+
+test("P1-6 & P2-1: real Mihomo SOCKS5 auth rejection & DNS NXDOMAIN logs trigger fast-fail, and HTTPS proxy with direct=null fails cleanly", async () => {
+  for (const { logLine, expectedReason } of [
+    { logLine: "mihomo: warning error: rejected username/password", expectedReason: "authentication_failed" as const },
+    { logLine: "mihomo: warning connect error: dns resolve failed: couldn't find ip", expectedReason: "dns_failed" as const },
+  ]) {
+    let egressCalls = 0;
+    const res = await checkProxy(
+      { type: "https", host: "proxy.example.com", port: "443", user: "u", pass: "bad" },
+      {
+        attempts: 1,
+        reuseRelay: true,
+        measureLatency: true,
+        direct: null,
+        specRelayFactory: async (_proxy, opts) => {
+          opts?.log?.(logLine);
+          return { port: 46210, close() {} };
+        },
+        fetchFn: (async (input: RequestInfo | URL) => {
+          if (String(input).includes("generate_204")) return new Response("Bad Gateway", { status: 502 });
+          egressCalls++;
+          return new Response("Bad Gateway", { status: 502 });
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(egressCalls).toBe(0);
+    expect(res).toEqual({
+      status: "failed",
+      attempts: 1,
+      successes: 0,
+      reason: expectedReason,
+    });
+  }
+
+  // P2-1: dead https proxy with direct=null and generic connection_failed must classify as failed, not unavailable.
+  const deadHttps = await checkProxy(
+    { type: "https", host: "dead-https.example.com", port: "443", user: "u", pass: "p" },
+    {
+      attempts: 1,
+      reuseRelay: true,
+      measureLatency: false,
+      direct: null,
+      specRelayFactory: async () => ({ port: 46211, close() {} }),
+      fetchFn: (async () => { throw new Error("socket closed"); }) as unknown as typeof fetch,
+    },
+  );
+  expect(deadHttps.status).toBe("failed");
+  expect(deadHttps.reason).toBe("connection_failed");
 });

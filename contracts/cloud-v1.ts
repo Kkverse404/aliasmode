@@ -181,12 +181,29 @@ export interface PortableSessionV1 {
 }
 
 export interface CloudProxy {
-  type: "http" | "https" | "socks5" | "vless" | "vmess" | "trojan" | "ss" | "hysteria2" | "tuic" | "wireguard";
+  type:
+    | "http"
+    | "https"
+    | "socks5"
+    | "vless"
+    | "vmess"
+    | "trojan"
+    | "ss"
+    | "hysteria2"
+    | "tuic"
+    | "wireguard"
+    | "anytls"
+    | "hysteria"
+    | "ssr"
+    | "snell"
+    | "ssh"
+    | "mieru";
   host: string;
   port: string;
   user: string;
   pass: string;
   uri?: string;
+  mihomo?: Record<string, unknown>;
   label?: string;
   mode?: "local-clash";
   preProxy?: CloudProxy;
