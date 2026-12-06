@@ -87,7 +87,7 @@ function toolAnnotations(title, { readOnly = false, destructive = false, openWor
 const ALIAS_TOOLS = [
   {
     name: "aliasmode_profiles_list",
-    description: "List AliasMode profiles, their proxy host:port (never credentials) and current browser state. Cloud profiles include expectedVersion and permission for editing.",
+    description: "List AliasMode profiles, their redacted proxy summary (never credentials) and current browser state. Cloud profiles include expectedVersion and permission for editing.",
     annotations: toolAnnotations("List AliasMode profiles"),
     inputSchema: EMPTY_SCHEMA,
   },
@@ -147,6 +147,11 @@ const ALIAS_TOOLS = [
           ],
         },
         proxyFrom: { ...PROFILE_ID, description: "Copy the proxy of this profile ID (credentials included) instead of passing proxy" },
+        proxyMode: { type: "string", enum: ["direct", "local-clash", "node"], description: "Local mode routing: direct, local-clash, or node (Mihomo / proxy pool)." },
+        proxyNodeId: { ...PROFILE_ID, description: "Bind a Local profile to a Proxy Pool node ID (credentials stay server-side)." },
+        proxyUri: { type: "string", minLength: 1, description: "Write-only single Mihomo share URI (vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, anytls://) for Local profiles." },
+        preProxyMode: { type: "string", enum: ["none", "local-clash", "node"], description: "Optional upstream pre-proxy chain mode for Local profiles." },
+        preProxyNodeId: { ...PROFILE_ID, description: "Optional Proxy Pool node ID used as upstream transit pre-proxy." },
         temporary: { type: "boolean", default: false },
       },
       additionalProperties: false,
@@ -161,6 +166,11 @@ const ALIAS_TOOLS = [
       properties: {
         profileId: PROFILE_ID,
         proxyFrom: { ...PROFILE_ID, description: "Copy the proxy of this profile ID (credentials included) instead of set.proxy" },
+        proxyMode: { type: "string", enum: ["direct", "local-clash", "node"], description: "Local mode routing: direct, local-clash, or node." },
+        proxyNodeId: { ...PROFILE_ID, description: "Bind a Local profile to a Proxy Pool node ID (credentials stay server-side)." },
+        proxyUri: { type: "string", minLength: 1, description: "Write-only single Mihomo share URI for Local profiles." },
+        preProxyMode: { type: "string", enum: ["none", "local-clash", "node"], description: "Optional upstream pre-proxy chain mode for Local profiles." },
+        preProxyNodeId: { ...PROFILE_ID, description: "Optional Proxy Pool node ID used as upstream transit pre-proxy." },
         expectedVersion: { type: "integer", minimum: 0 },
         set: {
           type: "object",
@@ -253,6 +263,128 @@ const ALIAS_TOOLS = [
     annotations: toolAnnotations("Close the selected AliasMode browser", { destructive: true }),
     inputSchema: EMPTY_SCHEMA,
   },
+  {
+    name: "aliasmode_mihomo_status",
+    description: "Inspect Local Mihomo (Clash Meta) kernel status, SHA-256 verification state, and host TUN bypass state without exposing host filesystem paths.",
+    annotations: toolAnnotations("Get Mihomo kernel status", { readOnly: true }),
+    inputSchema: EMPTY_SCHEMA,
+  },
+  {
+    name: "aliasmode_proxy_subscriptions_list",
+    description: "List Local proxy subscriptions with node counts, userinfo, and scrubbed status (never subscription URLs or tokens).",
+    annotations: toolAnnotations("List proxy subscriptions", { readOnly: true }),
+    inputSchema: EMPTY_SCHEMA,
+  },
+  {
+    name: "aliasmode_proxy_subscriptions_add",
+    description: "Add a Local proxy subscription from an HTTP(S) URL or import pasted URIs / Base64 / Clash Mihomo YAML directly into the node pool. Local filesystem paths are rejected.",
+    annotations: toolAnnotations("Add proxy subscription or import nodes", { openWorld: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", minLength: 1, maxLength: 120 },
+        url: { type: "string", pattern: "^https?://", description: "Remote HTTP(S) subscription URL (never echoed back)." },
+        useLocalClash: { type: "boolean", default: false, description: "Fetch the subscription through the configured Local Clash proxy." },
+        content: { type: "string", minLength: 1, description: "Raw share URIs, Base64 list, Clash/Mihomo YAML, or sing-box JSON to import as manual pool nodes." },
+        tags: { type: "array", items: { type: "string", minLength: 1, maxLength: 64 }, maxItems: 16 },
+      },
+      oneOf: [
+        { required: ["url"], not: { required: ["content"] } },
+        { required: ["content"], not: { required: ["url"] } },
+      ],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_proxy_subscriptions_refresh",
+    description: "Refresh a Local proxy subscription by ID, preserving existing node IDs and check metadata for unchanged nodes.",
+    annotations: toolAnnotations("Refresh proxy subscription", { destructive: true, openWorld: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        subscriptionId: PROFILE_ID,
+        useLocalClash: { type: "boolean", default: false },
+      },
+      required: ["subscriptionId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_proxy_subscriptions_delete",
+    description: "Delete a Local proxy subscription by ID and optionally remove its nodes from the pool.",
+    annotations: toolAnnotations("Delete proxy subscription", { destructive: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        subscriptionId: PROFILE_ID,
+        removeNodes: { type: "boolean", default: true },
+      },
+      required: ["subscriptionId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_proxy_pool_list",
+    description: "List Local proxy pool nodes with redacted names, protocol types, latency, and IP risk metadata (never credentials, share URIs, or unnamed server addresses).",
+    annotations: toolAnnotations("List proxy pool nodes", { readOnly: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        subscriptionId: { type: "string" },
+        status: {
+          type: "string",
+          enum: ["working", "unstable", "failed", "unavailable", "unchecked"],
+          description: "Optional health status filter (use 'unchecked' for nodes not yet checked).",
+        },
+        type: { type: "string", minLength: 1 },
+        maxRiskScore: { type: "integer", minimum: 0, maximum: 100 },
+        country: { type: "string", minLength: 1, maxLength: 16 },
+        search: { type: "string", maxLength: 120 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_proxy_pool_check",
+    description: "Check connectivity, RTT latency, and optional exit IP risk for Local proxy pool nodes through Mihomo, persisting updated status, latency, and risk metadata to the local database.",
+    annotations: toolAnnotations("Check proxy pool nodes", { openWorld: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        nodeIds: { type: "array", items: PROFILE_ID, minItems: 1, maxItems: 100 },
+        preProxyNodeId: PROFILE_ID,
+        useLocalClashPreProxy: { type: "boolean", default: false },
+        includeRisk: { type: "boolean", default: true },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_proxy_pool_assign",
+    description: "Assign Local proxy pool nodes (optionally chained via a pre-proxy) to closed Local profiles in the target scope.",
+    annotations: toolAnnotations("Assign proxy pool nodes to profiles", { destructive: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        nodeIds: { type: "array", items: PROFILE_ID, minItems: 1, maxItems: 500 },
+        scope: {
+          type: "object",
+          properties: {
+            all: { type: "boolean" },
+            groups: { type: "array", items: { type: "string" } },
+            ids: { type: "array", items: PROFILE_ID },
+          },
+          additionalProperties: false,
+        },
+        preProxyNodeId: PROFILE_ID,
+        useLocalClashPreProxy: { type: "boolean", default: false },
+        profilesPerNode: { type: "integer", minimum: 1, maximum: 1000, default: 1 },
+        skipFailed: { type: "boolean", default: true },
+      },
+      required: ["nodeIds"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function toolResult(value) {
@@ -264,7 +396,13 @@ function toolResult(value) {
 
 function safeError(error) {
   const message = error instanceof Error ? error.message : "AliasMode operation failed";
-  return message.replace(/wss?:\/\/\S+/gi, "CDP endpoint").slice(0, 500);
+  return message
+    .replace(/wss?:\/\/\S+/gi, "CDP endpoint")
+    .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, "[redacted-url]")
+    .replace(/(?:\/(?:Users|home|var|tmp|private|opt|etc|Applications|Library|Volumes|mnt|media|run|root)\/[^\r\n"'<>]*)/g, "[path]")
+    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, "[path]")
+    .replace(/[A-Za-z]:\\[^\r\n"'<>]*/g, "[path]")
+    .slice(0, 500);
 }
 
 function errorResult(error) {
@@ -275,8 +413,26 @@ function errorResult(error) {
 }
 
 function profileInput(args) {
-  const { temporary = false, proxyFrom, ...input } = args;
-  return { input, temporary, ...(proxyFrom === undefined ? {} : { proxyFrom }) };
+  const {
+    temporary = false,
+    proxyFrom,
+    proxyMode,
+    proxyNodeId,
+    proxyUri,
+    preProxyMode,
+    preProxyNodeId,
+    ...input
+  } = args;
+  return {
+    input,
+    temporary,
+    ...(proxyFrom === undefined ? {} : { proxyFrom }),
+    ...(proxyMode === undefined ? {} : { proxyMode }),
+    ...(proxyNodeId === undefined ? {} : { proxyNodeId }),
+    ...(proxyUri === undefined ? {} : { proxyUri }),
+    ...(preProxyMode === undefined ? {} : { preProxyMode }),
+    ...(preProxyNodeId === undefined ? {} : { preProxyNodeId }),
+  };
 }
 
 export async function createAliasModeMcp(options = {}) {
@@ -420,6 +576,30 @@ export async function createAliasModeMcp(options = {}) {
       }
       if (name === "aliasmode_browser_close" || name === "browser_close") {
         return toolResult(await closeBrowser(args.profileId));
+      }
+      if (name === "aliasmode_mihomo_status") {
+        return toolResult(await runtime.call("proxy.mihomo.status"));
+      }
+      if (name === "aliasmode_proxy_subscriptions_list") {
+        return toolResult(await runtime.call("proxy.subscriptions.list"));
+      }
+      if (name === "aliasmode_proxy_subscriptions_add") {
+        return toolResult(await runtime.call("proxy.subscriptions.add", args));
+      }
+      if (name === "aliasmode_proxy_subscriptions_refresh") {
+        return toolResult(await runtime.call("proxy.subscriptions.refresh", args));
+      }
+      if (name === "aliasmode_proxy_subscriptions_delete") {
+        return toolResult(await runtime.call("proxy.subscriptions.delete", args));
+      }
+      if (name === "aliasmode_proxy_pool_list") {
+        return toolResult(await runtime.call("proxy.pool.list", args));
+      }
+      if (name === "aliasmode_proxy_pool_check") {
+        return toolResult(await runtime.call("proxy.pool.check", args));
+      }
+      if (name === "aliasmode_proxy_pool_assign") {
+        return toolResult(await runtime.call("proxy.pool.assign", args));
       }
       if (!selectedProfileId) throw new Error("select an open AliasMode browser first");
       if (!selectedTools().some((tool) => tool.name === name)) {

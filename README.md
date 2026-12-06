@@ -9,13 +9,13 @@
 
 ## 本二开版主要新增功能
 
-### 1. sing-box 代理池与机场订阅管理
-- **多协议原生支持**：内置 `sing-box` 运行时管理（首次使用自动下载或界面一键安装），支持 **VLESS**（Reality / WS / gRPC / HTTPUpgrade）、**VMess**、**Trojan**、**Shadowsocks**、**Hysteria 2**、**TUIC**、**WireGuard** 以及传统 **HTTP / HTTPS / SOCKS5** 代理。
-- **多种导入与订阅方式**：支持直接粘贴单条/批量分享链接、Base64 订阅、Clash / Mihomo YAML（兼容 `wireguard` 与小写 `ws-opts.headers.host`）和 sing-box JSON；支持添加/刷新远程订阅链接（可选「经由本地 Clash 拉取订阅」），刷新时按节点身份自动保留既有测活数据与节点 ID，不丢失前置代理绑定。
+### 1. Mihomo（Clash Meta）代理池与机场订阅管理
+- **多协议原生支持**：内置 `Mihomo`（Clash Meta）运行时管理（首次使用按需下载并校验压缩包与可执行文件双 SHA-256，或复用本机 Mihomo / 界面一键安装），支持 **VLESS**（Reality / WS / gRPC / HTTPUpgrade）、**VMess**、**Trojan**、**Shadowsocks**（含 SS-2022）、**Hysteria 2**、**TUIC**、**WireGuard**（强制 `remote-dns-resolve` 防域名泄漏）、**AnyTLS**、**Snell**、**SSR** 以及传统 **HTTP / HTTPS / SOCKS5** 代理。
+- **多种导入与订阅方式**：支持直接粘贴单条/批量分享链接、Base64 订阅、Clash / Mihomo YAML（无损保留安全白名单内的 Mihomo 扩展字段，兼容 `wireguard` 与小写 `ws-opts.headers.host`）和 sing-box JSON；支持添加/刷新远程订阅链接（可选「经由本地 Clash 拉取订阅」，内置防 SSRF 与 10 MB 流式上限），刷新时按节点身份自动保留既有测活数据与节点 ID，不丢失前置代理绑定。
 - **高效流式批量测活与管理**：
-  - 单节点仅启动 1 个 `sing-box` 进程复用完成测速与出口 IP 探测，流式实时回传进度条、支持随时取消并记录具体失败原因（超时 / 认证失败 / DNS 失败 / 不可达等）。
+  - 单节点仅启动 1 个独立隔离目录（`0700`）的 `Mihomo` 进程复用完成测速与出口 IP 探测，就绪后立即删除磁盘上的临时明文配置，流式实时回传进度条、支持随时取消并记录具体失败原因（超时 / 认证失败 / DNS 失败 / 不可达等）。
   - 支持跨页全选筛选结果、一键删除失效节点、复制节点链接、批量分配到文件夹（自动跳过失效节点）；环境创建/编辑时的节点选择器按「可用 + 低风险 + 低延迟」智能排序并展示国家、延迟与风险分。
-- **TUN 环境 DNS 抗死锁**：`sing-box` 内置纯 IP DoH 解析（AliDNS `223.5.5.5` / DNSPod `1.12.12.12`，`prefer_ipv4`），解决 Clash TUN 虚拟 DNS（`198.18.0.2`）或局域网禁用 UDP/53 导致的域名解析超时问题。
+- **TUN 环境 DNS 抗死锁与防泄漏**：`Mihomo` 内置纯 IP DoH 解析（`proxy-server-nameserver`: AliDNS `223.5.5.5` / DNSPod `1.12.12.12`，`respect-rules: true`），解决 Clash TUN 虚拟 DNS（`198.18.0.2`）或局域网禁用 UDP/53 导致的域名解析超时问题，同时防止目标站点域名经本地直连泄漏。
 
 ### 2. 真实延迟测速 & 出口 IP 风险评估
 - **真实 RTT 延迟测速**：将延迟测试与出口 IP 查询解耦，优先通过全球 Anycast HTTP 204 端点（`gstatic.com` / `cp.cloudflare.com`）测量真实往返延迟，避免跨洋接口或 429 限流导致延迟虚高。
@@ -25,7 +25,7 @@
 - **每环境独立三模式路由**：
   1. **本地直连**：绕过系统代理与 Clash TUN，直出本机网络。
   2. **本地 Clash**：走本机代理端口（如 `127.0.0.1:7897`），支持一键自动探测常见 Clash / v2rayN 本地端口。
-  3. **代理节点**：为环境绑定独立节点或链式前置代理（支持「本地 Clash → 落地节点」或「节点 → 节点」），通过独立 `sing-box` 进程出网，不与系统代理冲突。
+  3. **代理节点**：为环境绑定独立节点或链式前置代理（支持「本地 Clash → 落地节点」或「节点 → 节点」），通过独立 `Mihomo` 进程（`dialer-proxy` 链式 + 物理网卡 `interface-name` TUN 绕过）出网，不与系统代理或宿主机 Clash 切换冲突。
 - **Clash / Mihomo TUN 放行规则生成器**：根据当前安装路径自动生成基于 `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,...)),DIRECT` 的精准规则（只放行 TUN 流量，不误杀 `127.0.0.1` 本地 Clash 流量），同时提供 **Clash YAML 规则** 与 **Clash Verge JS 覆写脚本（`String.raw`）** 两种一键复制格式。
 
 ### 4. 端到端加密（E2EE）WebDAV 手动同步
@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/Kkverse404/aliasmode/main/scripts/i
 > **使用提示**
 > - **macOS 首次打开**：由于未经过 Apple 商业公证，如系统提示「已损坏」或无法验证开发者，请在终端执行 `xattr -dr com.apple.quarantine /Applications/AliasMode.app`，或在 **系统设置 → 隐私与安全性** 中点击「仍要打开」。
 > - **Clash TUN 模式**：若同时开启 Clash Verge / Mihomo TUN，建议在应用内 **「设置 → WebDAV 同步与网络」** 复制生成的 TUN 放行规则并应用，确保「本地直连」「代理节点」与「本地 Clash」三种模式均可正常工作。
-> - **sing-box 核心**：首次对代理池节点测活或启动节点环境时会自动下载匹配当前系统的 `sing-box` 二进制，也可在 **「代理 → 节点池与订阅」** 中手动点击安装。
+> - **Mihomo 核心**：首次对代理池节点测活或启动节点环境时会复用本机 Mihomo 或按需下载匹配当前系统的官方 `Mihomo`（`v1.19.34`）二进制（双 SHA-256 校验），也可在 **「代理 → 节点池与订阅」** 中手动点击安装。
 
 ---
 
@@ -75,7 +75,7 @@ curl -fsSL https://raw.githubusercontent.com/Kkverse404/aliasmode/main/scripts/i
 - **自动化与 AI Agent 集成**：
   - 内置 JavaScript / Python Playwright 脚本批量执行能力。
   - 兼容 AdsPower 的本地循环接口 Local API（仅监听 `127.0.0.1`）。
-  - 内置本地 stdio MCP 服务（`aliasmode-mcp`），支持对接 Claude Code、Codex 等 AI Agent 自动操作浏览器。
+  - 内置本地 stdio MCP 服务（`aliasmode-mcp`），支持对接 Claude Code、Codex 等 AI Agent 自动操作浏览器，并新增 8 项脱敏代理池 / 订阅 / Mihomo 内核工具（`aliasmode_mihomo_status`、`aliasmode_proxy_subscriptions_{list,add,refresh,delete}`、`aliasmode_proxy_pool_{list,check,assign}`）及环境 `proxyMode` / `proxyNodeId` / `preProxyNodeId` / `proxyUri` 绑定能力（全程不回传订阅链接与凭据）。
 
 ---
 
@@ -118,4 +118,5 @@ bun run desktop:build:linux
 
 - 上游主项目：[aliasmode/aliasmode](https://github.com/aliasmode/aliasmode)（由 [Xreacher](https://xreacher.com/) 团队构建维护）
 - 开源浏览器内核：[aliasmode/aliasmode-firefox](https://github.com/aliasmode/aliasmode-firefox)（MPL-2.0）、[aliasmode/aliasmode-chromium](https://github.com/aliasmode/aliasmode-chromium)
+- 第三方代理核心：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)（`v1.19.34`，[GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html)）——**不随本仓库或安装包打包分发**，仅在用户主动安装或启用节点代理时按需下载并校验双 SHA-256 后独立进程运行（详见 [`NOTICE`](NOTICE)）。
 - 本仓库继续遵循 **[Apache-2.0](LICENSE)** 开源协议发布。

@@ -411,7 +411,7 @@ jobs:
           ### 主要特性
           - **WebDAV 端到端加密同步**：替代官方云登录，支持 AES-256-GCM 手动同步环境配置、标签、文件夹与代理设置。
           - **三模式网络路由**：环境支持「本地直连」「本地 Clash」「代理节点（含链式前置代理）」切换；内置 Clash / Mihomo TUN 放行规则（YAML 与 Clash Verge JS 覆写脚本一键复制）。
-          - **sing-box 节点池与机场订阅**：支持 VLESS / VMess / Trojan / Shadowsocks / Hysteria 2 / TUIC / WireGuard / SOCKS5 / HTTP 链接、Base64、Clash YAML、sing-box JSON 订阅导入；内置纯 IP DoH 解析避免 TUN Fake-IP DNS 死锁。
+          - **Mihomo（Clash Meta）节点池与机场订阅**：支持 VLESS / VMess / Trojan / Shadowsocks / Hysteria 2 / TUIC / WireGuard / AnyTLS / Snell / SSR / SOCKS5 / HTTP 链接、Base64、Clash/Mihomo YAML、sing-box JSON 订阅导入；内置纯 IP DoH 解析避免 TUN Fake-IP DNS 死锁，并补齐 8 项脱敏 MCP 代理池与订阅管理能力。
           - **真实延迟测速 & IP 风险评估**：Anycast HTTP 204 真实 RTT 测速、单进程流式批量测活（支持进度条/取消/失败原因记录）、并发去重 IP 风险分与多列排序筛选。
 
           ### 下载说明

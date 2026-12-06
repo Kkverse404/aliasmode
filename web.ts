@@ -336,6 +336,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
     launcher,
     store,
     admission,
+    paths: opts.paths,
+    appConfig: opts.appConfig,
     remote: opts.remote,
     cloudBrowser: opts.cloudBrowser,
     cloudConnection: opts.cloudConnection,
