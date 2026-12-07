@@ -1,0 +1,11 @@
+version: 2
+secret:
+  ignored_paths:
+    - "*.test.ts"
+    - "**/*.test.ts"
+    - "*.test.tsx"
+    - "**/*.test.tsx"
+    - "*.spec.ts"
+    - "**/*.spec.ts"
+    - "*.spec.tsx"
+    - "**/*.spec.tsx"
