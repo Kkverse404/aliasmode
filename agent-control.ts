@@ -1,8 +1,6 @@
-import { createHash } from "node:crypto";
 import { buildNewProfile, type NewProfileInput } from "./create.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
 import { callFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
-import { fetchDirectEgress } from "./egress.ts";
 import { attachTimezones, type FetchLike } from "./geoip.ts";
 import { buildLocalClashProxySpec, readLocalNetworkSettings } from "./local-network.ts";
 import {
@@ -10,48 +8,25 @@ import {
   detectHostTunBypass,
   mihomoKernelStatus,
 } from "./mihomo-runtime.ts";
-import { isLoopbackServerHost, isMihomoProxyType, normalizeMihomoScheme, normalizeMihomoUriScheme } from "./mihomo-uri.ts";
-import type { AppConfigStore } from "./app-config.ts";
-import { decodePortableProfile } from "./portable-profile.ts";
-import { flattenProxyChain } from "./mihomo-config.ts";
+import { isLoopbackServerHost, normalizeMihomoUriScheme } from "./mihomo-uri.ts";
 import {
   isMihomoProxy,
-  labelContainsProxySecret,
   normalizeProxySpec,
   parseProxySpec,
   proxyHostPort,
   proxyIdentityKey,
-  proxyLegacyString,
   proxyRedactedLabel,
   type ProxyInput,
 } from "./proxy.ts";
-import { selectProxyProfiles, type ProxyInventoryProfile } from "./proxy-bulk.ts";
-import { checkProxy, type ProxyCheckOptions, type ProxyCheckResult } from "./proxy-check.ts";
-import { startProxyRelay, type ProxyRelay } from "./proxy-relay.ts";
-import {
-  fetchProxySubscription,
-  parseSubscriptionContent,
-  sanitizeSubscriptionError,
-} from "./proxy-subscription.ts";
-import type { ProxyPoolNode, ProxySpec, ProxySubscription } from "./types.ts";
-import type { ProxyScope } from "./proxy-tools-types.ts";
+import { applyProfileEdits } from "./profile-edits.ts";
+import type { ProxySpec } from "./types.ts";
 import type { StatePaths } from "./paths.ts";
-import type { CloudConnectionRuntime } from "./cloud-connection.ts";
-import { CloudApiError } from "./cloud-client.ts";
-import {
-  CloudProfileEditor,
-  CloudProfileEditorError,
-  applyProfileEdits,
-} from "./cloud-profile-editor.ts";
-import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
 import {
   BrowserLaunchError,
   type BrowserOpenOptions,
   type Launcher,
 } from "./launcher.ts";
 import type { LifecycleAdmissionController } from "./lifecycle-admission.ts";
-import type { RemoteCoordinator } from "./remote.ts";
-import { ProxyReplacementInputError, runProxyReplacements } from "./proxy-replacements.ts";
 import type { ProfileStore } from "./store.ts";
 
 export const AGENT_CONTROL_PROTOCOL = "aliasmode-agent-v1";
@@ -78,13 +53,7 @@ export interface AgentControlDeps {
   store: ProfileStore;
   admission: LifecycleAdmissionController;
   paths?: StatePaths;
-  appConfig?: AppConfigStore;
   firefoxCall?: (owner: FirefoxOwner, operation: string, payload: Record<string, unknown>) => Promise<unknown>;
-  remote?: RemoteCoordinator | null;
-  cloudBrowser?: CloudBrowserLifecycle;
-  cloudConnection?: CloudConnectionRuntime;
-  subscriptionFetch?: typeof fetch;
-  proxyCheck?: (proxy: ProxySpec, options?: ProxyCheckOptions) => Promise<ProxyCheckResult>;
   timezoneFetch?: FetchLike;
   log?: (message: string) => void;
 }
@@ -119,8 +88,6 @@ type SafeProfile = {
   capabilities?: readonly string[];
   debugPort?: number;
   headless?: boolean;
-  expectedVersion?: number;
-  permission?: "view" | "edit";
 };
 
 function sanitizeAgentErrorMessage(raw: string): string {
@@ -130,38 +97,6 @@ function sanitizeAgentErrorMessage(raw: string): string {
     .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, "[path]")
     .replace(/[A-Za-z]:\\[^\r\n"'<>]*/g, "[path]")
     .slice(0, 400);
-}
-
-function parseAgentProxyScope(raw: unknown): ProxyScope {
-  if (raw === undefined) return { all: true };
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw agentError("invalid_request", "scope must be an object with all, groups, or ids");
-  }
-  const obj = raw as Record<string, unknown>;
-  const allowedKeys = new Set(["all", "groups", "ids"]);
-  for (const key of Object.keys(obj)) {
-    if (!allowedKeys.has(key)) {
-      throw agentError("invalid_request", `unknown scope property: ${key}`);
-    }
-  }
-  if (obj.all !== undefined && typeof obj.all !== "boolean") {
-    throw agentError("invalid_request", "scope.all must be a boolean");
-  }
-  if (obj.groups !== undefined && (!Array.isArray(obj.groups) || !obj.groups.every((g) => typeof g === "string"))) {
-    throw agentError("invalid_request", "scope.groups must be an array of strings");
-  }
-  if (obj.ids !== undefined && (!Array.isArray(obj.ids) || !obj.ids.every((id) => typeof id === "string"))) {
-    throw agentError("invalid_request", "scope.ids must be an array of strings");
-  }
-  if (obj.all === undefined && obj.groups === undefined && obj.ids === undefined) {
-    throw agentError("invalid_request", "scope must specify all, groups, or ids");
-  }
-  // P1-8 fix: `selectProxyProfiles` treats `ids` as an intersection with `all`/`groups`,
-  // so a standalone `{ ids: [...] }` scope must default `all: true` to select those IDs.
-  if (obj.ids !== undefined && obj.all === undefined && obj.groups === undefined) {
-    return { all: true, ids: obj.ids as string[] };
-  }
-  return obj as ProxyScope;
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -188,31 +123,6 @@ function optionalStringParam(params: Record<string, unknown>, name: string): str
   return value;
 }
 
-function optionalBooleanParam(params: Record<string, unknown>, name: string, fallback: boolean): boolean {
-  const value = params[name];
-  if (value === undefined) return fallback;
-  if (typeof value !== "boolean") {
-    throw agentError("invalid_request", `${name} must be a boolean`);
-  }
-  return value;
-}
-
-function stringIdArrayParam(params: Record<string, unknown>, name: string, required: true): string[];
-function stringIdArrayParam(params: Record<string, unknown>, name: string, required: false): string[] | null;
-function stringIdArrayParam(params: Record<string, unknown>, name: string, required: boolean): string[] | null {
-  const value = params[name];
-  if (value === undefined) {
-    if (required) throw agentError("invalid_request", `${name} must be a non-empty array of strings`);
-    return null;
-  }
-  if (!Array.isArray(value) || value.length === 0 || !value.every((id) => typeof id === "string" && id.trim().length > 0)) {
-    throw agentError("invalid_request", `${name} must be a non-empty array of non-empty strings`);
-  }
-  return value.map((id) => id.trim());
-}
-
-const VALID_POOL_NODE_STATUSES = new Set(["", "unchecked", "working", "unstable", "failed", "unavailable"]);
-
 class AgentControlError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
@@ -225,13 +135,13 @@ function agentError(code: string, message: string): AgentControlError {
 }
 
 function errorResponse(id: number, error: unknown): AgentControlResponse {
-  if (error instanceof AgentControlError || error instanceof ProxyReplacementInputError) {
+  if (error instanceof AgentControlError) {
     return {
       protocol: AGENT_CONTROL_PROTOCOL,
       id,
       ok: false,
       error: {
-        code: error instanceof AgentControlError ? error.code : "invalid_request",
+        code: error.code,
         message: sanitizeAgentErrorMessage(error.message),
       },
     };
@@ -288,6 +198,30 @@ export function validAgentAuthorization(header: string | null, nonce: string): b
   return /^[a-f0-9]{64}$/.test(nonce) && header === `Bearer ${nonce}`;
 }
 
+function parseRemoteProxyUri(uri: string, fieldName: "proxyUri" | "preProxyUri"): ProxySpec {
+  const schemeMatch = uri.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+  const scheme = schemeMatch?.[1]?.toLowerCase() ?? "";
+  const isHttpOrSocks = fieldName === "preProxyUri" && (scheme === "http" || scheme === "https" || scheme === "socks5" || scheme === "socks5h");
+  if (!schemeMatch || (!normalizeMihomoUriScheme(schemeMatch[1]!) && !isHttpOrSocks)) {
+    throw agentError(
+      "invalid_request",
+      fieldName === "proxyUri"
+        ? "proxyUri must be a remote Mihomo share URI (local-clash:// and loopback addresses are forbidden)"
+        : "preProxyUri must be a remote Mihomo or HTTP/SOCKS5 proxy URI (local-clash:// and loopback addresses are forbidden)",
+    );
+  }
+  let parsed: ProxySpec | null;
+  try {
+    parsed = parseProxySpec("http", uri);
+  } catch (error) {
+    throw agentError("invalid_request", error instanceof Error ? error.message : `invalid ${fieldName}`);
+  }
+  if (!parsed || parsed.mode === "local-clash" || isLoopbackServerHost(parsed.host)) {
+    throw agentError("invalid_request", `${fieldName} must be a remote proxy URI (local-clash:// and loopback addresses are forbidden)`);
+  }
+  return parsed;
+}
+
 export class AgentControlSession {
   private readonly openedByConnection = new Set<string>();
   private readonly openedEndpoints = new Map<string, string>();
@@ -339,8 +273,6 @@ export class AgentControlSession {
     switch (method) {
       case "profiles.list":
         return { profiles: await this.listProfiles() };
-      case "profiles.replaceProxies":
-        return await this.replaceProfileProxies(params);
       case "profiles.create":
         return await this.createProfile(params);
       case "profiles.update":
@@ -363,115 +295,18 @@ export class AgentControlSession {
       case "browser.detach":
         return this.detachProfile(stringParam(params, "profileId"));
       case "browser.close":
-        return await this.closeProfile(stringParam(params, "profileId"),
-          params.expectedEndpoint === undefined ? undefined : stringParam(params, "expectedEndpoint"));
-      case "mcp.connectors.create":
-        return await this.createMcpConnector(stringParam(params, "label"));
-      case "mcp.connectors.list":
-        return await this.listMcpConnectors();
-      case "mcp.connectors.revoke":
-        return await this.revokeMcpConnector(stringParam(params, "connectorId"));
+        return await this.closeProfile(
+          stringParam(params, "profileId"),
+          params.expectedEndpoint === undefined ? undefined : stringParam(params, "expectedEndpoint"),
+        );
       case "proxy.mihomo.status":
         return await this.mihomoStatus();
-      case "proxy.subscriptions.list":
-        return { subscriptions: this.listProxySubscriptions() };
-      case "proxy.subscriptions.add":
-        return await this.addProxySubscriptionOrNodes(params);
-      case "proxy.subscriptions.refresh":
-        return await this.refreshProxySubscription(params);
-      case "proxy.subscriptions.delete":
-        return this.deleteProxySubscription(params);
-      case "proxy.pool.list":
-        return { nodes: this.listProxyPoolNodes(params) };
-      case "proxy.pool.check":
-        return await this.checkProxyPoolNodes(params);
-      case "proxy.pool.assign":
-        return await this.assignProxyPoolNodes(params);
       default:
         throw agentError("unknown_method", `unknown agent method: ${method}`);
     }
   }
 
-  private isCloudMode(): boolean {
-    return Boolean(this.deps.cloudBrowser || this.deps.appConfig?.read().mode === "cloud");
-  }
-
-  private assertLocalOnlyProxyFeature(feature: string): void {
-    if (this.isCloudMode() || this.deps.remote) {
-      throw agentError("invalid_request", `${feature} is available only in Local mode`);
-    }
-  }
-
-  private safeSubscription(sub: ProxySubscription) {
-    return {
-      id: sub.id,
-      name: sub.name,
-      nodeCount: sub.nodeCount,
-      lastUpdatedAt: sub.lastUpdatedAt,
-      lastError: sub.lastError ? sanitizeSubscriptionError(sub.lastError) : "",
-      ...(sub.userInfo ? { userInfo: sub.userInfo } : {}),
-      createdAt: sub.createdAt,
-      hasUrl: Boolean(sub.url),
-    };
-  }
-
-  private safePoolNode(node: ProxyPoolNode) {
-    // Check node.name against the FULL proxy chain (including preProxy) before stripping preProxy (P1-1 fix).
-    const trimmedName = node.name.trim();
-    const safeLabel = trimmedName && !labelContainsProxySecret(trimmedName, node.proxy) ? trimmedName : undefined;
-    const safeName = proxyRedactedLabel({ ...node.proxy, preProxy: undefined, label: safeLabel });
-    return {
-      id: node.id,
-      name: safeName,
-      subscriptionId: node.subscriptionId,
-      type: node.proxy.type,
-      hasChain: !!node.proxy.preProxy,
-      tags: node.tags,
-      lastStatus: node.lastStatus,
-      lastReason: node.lastReason ?? "",
-      lastIp: node.lastIp,
-      lastCountry: node.lastCountry,
-      lastCity: node.lastCity ?? "",
-      lastIsp: node.lastIsp ?? "",
-      lastIpType: node.lastIpType ?? "",
-      lastRiskScore: node.lastRiskScore ?? null,
-      lastRiskLevel: node.lastRiskLevel ?? "",
-      lastRiskFlags: node.lastRiskFlags ?? [],
-      lastLatencyMs: node.lastLatencyMs,
-      lastCheckedAt: node.lastCheckedAt,
-      createdAt: node.createdAt,
-    };
-  }
-
-  private async fetchSubscriptionForAgent(url: string, useLocalClash: boolean) {
-    if (!useLocalClash) {
-      return fetchProxySubscription(url, { fetchFn: this.deps.subscriptionFetch });
-    }
-    const clashUrl = readLocalNetworkSettings().localClashUrl;
-    if (/^socks5:\/\//i.test(clashUrl)) {
-      const clashSpec = buildLocalClashProxySpec(clashUrl);
-      let relay: ProxyRelay | undefined;
-      try {
-        relay = await startProxyRelay({
-          type: "socks5",
-          host: clashSpec.host,
-          port: Number(clashSpec.port),
-          user: clashSpec.user,
-          pass: clashSpec.pass,
-        });
-        return await fetchProxySubscription(url, {
-          fetchFn: this.deps.subscriptionFetch,
-          proxyUrl: `http://127.0.0.1:${relay.port}`,
-        });
-      } finally {
-        relay?.close();
-      }
-    }
-    return fetchProxySubscription(url, { fetchFn: this.deps.subscriptionFetch, proxyUrl: clashUrl });
-  }
-
   private async mihomoStatus() {
-    this.assertLocalOnlyProxyFeature("Mihomo status");
     const runtimeRoot = this.deps.paths?.browser ?? defaultMihomoRuntimeRoot();
     const status = mihomoKernelStatus(runtimeRoot, process.env, process.platform, process.arch, { redactPath: true });
     const hostTun = await detectHostTunBypass();
@@ -485,465 +320,6 @@ export class AgentControlSession {
       routeNodesViaMihomo: readLocalNetworkSettings().routeNodesViaMihomo,
       hostTun,
     };
-  }
-
-  private listProxySubscriptions() {
-    this.assertLocalOnlyProxyFeature("Proxy subscriptions");
-    return this.deps.store.listProxySubscriptions().map((sub) => this.safeSubscription(sub));
-  }
-
-  private async addProxySubscriptionOrNodes(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy subscriptions");
-    const hasUrl = params.url !== undefined;
-    const hasContent = params.content !== undefined;
-    if (hasUrl === hasContent) {
-      throw agentError("invalid_request", "provide exactly one of url or content");
-    }
-
-    if (hasUrl) {
-      const url = stringParam(params, "url");
-      if (!/^https?:\/\//i.test(url)) {
-        throw agentError("invalid_request", "subscription url must start with http:// or https://");
-      }
-      const rawName = optionalStringParam(params, "name");
-      const name = rawName && rawName.trim()
-        ? rawName.trim()
-        : (() => {
-            try { return new URL(url).hostname || "Subscription"; } catch { return "Subscription"; }
-          })();
-      const useLocalClash = optionalBooleanParam(params, "useLocalClash", false);
-      const parsed = await this.fetchSubscriptionForAgent(url, useLocalClash);
-      if (!parsed.nodes.length) {
-        throw agentError("invalid_request", "no valid proxy nodes were found at subscription url");
-      }
-      const now = Date.now();
-      const subId = `sub_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
-      const sub: ProxySubscription = {
-        id: subId,
-        name,
-        url,
-        nodeCount: parsed.nodes.length,
-        lastUpdatedAt: now,
-        lastError: "",
-        ...(parsed.userInfo ? { userInfo: parsed.userInfo } : {}),
-        createdAt: now,
-      };
-      this.deps.store.upsertProxySubscription(sub);
-      const poolNodes: ProxyPoolNode[] = parsed.nodes.map((entry, idx) => ({
-        id: `node_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
-        name: entry.name || `${name} #${idx + 1}`,
-        subscriptionId: subId,
-        proxy: entry.proxy,
-        tags: [],
-        lastStatus: "",
-        lastReason: "",
-        lastIp: "",
-        lastCountry: "",
-        lastLatencyMs: null,
-        lastCheckedAt: 0,
-        createdAt: now + idx,
-      }));
-      this.deps.store.replaceSubscriptionNodes(subId, poolNodes);
-      return {
-        subscription: this.safeSubscription(this.deps.store.getProxySubscription(subId)!),
-        imported: poolNodes.length,
-        skipped: parsed.skipped,
-        format: parsed.format,
-      };
-    }
-
-    const content = stringParam(params, "content");
-    let tags: string[] = [];
-    if (params.tags !== undefined) {
-      if (!Array.isArray(params.tags) || !params.tags.every((item) => typeof item === "string" && item.trim().length > 0)) {
-        throw agentError("invalid_request", "tags must be an array of non-empty strings");
-      }
-      tags = params.tags.map((t) => t.trim());
-    }
-    const parsed = parseSubscriptionContent(content);
-    if (!parsed.nodes.length) {
-      throw agentError("invalid_request", "no valid proxy nodes were found in content");
-    }
-    const existingManualKeys = new Set(this.deps.store.listProxyNodes("").map((n) => proxyIdentityKey(n.proxy)));
-    const now = Date.now();
-    let imported = 0;
-    let duplicates = 0;
-    const createdIds: string[] = [];
-    for (let i = 0; i < parsed.nodes.length; i++) {
-      const entry = parsed.nodes[i]!;
-      const key = proxyIdentityKey(entry.proxy);
-      if (existingManualKeys.has(key)) {
-        duplicates++;
-        continue;
-      }
-      existingManualKeys.add(key);
-      const node: ProxyPoolNode = {
-        id: `node_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
-        name: entry.name,
-        subscriptionId: "",
-        proxy: entry.proxy,
-        tags,
-        lastStatus: "",
-        lastReason: "",
-        lastIp: "",
-        lastCountry: "",
-        lastLatencyMs: null,
-        lastCheckedAt: 0,
-        createdAt: now + i,
-      };
-      this.deps.store.upsertProxyNode(node);
-      createdIds.push(node.id);
-      imported++;
-    }
-    return { imported, duplicates, skipped: parsed.skipped, format: parsed.format, nodeIds: createdIds };
-  }
-
-  private async refreshProxySubscription(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy subscriptions");
-    const id = stringParam(params, "subscriptionId");
-    const existing = this.deps.store.getProxySubscription(id);
-    if (!existing) throw agentError("not_found", `subscription ${id} was not found`);
-    const useLocalClash = optionalBooleanParam(params, "useLocalClash", false);
-    try {
-      const parsed = await this.fetchSubscriptionForAgent(existing.url, useLocalClash);
-      if (!parsed.nodes.length) {
-        throw new Error("no valid proxy nodes were found at subscription url");
-      }
-      const now = Date.now();
-      const oldByKey = new Map<string, ProxyPoolNode[]>();
-      for (const oldNode of this.deps.store.listProxyNodes(id)) {
-        const key = proxyIdentityKey(oldNode.proxy);
-        const bucket = oldByKey.get(key);
-        if (bucket) bucket.push(oldNode);
-        else oldByKey.set(key, [oldNode]);
-      }
-      this.deps.store.upsertProxySubscription({
-        ...existing,
-        nodeCount: parsed.nodes.length,
-        lastUpdatedAt: now,
-        lastError: "",
-        ...(parsed.userInfo ? { userInfo: parsed.userInfo } : {}),
-      });
-      let preserved = 0;
-      const poolNodes: ProxyPoolNode[] = parsed.nodes.map((entry, idx) => {
-        const prev = oldByKey.get(proxyIdentityKey(entry.proxy))?.shift();
-        if (prev) {
-          preserved++;
-          return {
-            ...prev,
-            name: entry.name || prev.name || `${existing.name} #${idx + 1}`,
-            subscriptionId: id,
-            proxy: entry.proxy,
-          };
-        }
-        return {
-          id: `node_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
-          name: entry.name || `${existing.name} #${idx + 1}`,
-          subscriptionId: id,
-          proxy: entry.proxy,
-          tags: [],
-          lastStatus: "",
-          lastReason: "",
-          lastIp: "",
-          lastCountry: "",
-          lastLatencyMs: null,
-          lastCheckedAt: 0,
-          createdAt: now + idx,
-        };
-      });
-      this.deps.store.replaceSubscriptionNodes(id, poolNodes);
-      return {
-        subscription: this.safeSubscription(this.deps.store.getProxySubscription(id)!),
-        imported: poolNodes.length,
-        preserved,
-        skipped: parsed.skipped,
-        format: parsed.format,
-      };
-    } catch (error) {
-      const safeMsg = sanitizeSubscriptionError(error);
-      this.deps.store.upsertProxySubscription({ ...existing, lastError: safeMsg });
-      throw agentError("operation_failed", safeMsg);
-    }
-  }
-
-  private deleteProxySubscription(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy subscriptions");
-    const id = stringParam(params, "subscriptionId");
-    const removeNodes = optionalBooleanParam(params, "removeNodes", true);
-    const subNodes = this.deps.store.listProxyNodes(id);
-    const subKeys = new Set(subNodes.map((n) => proxyIdentityKey(n.proxy)));
-    const affectedProfiles = this.deps.store.listProfiles().filter((p) => {
-      if (!p.proxy) return false;
-      const { preProxy: _pre, ...primaryOnly } = p.proxy;
-      return subKeys.has(proxyIdentityKey(p.proxy))
-        || (p.proxy.preProxy ? subKeys.has(proxyIdentityKey(primaryOnly)) : false)
-        || (p.proxy.preProxy ? subKeys.has(proxyIdentityKey(p.proxy.preProxy)) : false);
-    }).length;
-    const deleted = this.deps.store.deleteProxySubscription(id, removeNodes);
-    if (!deleted) throw agentError("not_found", `subscription ${id} was not found`);
-    return { subscriptionId: id, deleted: true as const, affectedProfiles };
-  }
-
-  private listProxyPoolNodes(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy pool");
-    const subFilter = optionalStringParam(params, "subscriptionId");
-    const statusFilter = optionalStringParam(params, "status");
-    if (statusFilter !== undefined && !VALID_POOL_NODE_STATUSES.has(statusFilter)) {
-      throw agentError("invalid_request", "status must be one of 'working', 'unstable', 'failed', 'unavailable', or 'unchecked'");
-    }
-    const normalizedStatusFilter = statusFilter === "unchecked" ? "" : statusFilter;
-    const typeFilter = optionalStringParam(params, "type")?.trim().toLowerCase();
-    let maxRisk: number | undefined;
-    if (params.maxRiskScore !== undefined) {
-      if (
-        typeof params.maxRiskScore !== "number"
-        || !Number.isInteger(params.maxRiskScore)
-        || params.maxRiskScore < 0
-        || params.maxRiskScore > 100
-      ) {
-        throw agentError("invalid_request", "maxRiskScore must be an integer between 0 and 100");
-      }
-      maxRisk = params.maxRiskScore;
-    }
-    const countryFilter = optionalStringParam(params, "country")?.trim().toUpperCase();
-    const search = optionalStringParam(params, "search")?.trim().toLowerCase();
-
-    return this.deps.store
-      .listProxyNodes(subFilter)
-      .filter((node) => {
-        if (normalizedStatusFilter !== undefined && node.lastStatus !== normalizedStatusFilter) return false;
-        if (typeFilter && node.proxy.type.toLowerCase() !== typeFilter) return false;
-        if (maxRisk !== undefined && (node.lastRiskScore === null || node.lastRiskScore === undefined || node.lastRiskScore > maxRisk)) return false;
-        if (countryFilter && node.lastCountry.toUpperCase() !== countryFilter) return false;
-        if (search) {
-          const safe = this.safePoolNode(node);
-          const hay = `${safe.name} ${safe.type} ${safe.lastCountry} ${safe.lastCity} ${safe.tags.join(" ")}`.toLowerCase();
-          if (!hay.includes(search)) return false;
-        }
-        return true;
-      })
-      .map((node) => this.safePoolNode(node));
-  }
-
-  private resolveAgentPreProxy(params: Record<string, unknown>): ProxySpec | null {
-    const hasPreId = params.preProxyNodeId !== undefined;
-    const useLocalClash = optionalBooleanParam(params, "useLocalClashPreProxy", false);
-    if (hasPreId && useLocalClash) {
-      throw agentError("invalid_request", "cannot set both preProxyNodeId and useLocalClashPreProxy");
-    }
-    if (useLocalClash) return buildLocalClashProxySpec();
-    if (hasPreId) {
-      const preId = stringParam(params, "preProxyNodeId");
-      const node = this.deps.store.getProxyNode(preId);
-      if (!node) throw agentError("not_found", `pre-proxy node ${preId} was not found`);
-      return node.proxy;
-    }
-    return null;
-  }
-
-  private async checkProxyPoolNodes(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy pool check");
-    const preProxy = this.resolveAgentPreProxy(params);
-    const preProxyNodeId = typeof params.preProxyNodeId === "string" ? params.preProxyNodeId.trim() : "";
-    const includeRisk = optionalBooleanParam(params, "includeRisk", true);
-    const requestedIds = stringIdArrayParam(params, "nodeIds", false);
-    if (preProxyNodeId && requestedIds && requestedIds.includes(preProxyNodeId)) {
-      throw agentError("invalid_request", "a proxy node cannot use itself as its own pre-proxy");
-    }
-    const allNodes = this.deps.store.listProxyNodes();
-    const idFilter = requestedIds ? new Set(requestedIds) : null;
-    const preProxyKey = preProxy ? proxyIdentityKey(preProxy) : null;
-    const isSelfLoopNode = (node: ProxyPoolNode): boolean => {
-      if (!preProxy || !preProxyKey) return false;
-      if (preProxyNodeId && node.id === preProxyNodeId) return true;
-      const { preProxy: _existingPre, ...primary } = node.proxy;
-      return proxyIdentityKey(primary) === preProxyKey;
-    };
-    let targets = idFilter ? allNodes.filter((n) => idFilter.has(n.id)) : allNodes;
-    if (!targets.length) throw agentError("invalid_request", "no matching proxy pool nodes to check");
-    if (preProxy) {
-      if (idFilter) {
-        for (const node of targets) {
-          this.assertNoProxySelfLoop(node.proxy, preProxy);
-        }
-      } else {
-        targets = targets.filter((node) => !isSelfLoopNode(node));
-        if (!targets.length) {
-          throw agentError("invalid_request", "a proxy node cannot use itself as its own pre-proxy");
-        }
-      }
-    }
-
-    const needsDirect = targets.some((node) => {
-      const effective: ProxySpec = preProxy && !node.proxy.preProxy
-        ? { ...node.proxy, preProxy }
-        : node.proxy;
-      return !(isMihomoProxy(effective) || effective.type === "https" || !!effective.preProxy || effective.mode === "local-clash");
-    });
-    const sharedDirect = needsDirect && !this.deps.proxyCheck
-      ? await fetchDirectEgress({ timeoutMs: 8_000 }).catch(() => null)
-      : null;
-
-    const results: Array<Record<string, unknown>> = [];
-    for (const node of targets) {
-      const effective: ProxySpec = preProxy && !node.proxy.preProxy
-        ? { ...node.proxy, preProxy }
-        : node.proxy;
-      const checkedAt = Date.now();
-      const skipDirect = isMihomoProxy(effective) || effective.type === "https" || !!effective.preProxy || effective.mode === "local-clash";
-      try {
-        const res = await (this.deps.proxyCheck ?? checkProxy)(effective, {
-          attempts: 1,
-          reuseRelay: true,
-          measureLatency: true,
-          includeRisk,
-          direct: skipDirect ? null : sharedDirect,
-          skipDirect,
-        });
-        const status = res.status;
-        const ok = status === "working" || status === "unstable";
-        const ip = res.ip ?? "";
-        const country = res.country ?? "";
-        const latencyMs = res.latencyMs ?? null;
-        // P2-1 fix: preserve existing risk profile when includeRisk=false and exit IP is unchanged.
-        const preserveRisk = !includeRisk && ok && !!ip && ip === node.lastIp && node.lastRiskScore != null;
-        const city = res.city ?? (preserveRisk ? (node.lastCity ?? "") : "");
-        const isp = res.isp ?? (preserveRisk ? (node.lastIsp ?? "") : "");
-        const ipType = ((res.ipType ?? (preserveRisk ? (node.lastIpType ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastIpType"]>;
-        const riskScore = typeof res.riskScore === "number" && Number.isFinite(res.riskScore)
-          ? res.riskScore
-          : (preserveRisk ? (node.lastRiskScore ?? null) : null);
-        const riskLevel = ((res.riskLevel ?? (preserveRisk ? (node.lastRiskLevel ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastRiskLevel"]>;
-        const riskFlags = Array.isArray(res.riskFlags)
-          ? res.riskFlags
-          : (preserveRisk ? (node.lastRiskFlags ?? []) : []);
-        this.deps.store.updateProxyNodeCheck(node.id, status, ip, country, latencyMs, checkedAt, {
-          reason: res.reason ?? "",
-          city,
-          isp,
-          ipType,
-          riskScore,
-          riskLevel,
-          riskFlags,
-        });
-        results.push({
-          id: node.id,
-          status,
-          reason: res.reason ?? "",
-          ip,
-          country,
-          city,
-          isp,
-          ipType,
-          riskScore,
-          riskLevel,
-          riskFlags,
-          latencyMs,
-          checkedAt,
-        });
-      } catch {
-        const reason = "connection_failed";
-        this.deps.store.updateProxyNodeCheck(node.id, "failed", "", "", null, checkedAt, { reason });
-        results.push({ id: node.id, status: "failed", reason, checkedAt });
-      }
-    }
-    return { checked: results.length, results };
-  }
-
-  private async assignProxyPoolNodes(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy pool assign");
-    const rawIds = stringIdArrayParam(params, "nodeIds", true);
-    const preProxy = this.resolveAgentPreProxy(params);
-    const preProxyNodeId = typeof params.preProxyNodeId === "string" ? params.preProxyNodeId.trim() : "";
-    let profilesPerNode = 1;
-    if (params.profilesPerNode !== undefined) {
-      if (
-        typeof params.profilesPerNode !== "number"
-        || !Number.isInteger(params.profilesPerNode)
-        || params.profilesPerNode < 1
-        || params.profilesPerNode > 1000
-      ) {
-        throw agentError("invalid_request", "profilesPerNode must be an integer between 1 and 1000");
-      }
-      profilesPerNode = params.profilesPerNode;
-    }
-    const skipFailed = optionalBooleanParam(params, "skipFailed", true);
-    const loadedNodes = rawIds
-      .map((id) => this.deps.store.getProxyNode(id))
-      .filter((n): n is ProxyPoolNode => n !== null);
-    if (!loadedNodes.length) throw agentError("not_found", "no matching proxy pool nodes found");
-    const eligible = skipFailed
-      ? loadedNodes.filter((n) => n.lastStatus !== "failed" && n.lastStatus !== "unavailable")
-      : loadedNodes;
-    const skippedFailedNodes = loadedNodes.length - eligible.length;
-    if (!eligible.length) throw agentError("invalid_request", "all selected nodes failed health check");
-
-    if (preProxy) {
-      for (const node of eligible) {
-        if (preProxyNodeId && node.id === preProxyNodeId) {
-          throw agentError("invalid_request", "nodeIds cannot contain the same node as preProxyNodeId");
-        }
-        this.assertNoProxySelfLoop(node.proxy, preProxy);
-      }
-    }
-
-    const scope: ProxyScope = parseAgentProxyScope(params.scope);
-    const inventory: ProxyInventoryProfile[] = this.deps.store.listProfiles().map((p) => ({
-      id: p.id,
-      name: p.name,
-      group: p.group,
-      proxy: p.proxy,
-      proxyError: p.proxyError,
-      permission: "edit",
-      running: !!this.deps.store.getLaunch(p.id),
-    }));
-    const targets = selectProxyProfiles(inventory, scope).sort((a, b) => a.id.localeCompare(b.id));
-    let assigned = 0;
-    let skipped = 0;
-    let failed = 0;
-    const results: Array<{ profileId: string; status: string; proxy?: string; reason?: string }> = [];
-
-    for (let i = 0; i < targets.length; i++) {
-      const target = targets[i]!;
-      const node = eligible[Math.floor(i / profilesPerNode) % eligible.length]!;
-      if (target.running) {
-        skipped++;
-        results.push({ profileId: target.id, status: "skipped", reason: "profile_open" });
-        continue;
-      }
-      const nextProxy: ProxySpec = preProxy
-        ? normalizeProxySpec({ ...node.proxy, preProxy })!
-        : node.proxy;
-      try {
-        await this.deps.admission.run({ kind: "cleanup", profileIds: [target.id] }, async () => {
-          const profile = this.deps.store.getProfile(target.id);
-          if (!profile) throw new Error("profile_not_found");
-          if (this.deps.store.getLaunch(target.id)) throw new Error("profile_open");
-          profile.proxy = nextProxy;
-          delete profile.proxyError;
-          if (!profile.timezoneManual) {
-            await attachTimezones([profile], this.deps.timezoneFetch, true).catch(() => {});
-            syncFirefoxTimezone(profile);
-          }
-          this.deps.store.upsertProfile(profile);
-        });
-        assigned++;
-        results.push({ profileId: target.id, status: "assigned", proxy: proxyRedactedLabel(nextProxy) });
-      } catch (error) {
-        failed++;
-        results.push({ profileId: target.id, status: "failed", reason: sanitizeAgentErrorMessage(error instanceof Error ? error.message : "assign_failed") });
-      }
-    }
-    return { assigned, skipped, failed, skippedFailedNodes, results };
-  }
-
-  private assertCloudAllowedProxy(proxy: ProxySpec | null | undefined): void {
-    if (!proxy) return;
-    for (const hop of flattenProxyChain(proxy)) {
-      if (hop.mode === "local-clash") {
-        throw agentError("invalid_request", "Local Clash proxy is only available in Local mode");
-      }
-    }
   }
 
   private assertNoProxySelfLoop(base: ProxySpec, preProxy: ProxySpec): void {
@@ -964,10 +340,9 @@ export class AgentControlSession {
   } {
     const proxyMode = optionalStringParam(params, "proxyMode");
     const hasProxyFrom = params.proxyFrom !== undefined;
-    const hasNodeId = params.proxyNodeId !== undefined;
     const hasUri = params.proxyUri !== undefined;
     const preProxyMode = optionalStringParam(params, "preProxyMode");
-    const hasPreNodeId = params.preProxyNodeId !== undefined;
+    const hasPreUri = params.preProxyUri !== undefined;
 
     if (proxyMode !== undefined && proxyMode !== "direct" && proxyMode !== "local-clash" && proxyMode !== "node") {
       throw agentError("invalid_request", "proxyMode must be one of direct, local-clash, or node");
@@ -976,29 +351,26 @@ export class AgentControlSession {
       throw agentError("invalid_request", "preProxyMode must be one of none, local-clash, or node");
     }
 
-    const usesLocalOnlyBinding = proxyMode !== undefined || hasNodeId || hasUri || preProxyMode !== undefined || hasPreNodeId;
-    if (usesLocalOnlyBinding) {
-      this.assertLocalOnlyProxyFeature("Proxy pool / Mihomo profile binding");
-    }
+    const usesBinding = proxyMode !== undefined || hasUri || preProxyMode !== undefined || hasPreUri;
 
-    const primaryCount = Number(hasInlineProxy) + Number(hasProxyFrom) + Number(hasNodeId) + Number(hasUri);
+    const primaryCount = Number(hasInlineProxy) + Number(hasProxyFrom) + Number(hasUri);
     if (primaryCount > 1) {
-      throw agentError("invalid_request", "conflicting proxy selectors: specify at most one of proxy, proxyFrom, proxyNodeId, or proxyUri");
+      throw agentError("invalid_request", "conflicting proxy selectors: specify at most one of proxy, proxyFrom, or proxyUri");
     }
-    if (proxyMode === "direct" && (primaryCount > 0 || preProxyMode === "local-clash" || preProxyMode === "node" || hasPreNodeId)) {
+    if (proxyMode === "direct" && (primaryCount > 0 || preProxyMode === "local-clash" || preProxyMode === "node" || hasPreUri)) {
       throw agentError("invalid_request", "proxyMode=direct cannot be combined with proxy or pre-proxy selectors");
     }
-    if (proxyMode === "local-clash" && (primaryCount > 0 || preProxyMode === "local-clash" || preProxyMode === "node" || hasPreNodeId)) {
-      throw agentError("invalid_request", "proxyMode=local-clash cannot be combined with proxy, proxyFrom, proxyNodeId, proxyUri, or pre-proxy selectors");
+    if (proxyMode === "local-clash" && (primaryCount > 0 || preProxyMode === "local-clash" || preProxyMode === "node" || hasPreUri)) {
+      throw agentError("invalid_request", "proxyMode=local-clash cannot be combined with proxy, proxyFrom, proxyUri, or pre-proxy selectors");
     }
-    if (preProxyMode === "none" && hasPreNodeId) {
-      throw agentError("invalid_request", "preProxyMode=none cannot be combined with preProxyNodeId");
+    if (preProxyMode === "none" && hasPreUri) {
+      throw agentError("invalid_request", "preProxyMode=none cannot be combined with preProxyUri");
     }
-    if (preProxyMode === "local-clash" && hasPreNodeId) {
-      throw agentError("invalid_request", "preProxyMode=local-clash cannot be combined with preProxyNodeId");
+    if (preProxyMode === "local-clash" && hasPreUri) {
+      throw agentError("invalid_request", "preProxyMode=local-clash cannot be combined with preProxyUri");
     }
 
-    if (!usesLocalOnlyBinding) {
+    if (!usesBinding) {
       return { applied: false, proxy: null, preProxyAction: "keep", preProxy: null };
     }
 
@@ -1009,14 +381,11 @@ export class AgentControlSession {
     } else if (preProxyMode === "local-clash") {
       preProxyAction = "set";
       preProxy = buildLocalClashProxySpec();
-    } else if (hasPreNodeId) {
-      const preId = stringParam(params, "preProxyNodeId");
-      const preNode = this.deps.store.getProxyNode(preId);
-      if (!preNode) throw agentError("not_found", `pre-proxy node ${preId} was not found`);
+    } else if (hasPreUri) {
       preProxyAction = "set";
-      preProxy = preNode.proxy;
+      preProxy = parseRemoteProxyUri(stringParam(params, "preProxyUri"), "preProxyUri");
     } else if (preProxyMode === "node") {
-      throw agentError("invalid_request", "preProxyMode=node requires preProxyNodeId");
+      throw agentError("invalid_request", "preProxyMode=node requires preProxyUri");
     }
 
     const applyPre = (base: ProxySpec): ProxySpec => {
@@ -1037,89 +406,20 @@ export class AgentControlSession {
     if (proxyMode === "local-clash") {
       return { applied: true, proxy: buildLocalClashProxySpec(), preProxyAction: "keep", preProxy: null };
     }
-    if (hasNodeId) {
-      const nodeId = stringParam(params, "proxyNodeId");
-      if (hasPreNodeId && nodeId === stringParam(params, "preProxyNodeId")) {
-        throw agentError("invalid_request", "proxyNodeId and preProxyNodeId cannot reference the same node");
-      }
-      const node = this.deps.store.getProxyNode(nodeId);
-      if (!node) throw agentError("not_found", `proxy pool node ${nodeId} was not found`);
-      return { applied: true, proxy: applyPre(node.proxy), preProxyAction, preProxy };
-    }
     if (hasUri) {
-      const uri = stringParam(params, "proxyUri");
-      const schemeMatch = uri.match(/^([a-z][a-z0-9+.-]*):\/\//i);
-      if (!schemeMatch || !normalizeMihomoUriScheme(schemeMatch[1]!)) {
-        throw agentError("invalid_request", "proxyUri must be a remote Mihomo share URI (local-clash:// and loopback addresses are forbidden)");
-      }
-      let parsed: ProxySpec | null;
-      try {
-        parsed = parseProxySpec("http", uri);
-      } catch (error) {
-        throw agentError("invalid_request", error instanceof Error ? error.message : "invalid proxyUri");
-      }
-      if (!parsed || parsed.mode === "local-clash" || isLoopbackServerHost(parsed.host)) {
-        throw agentError("invalid_request", "proxyUri must be a remote Mihomo share URI (local-clash:// and loopback addresses are forbidden)");
-      }
+      const parsed = parseRemoteProxyUri(stringParam(params, "proxyUri"), "proxyUri");
       return { applied: true, proxy: applyPre(parsed), preProxyAction, preProxy };
     }
     if (hasInlineProxy || hasProxyFrom) {
       return { applied: false, proxy: null, preProxyAction, preProxy };
     }
     if (proxyMode === "node") {
-      throw agentError("invalid_request", "proxyMode=node requires proxyNodeId, proxyUri, proxy, or proxyFrom");
+      throw agentError("invalid_request", "proxyMode=node requires proxyUri, proxy, or proxyFrom");
     }
     return { applied: false, proxy: null, preProxyAction, preProxy };
   }
 
-  private cloudMcpConnection(): { connection: CloudConnectionRuntime; deviceId: string } {
-    const connection = this.deps.cloudConnection;
-    const deviceId = connection?.deviceId();
-    if (!connection || !deviceId) {
-      throw agentError("cloud_unavailable", "Sign in to AliasMode Cloud on this device first");
-    }
-    return { connection, deviceId };
-  }
-
-  private async createMcpConnector(label: string) {
-    const { connection, deviceId } = this.cloudMcpConnection();
-    const created = await connection.client.createMcpConnector(label);
-    return {
-      connectorId: created.connector.id,
-      deviceId,
-      url: connection.client.remoteMcpUrl(deviceId),
-      token: created.token,
-    };
-  }
-
-  private async listMcpConnectors() {
-    const { connection, deviceId } = this.cloudMcpConnection();
-    const listed = await connection.client.listMcpConnectors();
-    return {
-      deviceId,
-      url: connection.client.remoteMcpUrl(deviceId),
-      connectors: listed.connectors,
-    };
-  }
-
-  private async revokeMcpConnector(connectorId: string) {
-    const { connection } = this.cloudMcpConnection();
-    await connection.client.revokeMcpConnector(connectorId);
-    return { connectorId, revoked: true as const };
-  }
-
-  private async replaceProfileProxies(params: Record<string, unknown>) {
-    if (!this.deps.cloudBrowser) {
-      throw agentError("cloud_unavailable", "Switch to AliasMode Cloud and sign in on this device first");
-    }
-    const { connection } = this.cloudMcpConnection();
-    return runProxyReplacements(connection.client, params);
-  }
-
   private async updateProfile(params: Record<string, unknown>) {
-    if (!this.deps.cloudBrowser && this.deps.remote) {
-      throw agentError("cloud_unavailable", "Switch to AliasMode Cloud and sign in on this device first");
-    }
     const profileId = stringParam(params, "profileId");
     const set = { ...object(params.set ?? {}) };
     const hasSetProxy = set.proxy !== undefined;
@@ -1130,36 +430,23 @@ export class AgentControlSession {
       throw agentError("invalid_request", "proxyMode=node requires a non-empty proxy");
     }
     let override = this.resolveAgentProfileProxyOverride(params, hasNonEmptySetProxy);
-    let cloudProxyFromSpec: ProxySpec | null | undefined;
     if (params.proxyFrom !== undefined) {
-      const proxy = await this.proxyOf(stringParam(params, "proxyFrom"));
+      const proxy = this.proxyOf(stringParam(params, "proxyFrom"));
       if (params.proxyMode === "node" && !proxy) {
         throw agentError("invalid_request", "proxyMode=node cannot copy an empty proxy from proxyFrom");
       }
-      if (!this.isCloudMode()) {
-        // Preserve full ProxySpec (including preProxy & mihomo) in Local mode (P1-3 fix).
-        let cloned = proxy ? structuredClone(proxy) : null;
-        if (override.preProxyAction === "set" && override.preProxy) {
-          if (!cloned || cloned.mode === "local-clash") {
-            throw agentError("invalid_request", "pre-proxy requires a primary proxy node");
-          }
-          this.assertNoProxySelfLoop(cloned, override.preProxy);
-          cloned = normalizeProxySpec({ ...cloned, preProxy: override.preProxy })!;
-        } else if (override.preProxyAction === "clear" && cloned?.preProxy) {
-          const { preProxy: _removed, ...rest } = cloned;
-          cloned = normalizeProxySpec(rest)!;
+      let cloned = proxy ? structuredClone(proxy) : null;
+      if (override.preProxyAction === "set" && override.preProxy) {
+        if (!cloned || cloned.mode === "local-clash") {
+          throw agentError("invalid_request", "pre-proxy requires a primary proxy node");
         }
-        override = { applied: true, proxy: cloned, preProxyAction: "keep", preProxy: null };
-      } else {
-        this.assertCloudAllowedProxy(proxy);
-        if (proxy && (proxy.preProxy || (proxy.mihomo && !proxy.uri && isMihomoProxyType(proxy.type)))) {
-          throw agentError("invalid_request", "Cloud profiles do not support copying chained or URI-less native Mihomo proxies");
-        }
-        // Preserve full ProxySpec (including sanitized mihomo fields) on Cloud proxyFrom, aligned with createProfile (R10 P2-8 fix).
-        cloudProxyFromSpec = proxy ? structuredClone(proxy) : null;
-        set.proxy = proxy ? proxyLegacyString(proxy) : "";
-        if (proxy) set.proxyType = proxy.type;
+        this.assertNoProxySelfLoop(cloned, override.preProxy);
+        cloned = normalizeProxySpec({ ...cloned, preProxy: override.preProxy })!;
+      } else if (override.preProxyAction === "clear" && cloned?.preProxy) {
+        const { preProxy: _removed, ...rest } = cloned;
+        cloned = normalizeProxySpec(rest)!;
       }
+      override = { applied: true, proxy: cloned, preProxyAction: "keep", preProxy: null };
     }
     const stringFields = ["name", "group", "platform", "username", "password", "email", "emailPassword", "twofa", "proxy", "proxyType", "resolution"];
     if (!Object.keys(set).length && !override.applied && override.preProxyAction === "keep") {
@@ -1172,40 +459,7 @@ export class AgentControlSession {
           : false;
       if (!valid) throw agentError("invalid_request", `invalid editable field: ${field}`);
     }
-    if (this.isCloudMode()) {
-      if (override.applied) this.assertCloudAllowedProxy(override.proxy);
-      if (typeof set.proxyType === "string" && set.proxyType.trim().toLowerCase() === "local-clash") {
-        throw agentError("invalid_request", "Local Clash proxy is only available in Local mode");
-      }
-      if (typeof set.proxy === "string" && set.proxy.trim()) {
-        let parsedSetProxy: ProxySpec | null = null;
-        try {
-          parsedSetProxy = parseProxySpec(set.proxyType ?? "http", set.proxy);
-        } catch {}
-        this.assertCloudAllowedProxy(parsedSetProxy);
-      }
-      if (!this.deps.cloudBrowser) {
-        throw agentError("cloud_unavailable", "Sign in to AliasMode Cloud on this device first");
-      }
-    }
-    if (!this.deps.cloudBrowser) {
-      return this.updateLocalProfile(profileId, set, override);
-    }
-    const { connection } = this.cloudMcpConnection();
-    try {
-      const cloudSet = cloudProxyFromSpec !== undefined
-        ? { ...set, proxy: cloudProxyFromSpec }
-        : set;
-      const editor = new CloudProfileEditor(connection.client, this.deps.store, this.deps.timezoneFetch);
-      await editor.save(profileId, params.expectedVersion as number, cloudSet);
-      return { profileId, updated: true as const };
-    } catch (error) {
-      if (error instanceof CloudApiError) throw agentError(error.code, error.message);
-      if (error instanceof CloudProfileEditorError) {
-        throw agentError(error.status === 409 ? "conflict" : "invalid_request", error.message);
-      }
-      throw error;
-    }
+    return this.updateLocalProfile(profileId, set, override);
   }
 
   private async updateLocalProfile(
@@ -1226,11 +480,10 @@ export class AgentControlSession {
       try {
         const prevKey = proxyIdentityKey(profile.proxy);
         if (Object.keys(set).length) {
-          proxyChanged = applyProfileEdits(profile, set, { allowLocalClash: true, preservePreProxy: true });
+          proxyChanged = applyProfileEdits(profile, set, { preservePreProxy: true });
         }
         if (proxyOverride.applied) {
           let nextProxy = proxyOverride.proxy;
-          // Preserve existing preProxy when updating only proxyUri/proxyNodeId without specifying preProxy* (aligns with set.proxy; R14 P2-5 fix).
           if (
             proxyOverride.preProxyAction === "keep"
             && nextProxy
@@ -1284,50 +537,6 @@ export class AgentControlSession {
 
   private async listProfiles(): Promise<SafeProfile[]> {
     await this.deps.launcher.reconcileOrphans();
-    if (this.deps.cloudBrowser) {
-      const roster = await this.deps.cloudBrowser.listRoster();
-      return roster.profiles.map((profile) => {
-        const launch = this.deps.store.getLaunch(profile.id);
-        const localCached = this.deps.store.getProfile(profile.id);
-        let safeCloudProxy: string | null | undefined = profile.proxy;
-        if (profile.proxy && localCached?.proxy && isMihomoProxy(localCached.proxy)) {
-          safeCloudProxy = proxyRedactedLabel(localCached.proxy);
-        } else if (typeof profile.proxy === "string") {
-          const mihomoMatch = profile.proxy.match(/^(vless|vmess|trojan|ss|shadowsocks|hysteria2|hy2|tuic|wireguard|wg|anytls|snell|ssr|hysteria|ssh|mieru):\/\//i);
-          if (mihomoMatch) {
-            const canonicalScheme = normalizeMihomoScheme(mihomoMatch[1]!) ?? mihomoMatch[1]!.toLowerCase();
-            safeCloudProxy = `${canonicalScheme}-${createHash("sha256").update(profile.proxy).digest("hex").slice(0, 8)}`;
-          }
-        }
-        return {
-          id: profile.id,
-          name: profile.name,
-          group: profile.group,
-          platform: profile.platform ?? "",
-          tags: profile.tags,
-          proxy: safeCloudProxy,
-          expectedVersion: profile.version,
-          permission: profile.permission,
-          running: !!launch,
-          ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
-        };
-      });
-    }
-    if (this.deps.remote) {
-      const roster = await this.deps.remote.listRoster();
-      return roster.profiles.map((profile) => {
-        const launch = this.deps.store.getLaunch(profile.id);
-        return {
-          id: profile.id,
-          name: profile.name,
-          group: profile.group,
-          platform: profile.platform ?? "",
-          tags: profile.tags ?? [],
-          running: !!launch,
-          ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
-        };
-      });
-    }
     return this.deps.store.listProfiles().map((profile) => {
       const launch = this.deps.store.getLaunch(profile.id);
       const proxyMode: "direct" | "local-clash" | "node" = !profile.proxy
@@ -1357,13 +566,7 @@ export class AgentControlSession {
   }
 
   /** The full proxy of another profile, so the agent can reuse it without ever seeing the credentials. */
-  private async proxyOf(profileId: string): Promise<ProxySpec | null> {
-    if (this.deps.cloudBrowser) {
-      const { connection } = this.cloudMcpConnection();
-      const authoritative = await connection.client.getProfile(profileId);
-      return decodePortableProfile(authoritative.payload).profile.proxy;
-    }
-    if (this.deps.remote) throw agentError("invalid_request", "proxyFrom is unavailable in legacy Remote mode");
+  private proxyOf(profileId: string): ProxySpec | null {
     const profile = this.deps.store.getProfile(profileId);
     if (!profile) throw agentError("profile_not_found", `profile ${profileId} was not found`);
     return profile.proxy;
@@ -1375,15 +578,6 @@ export class AgentControlSession {
     if (input.proxy !== undefined && input.proxy !== null && (typeof input.proxy !== "object" || Array.isArray(input.proxy))) {
       throw agentError("invalid_request", "proxy must be a proxy object (use proxyUri for Mihomo share URIs)");
     }
-    if (this.isCloudMode() && input.proxy && typeof input.proxy === "object") {
-      let normalizedCloudInput: ProxySpec | null = null;
-      try {
-        normalizedCloudInput = normalizeProxySpec(input.proxy as ProxyInput);
-      } catch (error) {
-        throw agentError("invalid_request", error instanceof Error ? error.message : "invalid proxy");
-      }
-      this.assertCloudAllowedProxy(normalizedCloudInput);
-    }
     const hasInlineProxy = input.proxy !== undefined && input.proxy !== null
       && Object.keys(input.proxy as Record<string, unknown>).length > 0;
     if (params.proxyMode === "node" && input.proxy !== undefined && !hasInlineProxy) {
@@ -1393,15 +587,9 @@ export class AgentControlSession {
     if (override.applied) {
       input.proxy = override.proxy;
     } else if (params.proxyFrom !== undefined) {
-      const proxy = await this.proxyOf(stringParam(params, "proxyFrom"));
+      const proxy = this.proxyOf(stringParam(params, "proxyFrom"));
       if (params.proxyMode === "node" && !proxy) {
         throw agentError("invalid_request", "proxyMode=node cannot copy an empty proxy from proxyFrom");
-      }
-      if (this.isCloudMode()) {
-        this.assertCloudAllowedProxy(proxy);
-        if (proxy && (proxy.preProxy || (proxy.mihomo && !proxy.uri && isMihomoProxyType(proxy.type)))) {
-          throw agentError("invalid_request", "Cloud profiles do not support copying chained or URI-less native Mihomo proxies");
-        }
       }
       input.proxy = proxy ? structuredClone(proxy) : null;
     } else if (params.proxyMode === "node" && input.proxy && typeof input.proxy === "object") {
@@ -1423,29 +611,13 @@ export class AgentControlSession {
         input.proxy = normalizeProxySpec(rest)!;
       }
     }
-    let id: string;
-    if (this.deps.remote && input.chromiumRuntime) throw new Error("AliasMode Chromium is unavailable in legacy Remote mode");
-    if (this.deps.remote) {
-      id = (await this.deps.remote.createProfile(input as NewProfileInput)).id;
-    } else {
-      const profile = buildNewProfile(input as NewProfileInput, (candidate) => !!this.deps.store.getProfile(candidate));
-      if (this.isCloudMode()) {
-        this.assertCloudAllowedProxy(profile.proxy);
-        if (!this.deps.cloudBrowser) {
-          throw agentError("cloud_unavailable", "Sign in to AliasMode Cloud on this device first");
-        }
-      }
-      if (profile.proxy) {
-        await attachTimezones([profile], this.deps.timezoneFetch, true).catch(() => {});
-        syncFirefoxTimezone(profile);
-      }
-      if (this.deps.cloudBrowser) {
-        id = (await this.deps.cloudBrowser.create(profile)).id;
-      } else {
-        this.deps.store.upsertProfile(profile);
-        id = profile.id;
-      }
+    const profile = buildNewProfile(input as NewProfileInput, (candidate) => !!this.deps.store.getProfile(candidate));
+    if (profile.proxy) {
+      await attachTimezones([profile], this.deps.timezoneFetch, true).catch(() => {});
+      syncFirefoxTimezone(profile);
     }
+    this.deps.store.upsertProfile(profile);
+    const id = profile.id;
     if (temporary) this.deps.store.markAgentTemporary(id);
     return { id, temporary };
   }
@@ -1475,20 +647,6 @@ export class AgentControlSession {
           return { ws: existing.ws, port: existing.debugPort, alreadyOpen, headless: existing.headless ?? false };
         }
 
-        if (this.deps.cloudBrowser) {
-          const result = await this.deps.cloudBrowser.open(profileId, startupUrls, options);
-          if (!result.ok || !result.ws || !result.port) {
-            throw agentError("open_failed", result.error ?? "Cloud browser open failed");
-          }
-          return { ws: result.ws, port: result.port, alreadyOpen: false, headless: options.headless ?? false };
-        }
-        if (this.deps.remote) {
-          const result = await this.deps.remote.open(profileId, startupUrls, false, options);
-          if (!result.ok || !result.ws || !result.port) {
-            throw agentError("open_failed", result.error ?? "remote browser open failed");
-          }
-          return { ws: result.ws, port: result.port, alreadyOpen: false, headless: options.headless ?? false };
-        }
         const result = await this.deps.launcher.start(profileId, startupUrls, options);
         const launch = this.deps.store.getLaunch(profileId);
         return {
@@ -1550,7 +708,6 @@ export class AgentControlSession {
   private async closeProfile(profileId: string, expectedEndpoint?: string): Promise<{
     profileId: string;
     closed: true;
-    sync?: "complete" | "pending" | "conflict";
     deleted: boolean;
   }> {
     return await this.deps.admission.run(
@@ -1562,31 +719,17 @@ export class AgentControlSession {
           this.openedEndpoints.delete(profileId);
           throw agentError("browser_changed", "The browser instance changed; the current browser was left open");
         }
-        let closed: boolean;
-        let sync: "complete" | "pending" | "conflict" | undefined;
-        if (this.deps.cloudBrowser) {
-          const result = await this.deps.cloudBrowser.close(profileId);
-          closed = result.closed;
-          if (result.closed) sync = result.sync;
-        } else if (this.deps.remote) {
-          closed = await this.deps.remote.close(profileId);
-        } else {
-          closed = await this.deps.launcher.stop(profileId);
-        }
+        const closed = await this.deps.launcher.stop(profileId);
         if (!closed) throw agentError("close_unconfirmed", `browser teardown is unconfirmed: ${profileId}`);
 
         this.openedByConnection.delete(profileId);
         this.openedEndpoints.delete(profileId);
         this.attachedExisting.delete(profileId);
         const temporary = this.deps.store.listAgentTemporary().includes(profileId);
-        let deleted = false;
-        if (temporary && (sync === undefined || sync === "complete")) {
-          deleted = await this.deleteClosedProfile(profileId);
-        }
+        const deleted = temporary ? await this.deleteClosedProfile(profileId) : false;
         return {
           profileId,
           closed: true as const,
-          ...(sync ? { sync } : {}),
           deleted,
         };
       },
@@ -1600,8 +743,7 @@ export class AgentControlSession {
         if (this.deps.store.getLaunch(profileId)) {
           throw agentError("profile_open", "close the profile before deleting it");
         }
-        // A Local profile goes to Trash like the dashboard's Delete; only the user empties Trash.
-        if (!this.deps.cloudBrowser && !this.deps.remote && !this.deps.store.listAgentTemporary().includes(profileId)) {
+        if (!this.deps.store.listAgentTemporary().includes(profileId)) {
           return { profileId, deleted: this.deps.store.trashProfile(profileId) };
         }
         return { profileId, deleted: await this.deleteClosedProfile(profileId) };
@@ -1610,36 +752,11 @@ export class AgentControlSession {
   }
 
   private async deleteClosedProfile(profileId: string): Promise<boolean> {
-    if (this.deps.cloudBrowser) {
-      if (!this.deps.cloudConnection) throw agentError("cloud_unavailable", "Cloud connection is unavailable");
-      try {
-        const editor = new CloudProfileEditor(this.deps.cloudConnection.client, this.deps.store);
-        const expectedVersion = await editor.closedProfileVersion(profileId);
-        await this.deps.cloudConnection.client.trashProfile(profileId, { expectedVersion });
-        this.deps.store.clearAgentTemporary(profileId);
-        return true;
-      } catch (error) {
-        if (
-          error instanceof CloudProfileEditorError && error.status === 409 ||
-          error instanceof CloudApiError && error.status === 409 && error.code === "profile_open"
-        ) {
-          throw agentError("profile_open", "close the profile before deleting it");
-        }
-        throw error;
-      }
-    }
-    if (this.deps.remote) {
-      const result = await this.deps.remote.deleteProfiles([profileId]);
-      if (result.locked.includes(profileId)) throw agentError("profile_open", "close the profile before deleting it");
-      const deleted = result.deleted > 0;
-      if (deleted) this.deps.store.clearAgentTemporary(profileId);
-      return deleted;
-    }
     if (!this.deps.store.getProfile(profileId)) {
       this.deps.store.clearAgentTemporary(profileId);
       return false;
     }
-    // The cache delete after a close runs on after stop() returns; the profile is closed, so wait for it.
+    // The cache delete after a close runs after stop() returns; the profile is closed, so wait for it.
     await this.deps.launcher.cacheCleanupSettled(profileId);
     if (this.deps.launcher.profileDeletionBlocked(profileId)) {
       throw agentError("profile_open", "close the profile before deleting it");

@@ -1,32 +1,17 @@
-/** Typed client for the dashboard's /ui/api/* endpoints. */
+/** Typed client for the local dashboard's /ui/api/* endpoints. */
 
 import type {
-  CreateSupportRequest,
-  CreateSupportResponse,
-  Supporter,
-  SupportTier,
-  UpdateSupportProfileRequest,
-  PublishScriptInput,
-  PublishedScript,
-  PublishedScriptSummary,
   ScriptLanguage,
   ScriptRecord,
+  ScriptRun,
   ScriptSummary,
-} from "../contracts/cloud-v1.ts";
-import type { ScriptRun } from "../scripts.ts";
+} from "../scripts.ts";
 import type { PythonRuntimeStatus } from "../python-runtime.ts";
 import type { RuntimeDownload } from "../runtime-download.ts";
 import type { FolderInfo } from "../folders.ts";
 import type { ThemeChoice } from "./theme.ts";
-import {
-  CLOUD_DIAGNOSTIC_TYPES,
-  type CloudDiagnosticEvent,
-} from "../cloud-diagnostics.ts";
 
-export type { CloudDiagnosticEvent } from "../cloud-diagnostics.ts";
 export type { RuntimeDownload } from "../runtime-download.ts";
-
-export type HealthStatus = "suspended" | "alive" | "no_data";
 
 export interface UiProfile {
   id: string;
@@ -48,7 +33,7 @@ export interface UiProfile {
   screen: string;
   mobilePersona?: boolean;
   has2fa: boolean;
-  /** Store serial (SQLite rowid). Absent in Cloud mode, where the roster is remote. */
+  /** Store serial (SQLite rowid). */
   serial?: number | null;
   /** Creation time, ms. 0 or absent when unknown. */
   createdAt?: number;
@@ -59,25 +44,13 @@ export interface UiProfile {
   running: boolean;
   /** The open browser runs with an older proxy or fingerprint than the saved one. */
   restartPending?: boolean;
-  /** Local mode: cookies added while closed; the next start sets them. */
+  /** Cookies added while closed; the next start sets them. */
   pendingCookieCount?: number;
   debugPort?: number;
   startedAt?: number;
-  /** Remote (hub) mode only: who currently has it open elsewhere, if anyone. */
-  lockedBy?: string | null;
-  permission?: "view" | "edit";
-  version?: number;
-  hasSession?: boolean;
-  /** Cloud mode: a session Cloud refused that is still recoverable from this device. */
-  parkedSession?: { savedAt: number; reason: string | null };
-  /** Cloud mode: since when Cloud holds an older copy (uploads keep failing, or it closed without its final capture). */
-  cloudUnsavedSince?: number;
-  healthStatus?: HealthStatus;
-  healthObservedAt?: number | null;
   /**
    * Whether the last launch's measured fingerprint still matches the one an
-   * import claimed. Null when nothing was imported to check against — that is
-   * "unknown", not "verified".
+   * import claimed. Null when nothing was imported to check against.
    */
   fpVerdict?: FingerprintVerdict | null;
   /** ISO-8601 instant of the last measurement; "" if never launched. */
@@ -95,15 +68,8 @@ export interface FingerprintVerdict {
   differences: FingerprintDifference[];
 }
 
-export interface HealthSource {
-  sourceId: string;
-  lastSnapshotAt: number;
-  stale: boolean;
-}
-
 export interface UiRoster {
   profiles: UiProfile[];
-  healthSources: HealthSource[];
   groups: string[];
   folders?: FolderInfo[];
 }
@@ -117,16 +83,13 @@ export interface HealthResult { ok: boolean; version: string; root: string; logD
 
 export interface AppModeConfig {
   version: 1;
-  mode: "unconfigured" | "local" | "cloud";
-  cloudUrl?: string;
+  mode: "local";
   localAnalytics: boolean;
-  restartRequired?: boolean;
-  legacyRemote?: boolean;
   /** Set when this host runs every Chromium profile on one runtime, so there is no version to choose. */
   chromiumRuntime?: "aliasmode";
   /** Set when this computer can run Chromium 155: the New profile dialog then starts on it. */
   defaultChromiumRuntime?: "aliasmode";
-  /** The engine of new profiles on this computer: Chromium on Windows, Firefox on macOS and Linux. Absent in legacy Remote mode. */
+  /** The engine of new profiles on this computer: Chromium on Windows, Firefox on macOS and Linux. */
   defaultEngine?: "chromium" | "firefox";
 }
 
@@ -134,15 +97,16 @@ export async function fetchAppMode(): Promise<AppModeConfig> {
   const path = "/ui/api/app-mode";
   const response = await fetch(path);
   const body = await apiJson(response, path);
-  if (body.mode !== "unconfigured" && body.mode !== "local" && body.mode !== "cloud") {
-    throw new Error(body.error || "AliasMode returned an invalid application mode");
-  }
-  return body as AppModeConfig;
+  return {
+    version: 1,
+    mode: "local",
+    localAnalytics: false,
+    ...(body.chromiumRuntime === "aliasmode" ? { chromiumRuntime: "aliasmode" as const } : {}),
+    ...(body.defaultChromiumRuntime === "aliasmode" ? { defaultChromiumRuntime: "aliasmode" as const } : {}),
+    ...(body.defaultEngine === "chromium" || body.defaultEngine === "firefox" ? { defaultEngine: body.defaultEngine } : {}),
+  };
 }
 
-/** Shell UI language (BCP47 tag), persisted server-side: localStorage is
- *  origin-scoped and the desktop shell serves the UI from a random loopback
- *  port each launch. */
 export async function fetchShellLanguage(): Promise<string | null> {
   const path = "/ui/api/shell-language";
   const response = await fetch(path);
@@ -179,43 +143,6 @@ export async function saveShellTheme(theme: ThemeChoice): Promise<void> {
   if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not save theme preference");
 }
 
-export async function selectAppMode(mode: "local" | "cloud"): Promise<any> {
-  const path = "/ui/api/app-mode";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode }),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not save AliasMode mode");
-  return body;
-}
-
-export async function fetchCloudEvents(): Promise<CloudDiagnosticEvent[]> {
-  const path = "/ui/api/cloud-events";
-  const response = await fetch(path);
-  const body = await apiJson(response, path);
-  if (!response.ok || !Array.isArray(body.events)) {
-    throw new Error("Cloud diagnostics are unavailable");
-  }
-  const knownTypes = new Set<string>(CLOUD_DIAGNOSTIC_TYPES);
-  return body.events.map((event: unknown) => {
-    if (!event || typeof event !== "object") throw new Error("Cloud diagnostics returned invalid data");
-    const keys = Object.keys(event as object).sort();
-    const timestamp = (event as any).timestamp;
-    const type = (event as any).type;
-    if (
-      keys.join(",") !== "timestamp,type" ||
-      !Number.isFinite(timestamp) ||
-      !Number.isFinite(new Date(timestamp).getTime()) ||
-      !knownTypes.has(type)
-    ) {
-      throw new Error("Cloud diagnostics returned invalid data");
-    }
-    return { timestamp, type } as CloudDiagnosticEvent;
-  });
-}
-
 /** Browser runtimes downloading now, with the bytes received so far. */
 export async function fetchRuntimeDownloads(): Promise<RuntimeDownload[]> {
   const path = "/ui/api/runtime-downloads";
@@ -223,254 +150,6 @@ export async function fetchRuntimeDownloads(): Promise<RuntimeDownload[]> {
   const body = await apiJson(response, path);
   if (!response.ok || !Array.isArray(body.downloads)) throw new Error("Browser downloads returned invalid data");
   return body.downloads as RuntimeDownload[];
-}
-
-export interface CloudLegalState {
-  current: { terms: string; privacy: string; acceptableUse: string };
-  accepted: ({ terms: string; privacy: string; acceptableUse: string; acceptedAt: number }) | null;
-}
-
-export interface CloudAuthState {
-  authenticated: boolean;
-  expiresAt?: number;
-  user?: { id: string; email?: string };
-  workspace?: { id: string; name: string; ownerAccountId: string; role: "owner" | "admin" | "member" };
-  legal?: CloudLegalState;
-}
-
-export function cloudSessionContextReady(state: CloudAuthState): boolean {
-  return state.authenticated && !!state.workspace && !!state.legal;
-}
-
-export function cloudWorkspaceReady(state: CloudAuthState | null): boolean {
-  const legal = state?.legal;
-  return state?.authenticated === true && !!legal?.accepted &&
-    legal.accepted.terms === legal.current.terms &&
-    legal.accepted.privacy === legal.current.privacy &&
-    legal.accepted.acceptableUse === legal.current.acceptableUse;
-}
-
-export async function fetchCloudAuth(): Promise<CloudAuthState> {
-  const path = "/ui/api/cloud-auth";
-  const response = await fetch(path);
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Cloud authentication is unavailable");
-  return {
-    authenticated: body.authenticated === true,
-    expiresAt: body.expiresAt,
-    user: body.user,
-    workspace: body.workspace,
-    legal: body.legal,
-  };
-}
-
-export type CloudRestoreStage = "auth_refresh" | "cloud_status" | "lifecycle_resume";
-export type CloudRestoreCategory = "network" | "service" | "authentication";
-export type CloudRestoreCode =
-  | "network_unavailable"
-  | "service_unavailable"
-  | "authentication_invalid"
-  | "authentication_required"
-  | "email_not_verified"
-  | "device_revoked"
-  | "membership_revoked"
-  | "response_invalid";
-
-export class CloudSessionRestoreError extends Error {
-  constructor(
-    message: string,
-    readonly stage: CloudRestoreStage,
-    readonly retryable: boolean,
-    readonly category: CloudRestoreCategory,
-    readonly code: CloudRestoreCode,
-  ) {
-    super(message);
-    this.name = "CloudSessionRestoreError";
-  }
-}
-
-const CLOUD_RESTORE_STAGES = new Set<CloudRestoreStage>(["auth_refresh", "cloud_status", "lifecycle_resume"]);
-const CLOUD_RESTORE_CATEGORIES = new Set<CloudRestoreCategory>(["network", "service", "authentication"]);
-const CLOUD_RESTORE_CODES = new Set<CloudRestoreCode>([
-  "network_unavailable",
-  "service_unavailable",
-  "authentication_invalid",
-  "authentication_required",
-  "email_not_verified",
-  "device_revoked",
-  "membership_revoked",
-  "response_invalid",
-]);
-
-async function cloudAuthAction(action: string, input: Record<string, string | boolean>): Promise<any> {
-  const path = `/ui/api/cloud-auth/${action}`;
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) {
-    if (
-      action === "restore"
-      && typeof body.error === "string"
-      && CLOUD_RESTORE_STAGES.has(body.stage)
-      && typeof body.retryable === "boolean"
-      && CLOUD_RESTORE_CATEGORIES.has(body.category)
-      && CLOUD_RESTORE_CODES.has(body.code)
-    ) {
-      throw new CloudSessionRestoreError(body.error, body.stage, body.retryable, body.category, body.code);
-    }
-    throw new CloudAuthError(body.error || "Cloud authentication failed", typeof body.code === "string" ? body.code : undefined);
-  }
-  return body;
-}
-
-/** A failed Cloud auth action; `code` is the Auth error code, such as email_not_confirmed. */
-export class CloudAuthError extends Error {
-  constructor(message: string, readonly code?: string) {
-    super(message);
-    this.name = "CloudAuthError";
-  }
-}
-
-export const signUpCloud = (email: string, password: string) =>
-  cloudAuthAction("signup", { email, password });
-export const resendCloudSignUp = (email: string) => cloudAuthAction("resend-signup", { email });
-export const verifyCloudSignUp = (email: string, code: string) => cloudAuthAction("verify-signup", { email, code });
-export const requestCloudPasswordReset = (email: string) => cloudAuthAction("forgot-password", { email });
-export const signInCloud = (email: string, password: string, queueKey?: string) =>
-  cloudAuthAction("signin", { email, password, ...(queueKey ? { queueKey } : {}) });
-export const restoreCloudSession = (
-  refreshToken: string,
-  deviceCredential: string,
-  queueKey: string,
-  resumeLifecycle = false,
-) => cloudAuthAction("restore", {
-  refreshToken,
-  deviceCredential,
-  queueKey,
-  ...(resumeLifecycle ? { resumeLifecycle: true } : {}),
-});
-export const forgetCloudSession = () => cloudAuthAction("forget", {});
-export const signOutCloud = () => cloudAuthAction("signout", {});
-export const acceptCloudLegal = () => cloudAuthAction("accept-legal", {});
-export const acceptCloudInvitation = (code: string) => cloudAuthAction("accept-invitation", { code });
-
-export type CloudConnectorState = "active" | "revoked" | "missing" | "disabled";
-
-export interface CloudConnectorResult {
-  ok: true;
-  state: CloudConnectorState;
-  connectorId?: string;
-  deviceId?: string;
-  url?: string;
-  token?: string;
-}
-
-async function cloudConnectorAction(
-  action: "create" | "status" | "revoke",
-  connectorId?: string,
-): Promise<CloudConnectorResult> {
-  const path = "/ui/api/cloud-connector";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, ...(connectorId ? { connectorId } : {}) }),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Remote MCP settings are unavailable");
-  return body as CloudConnectorResult;
-}
-
-export const createCloudConnector = () => cloudConnectorAction("create");
-export const fetchCloudConnector = (connectorId: string) => cloudConnectorAction("status", connectorId);
-export const revokeCloudConnector = (connectorId: string) => cloudConnectorAction("revoke", connectorId);
-
-export interface CloudTeamState {
-  folders: Array<FolderInfo & {
-    archivedAt: number | null;
-    permission: "view" | "edit";
-    extensionDefaults: string[];
-  }>;
-  members: Array<{
-    accountId: string; email: string; role: "owner" | "admin" | "member"; joinedAt: number;
-    grants: Array<{ folderName: string; accountId: string; permission: "view" | "edit" }>;
-    profileGrants?: Array<{ profileId: string; accountId: string; permission: "view" | "edit" }>;
-  }>;
-  invitations: Array<{
-    id: string; email: string; role: "admin" | "member"; expiresAt: number;
-    acceptedAt: number | null; revokedAt: number | null; createdAt: number;
-  }>;
-}
-
-export async function fetchCloudTeam(): Promise<CloudTeamState> {
-  const path = "/ui/api/cloud-workspace";
-  const response = await fetch(path);
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Cloud team is unavailable");
-  return { folders: body.folders, members: body.members, invitations: body.invitations };
-}
-
-export async function cloudWorkspaceAction(action: string, input: Record<string, string | null>): Promise<any> {
-  const path = "/ui/api/cloud-workspace";
-  const response = await fetch(path, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, ...input }),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Cloud workspace action failed");
-  return body;
-}
-
-/** `available: false`: this AliasMode Cloud has no support yet. */
-export type SupportStatus =
-  | { available: false }
-  | { available: true; tiers: SupportTier[]; supporter: Supporter | null; canMonthly: boolean };
-
-/** A failed support request: the Cloud error code (for example `insufficient_balance`) and the HTTP status. */
-export class SupportRequestError extends Error {
-  constructor(message: string, readonly code: string | undefined, readonly status: number) { super(message); }
-}
-
-async function supportRequest(path: string, init?: RequestInit): Promise<any> {
-  let response: Response;
-  try {
-    response = await fetch(path, init ?? { cache: "no-store" });
-  } catch {
-    throw new SupportRequestError("AliasMode Cloud could not be reached", "network", 0);
-  }
-  let body: any = null;
-  try { body = await response.json(); } catch {}
-  if (!response.ok || body?.ok !== true) throw new SupportRequestError(body?.error || "Support request failed", body?.code, response.status);
-  return body;
-}
-
-export async function fetchSupport(): Promise<SupportStatus> {
-  const body = await supportRequest("/ui/api/cloud-support");
-  if (body.available !== true || !Array.isArray(body.tiers)) return { available: false };
-  return { available: true, tiers: body.tiers, supporter: body.supporter ?? null, canMonthly: body.canMonthly === true };
-}
-
-export async function createSupport(request: CreateSupportRequest): Promise<CreateSupportResponse> {
-  return supportRequest("/ui/api/cloud-support", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
-  });
-}
-
-export async function updateSupportProfile(fields: UpdateSupportProfileRequest): Promise<Supporter> {
-  const body = await supportRequest("/ui/api/cloud-support/profile", {
-    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(fields),
-  });
-  return body.supporter;
-}
-
-/** Cancels monthly support; the perks stay until they lapse. */
-export async function cancelSupportMonthly(): Promise<Supporter> {
-  const body = await supportRequest("/ui/api/cloud-support/monthly", {
-    method: "DELETE", headers: { "Content-Type": "application/json" }, body: "{}",
-  });
-  return body.supporter;
 }
 
 export async function fetchLogs(): Promise<{ file: string; content: string }> {
@@ -497,8 +176,6 @@ export async function fetchDiskSpace(): Promise<DiskSpace> {
   return { freeBytes: typeof body.freeBytes === "number" ? body.freeBytes : null, low: body.low === true };
 }
 
-/** Never leak an HTML fallback into a raw JSON.parse SyntaxError. A dashboard
- * bundle and its local server can briefly differ after an update/restart. */
 async function apiJson(response: Response, path: string): Promise<any> {
   const text = await response.text();
   try {
@@ -534,15 +211,11 @@ export async function fetchProfiles(): Promise<UiRoster> {
       }
       return { ...profile, engine };
     }),
-    healthSources: Array.isArray(body.healthSources) ? body.healthSources : [],
     groups: Array.isArray(body.groups) ? body.groups.filter((name: unknown) => typeof name === "string") : [],
     ...(Array.isArray(body.folders) ? { folders: body.folders } : {}),
   };
 }
 
-/** Runs `run` one call at a time. `load` resolves after a run that started
- *  after the call (callers waiting meanwhile share one follow-up run), so an
- *  action still sees its own result; `poll` skips while a run is in flight. */
 export function serialLoader(run: () => Promise<void>): { load: () => Promise<void>; poll: () => void } {
   let active: { running: Promise<void>; next: Promise<void> | null } | null = null;
   const load = (): Promise<void> => {
@@ -561,10 +234,6 @@ export interface ProfileCookieInput {
   path: string;
 }
 
-/**
- * Add one cookie, or pasted cookies (`text`: JSON export or cookies.txt), to profiles. Open
- * browsers get them now; closed profiles get them at their next start.
- */
 export async function addProfileCookies(
   ids: string[],
   input: ProfileCookieInput | { text: string },
@@ -578,7 +247,6 @@ export async function addProfileCookies(
   return apiJson(response, path);
 }
 
-/** Local mode: the cookies a closed profile sets at its next start (domain and name only). */
 export async function fetchPendingCookies(id: string): Promise<{ ok: boolean; cookies?: Array<{ domain: string; name: string }>; error?: string }> {
   const path = `/ui/api/profiles/${encodeURIComponent(id)}/pending-cookies`;
   return apiJson(await fetch(path), path);
@@ -589,10 +257,8 @@ export async function clearPendingCookies(id: string): Promise<{ ok: boolean; re
   return apiJson(await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }), path);
 }
 
-export const openProfile = (id: string, force = false) =>
-  post(`/ui/api/profiles/${encodeURIComponent(id)}/open${force ? "?force=1" : ""}`);
+export const openProfile = (id: string) => post(`/ui/api/profiles/${encodeURIComponent(id)}/open`);
 export const closeProfile = (id: string) => post(`/ui/api/profiles/${encodeURIComponent(id)}/close`);
-/** Close and open again, so saved proxy and fingerprint changes apply. */
 export async function restartProfile(id: string): Promise<any> {
   const closed = await closeProfile(id);
   if (closed?.ok === false) return closed;
@@ -600,19 +266,15 @@ export async function restartProfile(id: string): Promise<any> {
   return opened?.ok === false || opened?.warning ? opened : closed;
 }
 export const raiseProfile = (id: string) => post(`/ui/api/profiles/${encodeURIComponent(id)}/raise`);
-/** Opens the AliasMode fingerprint test (`page`: en, ru or zh-cn) in a new tab of a running profile. */
 export async function checkFingerprint(id: string, page: string): Promise<any> {
   const path = `/ui/api/profiles/${encodeURIComponent(id)}/check-fingerprint`;
   const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ page }) });
   return apiJson(response, path);
 }
-export const restoreParkedSession = (id: string) =>
-  post(`/ui/api/profiles/${encodeURIComponent(id)}/restore-session`);
 export const importInbox = () => post("/ui/api/import");
 
 // ---- Extensions registry ----------------------------------------------------
 export interface Extension { id: string; name: string; engine: "chromium" | "firefox"; }
-/** Firefox add-on IDs are `name@domain` or `{uuid}`; Chrome IDs never contain `@` or braces. */
 export const extensionEngine = (id: string): Extension["engine"] => /@|^\{.*\}$/.test(id) ? "firefox" : "chromium";
 export async function fetchExtensions(): Promise<Extension[]> {
   const path = "/ui/api/extensions";
@@ -645,7 +307,6 @@ export async function removeExtension(id: string): Promise<any> {
   return apiJson(r, "/ui/api/extensions/delete");
 }
 
-/** Bulk add/remove one extension across the selected profiles. */
 export async function assignExtensionBulk(ids: string[], extensionId: string, op: "add" | "remove"): Promise<any> {
   const r = await fetch("/ui/api/profiles/extensions", {
     method: "POST",
@@ -722,298 +383,6 @@ export interface ProxyCheckInput {
   label?: string;
   mode?: "local-clash";
   preProxy?: ProxyCheckInput | null;
-}
-
-export interface MihomoKernelStatusView {
-  installed: boolean;
-  version: string;
-  path: string | null;
-  source: "env" | "managed" | "path" | null;
-  supported: boolean;
-  installing: boolean;
-  verified?: boolean;
-}
-
-export interface ProxySubscriptionView {
-  id: string;
-  name: string;
-  url: string;
-  hasUrl?: boolean;
-  nodeCount: number;
-  affectedProfiles?: number;
-  lastUpdatedAt: number;
-  lastError: string;
-  userInfo?: { upload?: number; download?: number; total?: number; expire?: number };
-  createdAt: number;
-}
-
-export interface ProxyPoolNodeView {
-  id: string;
-  name: string;
-  subscriptionId: string;
-  type: string;
-  host: string;
-  port: string;
-  summary: string;
-  hasChain: boolean;
-  tags: string[];
-  lastStatus: "" | "working" | "unstable" | "failed" | "unavailable";
-  lastReason: string;
-  lastIp: string;
-  lastCountry: string;
-  lastCity: string;
-  lastIsp: string;
-  lastIpType: "" | IpNetworkType;
-  lastRiskScore: number | null;
-  lastRiskLevel: "" | IpRiskLevel;
-  lastRiskFlags: string[];
-  lastLatencyMs: number | null;
-  lastCheckedAt: number;
-  createdAt: number;
-}
-
-export interface ProxyPoolState {
-  kernel: MihomoKernelStatusView;
-  subscriptions: ProxySubscriptionView[];
-  nodes: ProxyPoolNodeView[];
-}
-
-export async function fetchProxyPool(): Promise<ProxyPoolState> {
-  const path = "/ui/api/proxy-pool";
-  const response = await fetch(path, { cache: "no-store" });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Proxy pool is unavailable");
-  return {
-    kernel: body.kernel as MihomoKernelStatusView,
-    subscriptions: Array.isArray(body.subscriptions) ? body.subscriptions : [],
-    nodes: Array.isArray(body.nodes) ? body.nodes : [],
-  };
-}
-
-export async function installMihomoKernel(): Promise<MihomoKernelStatusView> {
-  const path = "/ui/api/proxy-pool/kernel/install";
-  const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Mihomo install failed");
-  return body.kernel as MihomoKernelStatusView;
-}
-
-export async function addProxySubscription(input: { name?: string; url: string; useLocalClash?: boolean }): Promise<{
-  subscription: ProxySubscriptionView;
-  imported: number;
-  skipped: number;
-  format: string;
-}> {
-  const path = "/ui/api/proxy-pool/subscriptions";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not add subscription");
-  return body;
-}
-
-export async function refreshProxySubscription(id: string, useLocalClash = false): Promise<{
-  subscription: ProxySubscriptionView;
-  imported: number;
-  preserved?: number;
-  skipped: number;
-  format: string;
-}> {
-  const path = `/ui/api/proxy-pool/subscriptions/${encodeURIComponent(id)}/refresh`;
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(useLocalClash ? { useLocalClash: true } : {}),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not refresh subscription");
-  return body;
-}
-
-export async function deleteProxySubscription(id: string): Promise<void> {
-  const path = `/ui/api/proxy-pool/subscriptions/${encodeURIComponent(id)}`;
-  const response = await fetch(path, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: "{}" });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not delete subscription");
-}
-
-export async function revealProxyPoolNode(id: string): Promise<{ value: string; type: string; label?: string; mihomo?: Record<string, unknown> }> {
-  const path = `/ui/api/proxy-pool/nodes/${encodeURIComponent(id)}/reveal`;
-  const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true || typeof body.value !== "string") {
-    throw new Error(body.error || "Could not reveal proxy node");
-  }
-  return {
-    value: body.value,
-    type: typeof body.type === "string" ? body.type : "http",
-    ...(typeof body.label === "string" && body.label.trim() ? { label: body.label.trim() } : {}),
-    ...(body.mihomo && typeof body.mihomo === "object" ? { mihomo: body.mihomo as Record<string, unknown> } : {}),
-  };
-}
-
-export async function importProxyPoolNodes(input: string, tags?: string[]): Promise<{
-  imported: number;
-  duplicates: number;
-  skipped: number;
-  format: string;
-}> {
-  const path = "/ui/api/proxy-pool/nodes/import";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ input, ...(tags?.length ? { tags } : {}) }),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not import nodes");
-  return body;
-}
-
-export async function deleteProxyPoolNodes(ids: string[]): Promise<number> {
-  const path = "/ui/api/proxy-pool/nodes/delete";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ids }),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not delete nodes");
-  return Number(body.deleted ?? 0);
-}
-
-export interface ProxyPoolCheckResultItemView {
-  id: string;
-  status: ProxyPoolNodeView["lastStatus"];
-  reason: string;
-  ip: string;
-  country: string;
-  city: string;
-  isp: string;
-  ipType: "" | IpNetworkType;
-  riskScore: number | null;
-  riskLevel: "" | IpRiskLevel;
-  riskFlags: string[];
-  latencyMs: number | null;
-  checkedAt: number;
-}
-
-export type ProxyPoolCheckStreamEventView =
-  | { type: "progress"; completed: number; total: number }
-  | { type: "result"; item: ProxyPoolCheckResultItemView }
-  | { type: "done"; completed: number; total: number; cancelled: boolean }
-  | { type: "error"; error: string };
-
-export async function checkProxyPoolNodes(
-  ids?: string[],
-  preProxyNodeId?: string,
-  includeRisk = true,
-): Promise<ProxyPoolCheckResultItemView[]> {
-  const path = "/ui/api/proxy-pool/nodes/check";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...(ids?.length ? { ids } : {}),
-      ...(preProxyNodeId ? { preProxyNodeId } : {}),
-      includeRisk,
-    }),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not check nodes");
-  return body.results ?? [];
-}
-
-/** Stream NDJSON node pool check progress and per-node results with AbortSignal cancellation. */
-export async function streamCheckProxyPoolNodes(
-  input: { ids?: string[]; preProxyNodeId?: string; includeRisk?: boolean },
-  onEvent: (event: ProxyPoolCheckStreamEventView) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  const path = "/ui/api/proxy-pool/nodes/check";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
-    body: JSON.stringify({
-      ...(input.ids?.length ? { ids: input.ids } : {}),
-      ...(input.preProxyNodeId ? { preProxyNodeId: input.preProxyNodeId } : {}),
-      includeRisk: input.includeRisk !== false,
-      stream: true,
-    }),
-    signal,
-  });
-  if (!response.ok) {
-    const body = await apiJson(response, path);
-    throw new Error(body.error || "Could not check nodes");
-  }
-  if (!response.body || !response.headers.get("content-type")?.includes("application/x-ndjson")) {
-    const body = await apiJson(response, path);
-    if (body.ok !== true) throw new Error(body.error || "Could not check nodes");
-    const list: ProxyPoolCheckResultItemView[] = Array.isArray(body.results) ? body.results : [];
-    list.forEach((item, idx) => {
-      onEvent({ type: "result", item });
-      onEvent({ type: "progress", completed: idx + 1, total: list.length });
-    });
-    onEvent({ type: "done", completed: list.length, total: list.length, cancelled: false });
-    return;
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let pending = "";
-  let done = false;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal?.addEventListener("abort", abort, { once: true });
-  const accept = (line: string) => {
-    if (!line.trim()) return;
-    const event = JSON.parse(line) as ProxyPoolCheckStreamEventView;
-    if (event.type === "error") throw new Error(event.error || "Node check failed");
-    if (event.type === "done") done = true;
-    onEvent(event);
-  };
-  try {
-    while (true) {
-      if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
-      const chunk = await reader.read();
-      if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
-      if (chunk.done) break;
-      pending += decoder.decode(chunk.value, { stream: true });
-      let end: number;
-      while ((end = pending.indexOf("\n")) !== -1) {
-        accept(pending.slice(0, end));
-        pending = pending.slice(end + 1);
-      }
-    }
-    pending += decoder.decode();
-    if (pending.trim()) accept(pending);
-    if (!done) {
-      throw new Error("Node check stream ended unexpectedly before completion");
-    }
-  } finally {
-    signal?.removeEventListener("abort", abort);
-    if (!done) await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
-
-export async function assignProxyPoolNodes(input: {
-  scope: { all?: boolean; groups?: string[]; ids?: string[] };
-  nodeIds: string[];
-  preProxyNodeId?: string;
-  profilesPerNode?: number;
-  skipFailed?: boolean;
-}): Promise<{ assigned: number; skipped: number; failed: number; skippedFailedNodes?: number }> {
-  const path = "/ui/api/proxy-pool/assign";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not assign proxy nodes");
-  return body;
 }
 
 export type IpRiskLevel = "low" | "medium" | "high";
@@ -1142,17 +511,13 @@ export async function checkSavedProfileProxy(
 
 export interface NewProfileInput {
   name?: string;
-  /** Browser family selected for a new Local profile. */
   engine?: "chromium" | "firefox";
-  /** Chromium runtime of a new Chromium profile: Chromium 155 or CloakBrowser. */
   chromiumRuntime?: "aliasmode" | "cloakbrowser";
   group?: string;
   platform?: string;
   proxy?: ProxyCheckInput | null;
   screen?: string;
-  /** Fingerprint OS override: "windows" | "macos" | "linux". Omitted → host OS. */
   platformOs?: string;
-  /** Operator-chosen serial shown in the roster and the browser window title. */
   customNo?: string;
   username?: string;
   password?: string;
@@ -1182,17 +547,14 @@ export interface EditProfile {
   name: string;
   engine: "chromium" | "firefox";
   chromiumRuntime?: "aliasmode";
-  /** Hardware the profile is set to report on every computer. Absent values are chosen by the engine. */
   hardware?: { gpu?: string; cores?: number };
   group: string;
   platform: string;
   proxyMode?: "direct" | "local-clash" | "node";
   proxyType: string;
-  /** Full "host:port[:user:pass]" or Mihomo share URI. */
   proxy: string;
   preProxyMode?: "none" | "local-clash" | "node";
   preProxyType?: string;
-  /** Optional upstream transit proxy ("host:port[:user:pass]" or Mihomo share URI). */
   preProxy?: string;
   proxyError?: string;
   username: string;
@@ -1200,26 +562,16 @@ export interface EditProfile {
   email: string;
   emailPassword: string;
   twofa: string;
-  /** "1920*1080". */
   resolution: string;
-  /** Fingerprint OS: "windows" | "macos" | "linux", or "" for automatic. */
   platformOs: string;
-  /** Ids of extensions assigned to this profile. */
   extensions: string[];
-  /** Comma-separated custom tags. */
   tags: string;
-  /** Operator-chosen "custom NO."; "" falls back to the store serial. Local mode only. */
   customNo?: string;
-  /** Stored timezone; blank uses the browser default. */
   timezone: string;
-  /** Stored language tag, e.g. "en-GB"; blank when unset. */
   locale?: string;
-  /** The user typed the timezone; launches keep it. */
   timezoneManual?: boolean;
-  /** Processor count the profile reports, or "" when the engine chooses. */
   cores?: string;
   fingerprintSeed?: string;
-
   cookieCount: number;
   seeded: boolean;
   mobilePersona: boolean;
@@ -1228,14 +580,8 @@ export interface EditProfile {
     resolution: string;
     screenChanged: boolean;
   };
-  /** Present only for Cloud profiles and required for optimistic saves. */
-  expectedVersion?: number;
-  /** Cloud profile open on THIS device: edits apply to the local cached copy
-      and sync to Cloud with the running session (no expectedVersion needed). */
-  liveEdit?: boolean;
 }
 
-// ---- 2FA authenticator: current TOTP code (never the secret) ----------------
 export interface TotpResult { code: string | null; secondsRemaining?: number; period?: number; }
 export async function fetchTotp(id: string): Promise<TotpResult> {
   const path = `/ui/api/profiles/${encodeURIComponent(id)}/totp`;
@@ -1253,11 +599,11 @@ export async function fetchProfileEdit(id: string): Promise<EditProfile> {
   return body.profile;
 }
 
-export async function updateProfile(id: string, set: Record<string, unknown>, expectedVersion?: number): Promise<any> {
+export async function updateProfile(id: string, set: Record<string, unknown>): Promise<any> {
   const r = await fetch(`/ui/api/profiles/${encodeURIComponent(id)}/update`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ set, ...(expectedVersion === undefined ? {} : { expectedVersion }) }),
+    body: JSON.stringify({ set }),
   });
   const body = await apiJson(r, `/ui/api/profiles/${encodeURIComponent(id)}/update`);
   return { ...body, status: r.status };
@@ -1284,7 +630,6 @@ export async function convertMobileProfile(id: string): Promise<any> {
 export type ExportFormat = "csv" | "txt" | "xlsx";
 export interface ExportProgress { completed: number; total: number; }
 
-// ---- Export selected → download a CSV / .txt / Excel workbook ----------------
 export async function exportProfiles(
   ids: string[], format: ExportFormat, onProgress?: (progress: ExportProgress) => void,
 ): Promise<void> {
@@ -1337,7 +682,6 @@ export async function exportProfiles(
   URL.revokeObjectURL(url);
 }
 
-// ---- File-based bulk update (re-upload an edited export) ---------------------
 export async function updateFromFile(files: FileList | File[]): Promise<any> {
   const form = new FormData();
   for (const f of Array.from(files)) form.append("files", f);
@@ -1346,7 +690,6 @@ export async function updateFromFile(files: FileList | File[]): Promise<any> {
   return apiJson(r, path);
 }
 
-// ---- Group create / rename / delete -----------------------------------------
 export async function createGroup(name: string, parentName?: string | null): Promise<any> {
   const r = await fetch("/ui/api/groups/create", {
     method: "POST",
@@ -1410,8 +753,6 @@ async function scriptRequest(path: string, init: RequestInit = {}, feature = "Sc
 
 export interface ScriptLibraryInfo {
   scripts: ScriptSummary[];
-  canPublish: boolean;
-  publicationDefaults?: { authorName: string };
 }
 
 export async function fetchScriptLibraryInfo(): Promise<ScriptLibraryInfo> {
@@ -1419,15 +760,8 @@ export async function fetchScriptLibraryInfo(): Promise<ScriptLibraryInfo> {
   if (!Array.isArray(body.scripts)) {
     throw new Error("Scripts returned invalid data");
   }
-  if (body.publicationDefaults !== undefined && (
-    !body.publicationDefaults || typeof body.publicationDefaults.authorName !== "string"
-  )) {
-    throw new Error("Scripts returned invalid publication defaults");
-  }
   return {
     scripts: body.scripts as ScriptSummary[],
-    canPublish: body.canPublish === true,
-    ...(body.publicationDefaults ? { publicationDefaults: body.publicationDefaults } : {}),
   };
 }
 
@@ -1458,49 +792,6 @@ export async function deleteScript(id: string, expectedRevision: number): Promis
   });
 }
 
-export async function fetchPublishedScripts(input: {
-  q?: string;
-  language?: ScriptLanguage;
-  offset?: number;
-} = {}): Promise<{ scripts: PublishedScriptSummary[]; nextOffset: number | null }> {
-  const query = new URLSearchParams();
-  if (input.q) query.set("q", input.q);
-  if (input.language) query.set("language", input.language);
-  if (input.offset) query.set("offset", String(input.offset));
-  const suffix = query.size ? `?${query}` : "";
-  const body = await scriptRequest(`/ui/api/scripts/library${suffix}`);
-  if (!Array.isArray(body.scripts) || (body.nextOffset !== null && !Number.isFinite(body.nextOffset))) {
-    throw new Error("Public library returned invalid data");
-  }
-  return { scripts: body.scripts as PublishedScriptSummary[], nextOffset: body.nextOffset };
-}
-
-export async function fetchPublishedScript(id: string): Promise<PublishedScript> {
-  const body = await scriptRequest(`/ui/api/scripts/library/${encodeURIComponent(id)}`);
-  if (!body.script || typeof body.script !== "object" || typeof body.script.source !== "string") {
-    throw new Error("Public script returned invalid data");
-  }
-  return body.script as PublishedScript;
-}
-
-export async function importPublishedScript(id: string): Promise<ScriptRecord> {
-  const body = await scriptRequest(`/ui/api/scripts/library/${encodeURIComponent(id)}/import`, { method: "POST", body: "{}" });
-  if (!body.script || typeof body.script !== "object") throw new Error("Imported script returned invalid data");
-  return body.script as ScriptRecord;
-}
-
-export async function publishScript(id: string, input: PublishScriptInput): Promise<PublishedScript> {
-  const body = await scriptRequest(`/ui/api/scripts/${encodeURIComponent(id)}/publication`, {
-    method: "PUT", body: JSON.stringify(input),
-  });
-  if (!body.script || typeof body.script !== "object") throw new Error("Published script returned invalid data");
-  return body.script as PublishedScript;
-}
-
-export async function unpublishScript(id: string): Promise<void> {
-  await scriptRequest(`/ui/api/scripts/${encodeURIComponent(id)}/publication`, { method: "DELETE", body: "{}" });
-}
-
 export async function fetchScriptRun(): Promise<ScriptRun | null> {
   const body = await scriptRequest("/ui/api/scripts/run");
   return body.run === null ? null : body.run as ScriptRun;
@@ -1522,7 +813,6 @@ function pythonRuntimeStatus(body: any): PythonRuntimeStatus | null {
   return body.python as PythonRuntimeStatus;
 }
 
-/** The downloaded Python runtime of Python scripts; null when this app does not download one. */
 export async function fetchPythonRuntime(): Promise<PythonRuntimeStatus | null> {
   return pythonRuntimeStatus(await scriptRequest("/ui/api/scripts/python-runtime"));
 }

@@ -10,13 +10,11 @@ import { buildNewProfile } from "../create.ts";
 import { Launcher } from "../launcher.ts";
 import { completeProfileFingerprint, createFirefoxProfileConfig, syncFirefoxTimezone } from "../firefox-config.ts";
 import { callFirefoxOwner, closeFirefoxOwner, FirefoxOwnerError, reserveFirefoxOwner, startFirefoxOwner } from "../firefox-runtime.ts";
-import { decodePortableProfile, encodePortableProfile } from "../portable-profile.ts";
+import { parseExport, serializeAdsTxt } from "../parse.ts";
 import { resolvePlaywrightRuntime } from "../playwright-runtime.ts";
 import { PythonRuntime } from "../python-runtime.ts";
 import { applySourceRuntime, type SourceRuntime } from "../source-runtime.ts";
-import { CloudBrowserCoordinator } from "../cloud-browser.ts";
-import { PendingSyncQueue } from "../pending-sync.ts";
-import { addBrowserCookie, applySessionToEndpoint, readSessionInSubprocess } from "../session.ts";
+import { applySessionToEndpoint, readSessionInSubprocess } from "../session.ts";
 import { ProfileStore } from "../store.ts";
 import type { Profile } from "../types.ts";
 
@@ -31,14 +29,14 @@ const root = resolve(rootArg);
 const sourceRuntimeRoot = sourceRuntimeArg ? resolve(sourceRuntimeArg) : undefined;
 const run = promisify(execFile);
 const localDataRoot = join(root, "local-data");
-const cloudDataRoot = join(root, "cloud-data");
+const handoffDataRoot = join(root, "handoff-data");
 await mkdir(root, { recursive: false });
 const localStore = new ProfileStore(join(root, "local.sqlite"));
-const cloudStore = new ProfileStore(join(root, "cloud.sqlite"));
+const handoffStore = new ProfileStore(join(root, "handoff.sqlite"));
 let server: ReturnType<typeof createServer> | undefined;
 let proxyServer: ReturnType<typeof createServer> | undefined;
 let localLauncher: Launcher | undefined;
-let cloudLauncher: Launcher | undefined;
+let handoffLauncher: Launcher | undefined;
 let concurrentLauncher: Launcher | undefined;
 let foreignOwner: ReturnType<typeof Bun.spawn> | undefined;
 const concurrentFirefoxId = "firefoxconcurrent";
@@ -46,7 +44,6 @@ const concurrentFirefoxPeerId = "firefoxconcurrentpeer";
 let concurrentChromiumId: string | undefined;
 const nativeCloseId = "firefoxnativeclose";
 const lastTabCloseId = "firefoxlasttabclose";
-const windowCloseId = "firefoxcloudwindowclose";
 
 async function sha256File(path: string): Promise<string> {
   const hash = createHash("sha256");
@@ -116,7 +113,7 @@ async function ownerScript(
   input: Record<string, unknown>,
   language: "javascript" | "python" = "javascript",
 ): Promise<{ result: unknown; logs: string[] }> {
-  const store = launcher === localLauncher ? localStore : launcher === cloudLauncher ? cloudStore : undefined;
+  const store = launcher === localLauncher ? localStore : launcher === handoffLauncher ? handoffStore : undefined;
   assert.ok(store, "Firefox script uses its launcher's ProfileStore");
   const launch = store.getLaunch(profileId);
   const profile = store.getProfile(profileId);
@@ -503,10 +500,12 @@ async def run(*, context, inputs, log, **_kwargs):
       store.name === "localStorage__encrypted" && store.records.some((record) => record.key === "data" && record.value === "synthetic-auth")
     )
   ), "native worker captures only the selected synthetic Telegram auth record");
-  const portable = encodePortableProfile(localStore.getProfile(profileId)!, captured);
-  const handoff = decodePortableProfile(portable);
-  assert.equal(handoff.profile.engine, "firefox", "portable profile keeps the Firefox engine");
-  assert.deepEqual(handoff.profile.firefox, savedConfig, "portable profile keeps the exact saved Firefox identity");
+  const exportedText = serializeAdsTxt([{ ...localStore.getProfile(profileId)!, sessionBundle: captured }]);
+  const handoffParsed = parseExport(exportedText);
+  const handoffProfile = handoffParsed.profiles[0]!;
+  const handoffSession = handoffParsed.imports[0]!.sessionBundle!;
+  assert.equal(handoffProfile.engine, "firefox", "exported profile keeps the Firefox engine");
+  assert.deepEqual(handoffProfile.firefox, savedConfig, "exported profile keeps the exact saved Firefox identity");
 
   assert.equal(await localLauncher.stop(profileId), true, "Launcher stops Firefox before disabled native reopen");
   const nativeRestoreDisabled = await localLauncher.start(profileId, [], { autoNavigate: false, restoreLastSession: false });
@@ -662,97 +661,44 @@ export default async ({ context, inputs }) => {
       }
       assert.equal(await localLauncher.stop(nativeCloseId), true);
     }
-
-    // macOS keeps Firefox running after its last window. Cloud saves that browser, with a login made
-    // after its last checkpoint, and stops it.
-    console.log("firefox-launcher-acceptance:cloud-last-window-close");
-    const windowStore = new ProfileStore(join(root, "window-close.sqlite"));
-    const windowQueue = new PendingSyncQueue(join(root, "window-close-pending.sqlite"), new Uint8Array(32).fill(7));
-    const windowProfile = profile(windowCloseId, createFirefoxProfileConfig(1440, 900));
-    const tab = `http://127.0.0.1:${fixturePort}/first`;
-    let closedSession: { cookies: Array<{ name: string; value: string }>; tabs?: string[] } | undefined;
-    const coordinator = new CloudBrowserCoordinator({
-      cloud: {
-        async openProfile() {
-          return { ok: true, registrationId: "window-close", baseVersion: 1, payload: encodePortableProfile(windowProfile), activeOpens: [] };
-        },
-        async heartbeat() { return { ok: true, revoked: false, activeOpens: [] }; },
-        async closeOpen(_registrationId: string, request: { payload: { session: typeof closedSession } }) {
-          closedSession = request.payload.session;
-          return { ok: true, status: "accepted", version: 2 };
-        },
-        async abandon() { return { ok: true, status: "abandoned" }; },
-      } as any,
-      launcher: new Launcher({
-        store: windowStore,
-        dataRoot: join(root, "window-close-data"),
-        firefoxBinaryPath: binary,
-        expectedFirefoxBinarySha256: expectedSha256,
-        headless: false,
-        portRange: { start: 21000, end: 21999 },
-      }),
-      store: windowStore,
-      queue: () => windowQueue,
-      accountId: () => "acceptance",
-      deviceId: () => "acceptance-device",
-      readSession: (endpoint, captureSeed) => readSessionInSubprocess(endpoint, { captureSeed }),
-      applySession: (endpoint, bundle, urls) => applySessionToEndpoint(endpoint, bundle, urls),
-      heartbeatMs: 60_000,
-    });
-    try {
-      const opened = await coordinator.open(windowCloseId, [tab]);
-      assert.ok(opened.ok, `Cloud opens Firefox for the window-close proof (${opened.error})`);
-      const windowLaunch = windowStore.getLaunch(windowCloseId)!;
-      await addBrowserCookie(windowLaunch.ws, { name: "window-close", value: "fresh", domain: "127.0.0.1", path: "/", expires: Math.floor(Date.now() / 1000) + 86_400 });
-      await closeNativeFirefoxWindow(windowLaunch.pid);
-      const deadline = Date.now() + 30_000;
-      while ((windowStore.getLaunch(windowCloseId) || windowQueue.getOpen(windowCloseId, "acceptance")) && Date.now() < deadline) await Bun.sleep(100);
-      assert.equal(windowStore.getLaunch(windowCloseId), null, "Cloud stops Firefox after its last window closed");
-      assert.ok(closedSession?.cookies.some((cookie) => cookie.name === "window-close" && cookie.value === "fresh"), "Cloud saves the login made after the last checkpoint");
-      assert.deepEqual(closedSession?.tabs, [tab], "Cloud saves the tabs of the closed window");
-    } finally {
-      await coordinator.releaseAll(true);
-      windowQueue.close();
-      windowStore.close();
-    }
   }
 
-  cloudStore.upsertProfile(handoff.profile);
+  handoffStore.upsertProfile(handoffProfile);
 
-  cloudLauncher = new Launcher({
-    store: cloudStore,
-    dataRoot: cloudDataRoot,
+  handoffLauncher = new Launcher({
+    store: handoffStore,
+    dataRoot: handoffDataRoot,
     firefoxBinaryPath: binary,
     expectedFirefoxBinarySha256: expectedSha256,
     headless: true,
     portRange: { start: 19000, end: 19999 },
   });
-  const cloud = await cloudLauncher.start(profileId, [], { autoNavigate: false });
-  assert.equal(await cloudLauncher.certifiedActive(profileId), true, "cloud handoff owner is certified");
-  assert.notEqual(cloudStore.getLaunch(profileId)?.firefoxOwner?.generation, localOwnerGeneration, "cloud handoff uses a distinct Firefox owner");
-  await applySessionToEndpoint(cloud.ws, handoff.sessionBundle, []);
-  const cloudVerification = await ownerScript(cloudLauncher, profileId, verifier, { origin, firstTab, telegramTab });
-  assert.ok(cloudVerification.logs.includes("Fixture state verified"), "cloud external JavaScript runner returns logs");
-  const cloudState = cloudVerification.result;
-  assert.deepEqual((cloudState as any).identity, mutated.identity, "cloud handoff keeps the generated Firefox identity");
-  assert.equal((cloudState as any).localStorage, "saved", "cloud handoff applies Local Storage");
-  assert.equal(JSON.parse(captured).origins.find((entry: { origin: string }) => entry.origin === origin)?.indexedDB, undefined, "portable capture excludes unsupported generic IndexedDB");
-  assert.equal((cloudState as any).telegramAuth, "synthetic-auth", "cloud handoff applies selected Telegram IndexedDB auth");
-  assert.ok((cloudState as any).cookies.some((cookie: { name: string; value: string }) => cookie.name === "launcher-proof" && cookie.value === "saved"), "cloud handoff applies cookies");
-  assert.ok((cloudState as any).tabs.includes(firstTab) && (cloudState as any).tabs.includes(secondTab), "cloud handoff applies portable tabs");
+  const handoff = await handoffLauncher.start(profileId, [], { autoNavigate: false });
+  assert.equal(await handoffLauncher.certifiedActive(profileId), true, "export handoff owner is certified");
+  assert.notEqual(handoffStore.getLaunch(profileId)?.firefoxOwner?.generation, localOwnerGeneration, "export handoff uses a distinct Firefox owner");
+  await applySessionToEndpoint(handoff.ws, handoffSession, []);
+  const handoffVerification = await ownerScript(handoffLauncher, profileId, verifier, { origin, firstTab, telegramTab });
+  assert.ok(handoffVerification.logs.includes("Fixture state verified"), "export handoff external JavaScript runner returns logs");
+  const handoffState = handoffVerification.result;
+  assert.deepEqual((handoffState as any).identity, mutated.identity, "export handoff keeps the generated Firefox identity");
+  assert.equal((handoffState as any).localStorage, "saved", "export handoff applies Local Storage");
+  assert.equal(JSON.parse(captured).origins.find((entry: { origin: string }) => entry.origin === origin)?.indexedDB, undefined, "captured session excludes unsupported generic IndexedDB");
+  assert.equal((handoffState as any).telegramAuth, "synthetic-auth", "export handoff applies selected Telegram IndexedDB auth");
+  assert.ok((handoffState as any).cookies.some((cookie: { name: string; value: string }) => cookie.name === "launcher-proof" && cookie.value === "saved"), "export handoff applies cookies");
+  assert.ok((handoffState as any).tabs.includes(firstTab) && (handoffState as any).tabs.includes(secondTab), "export handoff applies captured tabs");
 
   console.log(JSON.stringify({
     engine: "firefox",
     binarySha256: expectedSha256,
     localNativePersistence: true,
-    cloudPortableHandoff: true,
+    localExportHandoff: true,
     identity: mutated.identity,
     initialPort: initial.port,
-    cloudPort: cloud.port,
+    handoffPort: handoff.port,
   }));
 } finally {
   const cleanup = await Promise.all([
-    stopForCleanup(cloudLauncher, cloudStore, "firefoxlaunchproof"),
+    stopForCleanup(handoffLauncher, handoffStore, "firefoxlaunchproof"),
     stopForCleanup(concurrentLauncher, localStore, concurrentFirefoxId),
     stopForCleanup(concurrentLauncher, localStore, concurrentFirefoxPeerId),
     concurrentChromiumId
@@ -766,7 +712,7 @@ export default async ({ context, inputs }) => {
     foreignOwner.kill();
     await foreignOwner.exited.catch(() => {});
   }
-  cloudStore.close();
+  handoffStore.close();
   localStore.close();
   await new Promise<void>((done) => proxyServer?.close(() => done()) ?? done());
   await new Promise<void>((done) => server?.close(() => done()) ?? done());

@@ -1,54 +1,25 @@
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
-import "./proxies.css";
-import "./support.css";
-import { HeartIcon, SupportPanel, SupportPromptCard, SupporterBadge, DEFAULT_SUPPORT_CENTS, isActiveSupporter, supportBonusCents, supporterOf, tiersOf, useSupportPrompt, useSupportStatus, type SupportSource } from "./support.tsx";
-import { ProxiesPage, formatPoolPickerOption, sortNodesForPicker } from "./proxies.tsx";
+import "./trash.css";
 import { LocalNetworkPanel } from "./local-network.tsx";
 import { TrashPage } from "./trash.tsx";
 import { isMihomoType, isMihomoUriType, parsePastedProxy } from "./proxy-input.ts";
 import { ScriptRunPanel, ScriptsPage } from "./scripts.tsx";
 import { I18nProvider, availableLanguages, languageNativeName, useTranslation } from "./i18n.tsx";
 import { localeTimezoneMismatch } from "../profile-locale.ts";
-import { folderTree, folderScope, folderGrantPermission, type FolderInfo } from "../folders.ts";
+import { folderTree, folderScope, type FolderInfo } from "../folders.ts";
 import { THEME_KEY, readThemeChoice, themeCookie, type ThemeChoice } from "./theme.ts";
 import {
   type UiProfile,
-  type HealthSource,
   type DiagnoseReport,
   type EditProfile,
   type Extension,
   type GroupExtensionDefaults,
   type AppModeConfig,
-  type CloudAuthState,
-  CloudSessionRestoreError,
-  CloudAuthError,
-  type CloudDiagnosticEvent,
-  type CloudTeamState,
-  acceptCloudInvitation,
-  acceptCloudLegal,
-  createCloudConnector,
-  fetchCloudConnector,
-  revokeCloudConnector,
-  cloudSessionContextReady,
-  cloudWorkspaceReady,
   fetchAppMode,
-  fetchCloudAuth,
-  fetchCloudEvents,
   fetchRuntimeDownloads,
   type RuntimeDownload,
-  fetchCloudTeam,
-  cloudWorkspaceAction,
-  forgetCloudSession,
-  signInCloud,
-  signOutCloud,
-  signUpCloud,
-  restoreCloudSession,
-  requestCloudPasswordReset,
-  resendCloudSignUp,
-  verifyCloudSignUp,
-  selectAppMode,
   fetchShellTheme,
   saveShellTheme,
   fetchProfiles,
@@ -61,13 +32,10 @@ import {
   checkProxy,
   checkSavedProfileProxy,
   fetchLocalNetwork,
-  fetchProxyPool,
-  revealProxyPoolNode,
   ProxyCheckError,
   type LocalNetworkSettingsView,
   type ProxyCheckInput,
   type ProxyCheckResult,
-  type ProxyPoolNodeView,
   addProfileCookies,
   fetchPendingCookies,
   clearPendingCookies,
@@ -76,7 +44,6 @@ import {
   restartProfile,
   raiseProfile,
   checkFingerprint,
-  restoreParkedSession,
   fetchExtensions,
   extensionEngine,
   installWebStoreExtension,
@@ -122,18 +89,10 @@ const TXT_EXAMPLE =
   "password=SuperSecret1\nemail=mailbox@example.com\nemailpassword=MailboxSecret1\nfakey=JBSWY3DPEHPK3PXP\ncookie=[]\nproxytype=http\n" +
   "proxy=1.2.3.4:8080:proxyuser:proxypass\nua=\nresolution=1920*1080\n******************\n";
 
-// Example sheet for the Update-from-file flow. The FIRST column (id) is what
-// matches each row to an existing profile — keep it. Edit the other columns;
-// delete any column you don't want to change.
 const UPDATE_TEMPLATE_CSV =
   "id,name,group,platform,proxy,proxytype,username,password,twofa,resolution,custom_no\n" +
   "<paste-the-profile-id-here>,New name,Warmup,x.com,1.2.3.4:8080:user:pass,http,new@example.com,NewPass1,JBSWY3DPEHPK3PXP,1920*1080,123456\n";
 
-/**
- * How many profiles a pasted AdsPower export would create. Every record starts
- * with its own `id=` line, so counting those is exact rather than a guess at
- * blocks — and it gives the operator a number to sanity-check before importing.
- */
 function countPastedRecords(text: string): number {
   return (text.match(/^id=/gm) ?? []).length;
 }
@@ -156,17 +115,16 @@ const REFRESH_MS = 3000;
 const PROFILE_PAGE_SIZE = 50;
 const PAGE_SIZES = [25, 50, 100, 200];
 
-const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash", string> = {
+const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "trash", string> = {
   profiles: "Profiles",
   scripts: "Scripts",
   settings: "Settings",
   extensions: "Extensions",
-  proxies: "Proxies",
   trash: "Trash",
 };
 
 const SETTINGS_TABS = [
-  { key: "account", label: "Network & Appearance" },
+  { key: "network", label: "Network & Appearance" },
   { key: "advanced", label: "Advanced" },
 ] as const;
 
@@ -175,12 +133,6 @@ type SettingsTab = (typeof SETTINGS_TABS)[number]["key"];
 /** Mirrors MAX_CUSTOM_NO_LENGTH in parse.ts — the server rejects anything longer. */
 const MAX_CUSTOM_NO = 12;
 
-/**
- * Roster columns. `width` is the single source of truth: each column is laid out
- * at exactly that width and the table's min-width is their sum, so a column can
- * never be squeezed below a readable size — the roster scrolls sideways instead.
- * Only the checkbox column is fixed; everything else can be hidden.
- */
 const COLUMNS = [
   { key: "no", label: "No.", sort: true, width: 96 },
   { key: "name", label: "Name", sort: true, width: 220 },
@@ -188,11 +140,9 @@ const COLUMNS = [
   { key: "platform", label: "Platform", sort: true, width: 128 },
   { key: "tags", label: "Tags", sort: false, width: 140 },
   { key: "proxy", label: "Proxy", sort: true, width: 160 },
-  /* Every row action lives here, beside Open/Close — no hover reveal. */
   { key: "action", label: "Action", sort: false, width: 230 },
 ] as const;
 
-/** Width of the always-present select-all checkbox column. */
 const CHECKBOX_COLUMN_WIDTH = 44;
 
 type ColumnKey = (typeof COLUMNS)[number]["key"];
@@ -213,12 +163,6 @@ function readTheme(): ThemeChoice {
 }
 
 const SIDEBAR_KEY = "aliasmode.shell.sidebarCollapsed";
-
-/**
- * Below this width the sidebar always renders as the icon rail. Hiding it
- * entirely (the old breakpoint behavior) left a small window with no
- * navigation at all — this is a desktop app and the user sizes it freely.
- */
 const RAIL_MEDIA = "(max-width: 760px)";
 
 function readRailForced(): boolean {
@@ -226,11 +170,8 @@ function readRailForced(): boolean {
 }
 const HIDDEN_COLUMNS_KEY = "aliasmode.roster.hiddenColumns";
 const PAGE_SIZE_KEY = "aliasmode.roster.pageSize";
-
-/** Tags are off until an operator asks for them — most rosters do not use them. */
 const DEFAULT_HIDDEN_COLUMNS: ColumnKey[] = ["tags"];
 
-/** Roster layout preferences are a convenience: a hostile/empty store must not break the view. */
 function readHiddenColumns(): Set<ColumnKey> {
   try {
     const stored = localStorage.getItem(HIDDEN_COLUMNS_KEY);
@@ -253,86 +194,12 @@ function readPageSize(): number {
 }
 
 function writeSetting(key: string, value: string): void {
-  try { localStorage.setItem(key, value); } catch { /* private mode / disabled storage */ }
+  try { localStorage.setItem(key, value); } catch {}
 }
 
-const CLOUD_DIAGNOSTIC_LABELS: Record<CloudDiagnosticEvent["type"], string> = {
-  open_started: "Cloud open started",
-  cloud_registered: "Cloud session registered",
-  browser_started: "CloakBrowser started",
-  browser_launch_preflight_failed: "Browser profile preparation failed",
-  browser_launch_mode_conflict_failed: "Browser was already starting in another mode",
-  browser_launch_binary_verification_failed: "Browser runtime verification failed",
-  browser_launch_profile_directory_failed: "Browser profile folder could not be prepared",
-  browser_launch_relay_setup_failed: "Proxy relay setup failed",
-  browser_launch_process_spawn_failed: "CloakBrowser process could not start",
-  browser_launch_cdp_readiness_failed: "CloakBrowser debugging connection was not ready",
-  session_restore_started: "Session restore started",
-  session_restore_completed: "Session restore completed",
-  session_restore_unclassified_failed: "Session restore failed before classification",
-  session_restore_invalid_bundle_failed: "Session data was invalid",
-  session_restore_invalid_bundle_timeout: "Session data validation timed out",
-  session_restore_connect_failed: "Browser connection failed",
-  session_restore_connect_timeout: "Browser connection timed out",
-  session_restore_context_failed: "Persistent browser context was unavailable",
-  session_restore_context_timeout: "Persistent browser context timed out",
-  session_restore_origin_storage_failed: "Website storage restore failed",
-  session_restore_origin_storage_timeout: "Website storage restore timed out",
-  session_restore_cookie_clear_failed: "Cookie clear failed",
-  session_restore_cookie_clear_timeout: "Cookie clear timed out",
-  session_restore_cookie_add_failed: "Cookie restore failed",
-  session_restore_cookie_add_timeout: "Cookie restore timed out",
-  session_restore_navigation_failed: "Startup navigation failed",
-  session_restore_navigation_timeout: "Startup navigation timed out",
-  session_restore_disconnect_failed: "Browser connection cleanup failed",
-  session_restore_disconnect_timeout: "Browser connection cleanup timed out",
-  open_running: "Cloud profile is running",
-  open_failed: "Cloud profile open failed",
-  close_started: "Cloud close started",
-  session_captured: "Session captured",
-  browser_stopped: "CloakBrowser stopped",
-  session_synced: "Session synchronized",
-  checkpoint_saved: "Session checkpoint saved",
-  checkpoint_unchanged: "Session checkpoint unchanged",
-  checkpoint_capture_failed: "Session checkpoint capture failed",
-  checkpoint_invalid: "Session checkpoint was invalid",
-  manual_stop_detected: "Manual browser close detected",
-  session_sync_pending: "Session synchronization is pending",
-  dirty_monitor_unavailable: "Fast session monitoring is unavailable",
-  cloud_registration_released: "Cloud session registration released",
-  cleanup_retained: "Browser or recovery state was retained",
-  heartbeat_failed: "Cloud heartbeat failed",
-  heartbeat_terminal_conflict: "Cloud lease ended after a version conflict",
-  heartbeat_terminal_access_ended: "Cloud lease ended after access was revoked",
-  no_page_observed: "Browser has no visible page",
-  no_page_close_requested: "Browser close requested after pages disappeared",
-  browser_death_confirmed: "Browser process exit confirmed",
-  browser_teardown_unconfirmed: "Browser teardown could not be confirmed",
-  session_sync_conflict: "Session synchronization has a terminal conflict",
-  access_ended: "Cloud access ended",
-  parked_session_restored: "Saved session restored to Cloud",
-  checkpoint_uploaded: "Open session saved to Cloud",
-  checkpoint_upload_failed: "Open session could not be saved to Cloud",
-};
-
-function cloudDiagnosticFailed(type: CloudDiagnosticEvent["type"]): boolean {
-  return type.includes("failed") || type.includes("timeout") || type === "checkpoint_invalid"
-    || type === "session_sync_pending" || type === "session_sync_conflict"
-    || type === "cleanup_retained" || type === "heartbeat_terminal_conflict"
-    || type === "heartbeat_terminal_access_ended" || type === "no_page_close_requested"
-    || type === "browser_teardown_unconfirmed" || type === "access_ended";
-}
-
-/**
- * Stroke-icon set (16px grid, 1.7 stroke) used everywhere a control needs a
- * glyph. Inline so the dashboard ships no icon font or sprite request, and one
- * `.icon` rule in styles.css controls size and color for all of them.
- */
 const ICONS = {
   plus: <path d="M12 5v14M5 12h14" />,
   import: <><path d="M12 3v12" /><path d="M8 11l4 4 4-4" /><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" /></>,
-  /* Pulling a file INTO the app. A bare download tray reads as "save to disk",
-     which is the opposite of what the import control does. */
   fileImport: <><path d="M15 2H7a2 2 0 00-2 2v16a2 2 0 002 2h10a2 2 0 002-2V6z" /><path d="M14 2v4a2 2 0 002 2h3" /><path d="M12 18v-7" /><path d="M9 14l3-3 3 3" /></>,
   export: <><path d="M12 15V3" /><path d="M8 7l4-4 4 4" /><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" /></>,
   search: <><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.5-3.5" /></>,
@@ -346,10 +213,8 @@ const ICONS = {
   sortDown: <path d="M7 10l5 5 5-5" />,
   profiles: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M8 9v11" /></>,
   folder: <path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z" />,
-  folders: <><path d="M8 17a2 2 0 01-2-2V5a2 2 0 012-2h2.88a2 2 0 011.41.59l.71.7A2 2 0 0014.41 5H18a2 2 0 012 2v8a2 2 0 01-2 2z" /><path d="M2 8v11a2 2 0 002 2h14" /></>,
   puzzle: <path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z" />,
   logs: <><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></>,
-  user: <><circle cx="12" cy="8" r="3.6" /><path d="M5 20c.6-4 3-6 7-6s6.4 2 7 6" /></>,
   settings: <><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2" /><circle cx="10" cy="17" r="2" /></>,
   columns: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16M15 4v16" /></>,
   play: <path d="M7 4.5l12 7.5-12 7.5z" />,
@@ -366,37 +231,15 @@ const ICONS = {
   warning: <><path d="M10.3 4.2L2.8 17a2 2 0 001.7 3h15a2 2 0 001.7-3L13.7 4.2a2 2 0 00-3.4 0z" /><path d="M12 9.5v4M12 17v.3" /></>,
   check: <path d="M5 12.5l4.5 4.5L19 7.5" />,
   activity: <path d="M3 12h4l3 8 4-16 3 8h4" />,
-  lock: <><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 118 0v3" /></>,
-  cloud: <path d="M7.5 19a4.5 4.5 0 01-.4-9 6 6 0 0111.4 1.6A3.9 3.9 0 0117.5 19z" />,
   laptop: <><rect x="4" y="5" width="16" height="11" rx="2" /><path d="M2 20h20" /></>,
-  hash: <path d="M9 4L7 20M17 4l-2 16M4 9h16M3 15h16" />,
-  window: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18" /></>,
   file: <><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z" /><path d="M14 3v5h5" /></>,
   copy: <><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5a2 2 0 012-2h8" /></>,
-  filter: <path d="M4 5h16l-6 7v6l-4 2v-8z" />,
   sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></>,
   moon: <path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z" />,
   help: <><circle cx="12" cy="12" r="9" /><path d="M9.4 9.1a2.7 2.7 0 015.3.7c0 1.8-2.7 2.2-2.7 3.7" /><path d="M12 16.8v.3" /></>,
 } as const;
 
 type IconName = keyof typeof ICONS;
-
-/**
- * Official project links, mirroring the footer on aliasmode.com. The GitHub URL
- * is this repository's own origin, so the two can never drift apart.
- */
-const PROJECT_LINKS = [
-  {
-    href: "https://github.com/aliasmode/aliasmode",
-    label: "GitHub",
-    path: "M12 .3a12 12 0 00-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.9 1.2 1.9 1.2 1.1 1.9 2.9 1.3 3.6 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 016 0C17.4 5.4 18.4 5.7 18.4 5.7c.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0012 .3z",
-  },
-  {
-    href: "https://t.me/aliasmode",
-    label: "Telegram",
-    path: "M23.91 3.79 20.3 20.84c-.25 1.21-.98 1.5-1.99.93l-5.49-4.05-2.65 2.55c-.3.3-.55.55-1.12.55l.4-5.63 10.24-9.25c.45-.4-.1-.62-.69-.22L6.44 13.09.2 11.14c-1.36-.42-1.38-1.36.28-2.01L22.17 1.8c1.13-.42 2.12.26 1.74 1.99Z",
-  },
-] as const;
 
 function Icon({ name, className }: { name: IconName; className?: string }) {
   return (
@@ -406,11 +249,6 @@ function Icon({ name, className }: { name: IconName; className?: string }) {
   );
 }
 
-/**
- * Close a popover on outside click or Escape. The returned ref goes on the
- * wrapper holding BOTH the trigger and the panel, so clicking the trigger again
- * toggles it instead of closing and immediately reopening.
- */
 function useDismiss<T extends HTMLElement>(open: boolean, close: () => void) {
   const ref = useRef<T>(null);
   const onClose = useRef(close);
@@ -431,11 +269,6 @@ function useDismiss<T extends HTMLElement>(open: boolean, close: () => void) {
   return ref;
 }
 
-/**
- * The Alias Loop mark, inlined so it can follow the theme: the dark arm is
- * near-black in the packaged SVG and would vanish on a dark surface, so here it
- * takes currentColor (the theme's ink) and the loop arm takes the accent.
- */
 function AliasLoop({ className }: { className?: string }) {
   return (
     <svg className={className ? `alias-loop ${className}` : "alias-loop"} viewBox="0 0 512 512" aria-hidden="true">
@@ -445,11 +278,6 @@ function AliasLoop({ className }: { className?: string }) {
   );
 }
 
-/**
- * The number an operator sees for a profile: their custom NO. when set, else the
- * store serial, else the row's position. Mirrors profileDisplayNo in launcher.ts
- * so the roster, the browser window title and the identity bookmark agree.
- */
 function displayNo(profile: UiProfile, fallbackIndex: number): { value: string; custom: boolean } {
   const custom = (profile.customNo ?? "").trim();
   if (custom) return { value: custom, custom: true };
@@ -457,11 +285,6 @@ function displayNo(profile: UiProfile, fallbackIndex: number): { value: string; 
   return { value: String(fallbackIndex + 1), custom: false };
 }
 
-/**
- * Whether this profile's last measured fingerprint still matches the one its
- * import claimed. Renders nothing when there is no attestation to check
- * against — "unknown" must not look like "verified".
- */
 function FingerprintBadge({ p }: { p: UiProfile }) {
   const v = p.fpVerdict;
   if (!v) return null;
@@ -486,30 +309,6 @@ function StatusDot({ running }: { running: boolean }) {
   return <span className={`dot ${running ? "on" : ""}`} title={running ? "running" : "stopped"} />;
 }
 
-function HealthSources({ sources }: { sources: HealthSource[] }) {
-  if (sources.length === 0) return <div className="health-sources none">No health nodes</div>;
-  return (
-    <div className="health-sources" aria-label="Automation node freshness">
-      {sources.map((source) => (
-        <span
-          key={source.sourceId}
-          className={`health-source${source.stale ? " stale" : ""}`}
-          title={`Last snapshot ${new Date(source.lastSnapshotAt).toLocaleString()}`}
-        >
-          <Icon name="activity" className="sm" />
-          {source.sourceId} · {source.stale ? "stale" : "fresh"} · {new Date(source.lastSnapshotAt).toLocaleTimeString()}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-/**
- * Real brand marks for the platforms a profile can target. A letter in a colored
- * box reads as a placeholder; the actual logo is what makes a row scannable at a
- * glance. Paths are the official single-color marks on a 24x24 grid, filled (not
- * stroked) — see .brandmark in styles.css. Tile colors live in CSS as .pm-*.
- */
 const PLATFORM_MARKS: Record<string, { key: string; path: string }> = {
   "x.com": {
     key: "x",
@@ -618,11 +417,6 @@ function PlatformPill({ platform }: { platform: string }) {
   );
 }
 
-/**
- * Group selector used in every dialog: a styled <select> of existing groups
- * plus "➕ New group…", which flips to an inline text field so you can create a
- * group on the fly. Consistent with the other modal selects (no native datalist).
- */
 function GroupPicker({ value, onChange, groups, allowCreate = true }: { value: string; onChange: (v: string) => void; groups: string[]; allowCreate?: boolean }) {
   const { t } = useTranslation();
   const [creating, setCreating] = useState(false);
@@ -669,44 +463,6 @@ function PlatformPicker({ value, onChange }: { value: string; onChange: (v: stri
   );
 }
 
-function ModeSwitchConfirmation({
-  mode,
-  busy,
-  error,
-  onConfirm,
-  onCancel,
-}: {
-  mode: "local" | "cloud";
-  busy: boolean;
-  error: string | null;
-  onConfirm: () => void;
-  onCancel: () => void;
-}) {
-  const toLocal = mode === "local";
-  return (
-    <div className="modal-backdrop" onClick={onCancel}>
-      <div className="modal mode-confirm" role="dialog" aria-modal="true" aria-labelledby="mode-confirm-title" onClick={(event) => event.stopPropagation()}>
-        <div className="modal-head" id="mode-confirm-title">Switch to {toLocal ? "Local" : "Cloud"}?</div>
-        <div className="modal-body">
-          <p>
-            {toLocal
-              ? "Cloud profiles will not appear until you switch back. Local mode does not contact AliasMode Cloud."
-              : "Your Local profiles stay on this computer. AliasMode does not upload them to Cloud automatically."}
-          </p>
-          <p className="hint">AliasMode saves and closes active browsers, then restarts automatically.</p>
-          {error && <div className="modal-err" role="alert">{error}</div>}
-        </div>
-        <div className="modal-foot">
-          <button className="btn ghost" type="button" disabled={busy} onClick={onCancel}>Cancel</button>
-          <button className="btn primary" type="button" disabled={busy} onClick={onConfirm}>
-            {busy ? "Switching…" : `Switch to ${toLocal ? "Local" : "Cloud"}`}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 async function copyPlainText(value: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(value);
@@ -737,8 +493,6 @@ function CopyField({ label, value, onChange }: { label: string; value: string; o
   return (
     <div className="fld grow">
       <span>{label}</span>
-      {/* Copy sits inside the field rather than beside it: a separate bordered
-          button per credential turned the dialog into a grid of grey boxes. */}
       <div className="inputwrap">
         <input value={value} onChange={(event) => onChange(event.target.value)} />
         <button
@@ -767,7 +521,6 @@ const AUTOMATIC_FINGERPRINT_FIELDS = [
   ["WebRTC", "Automatic · proxy-aware"],
 ] as const;
 
-// A template literal, so the translation key holds the same line breaks as the source.
 const FINGERPRINT_EDIT_WARNING = `These settings work together. Changing them can create an inconsistent fingerprint, make your browser easier to detect, or trigger account verification. We recommend automatic settings. Custom changes are your responsibility.
 
 Save fingerprint changes?`;
@@ -872,7 +625,6 @@ function FingerprintSettings({
         {AUTOMATIC_FINGERPRINT_FIELDS.filter(([label]) => !(
           (label === "Timezone" && onTimezoneChange) || (label === "CPU" && onCoresChange) || (label === "Fingerprint seed" && onSeedChange)
         )).map(([label, value]) => {
-          // A stored value is the same on every computer that opens the profile.
           const stored = label === "GPU" ? hardware?.gpu : label === "CPU" && hardware?.cores ? `${hardware.cores} cores` : undefined;
           return (
             <label className="fld" key={label}>
@@ -894,66 +646,11 @@ function FingerprintSettings({
 }
 
 type DesktopInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
-type SavedSessionPhase = "restoring" | "manual-signin" | "retryable-failure";
-type RemoteMcpCredential =
-  | { version: 1; state: "active"; connectorId: string; deviceId: string; token: string }
-  | { version: 1; state: "disabled" };
-interface RemoteMcpSettings {
-  state: "idle" | "loading" | "active" | "disabled" | "error";
-  connectorId?: string;
-  deviceId?: string;
-  url?: string;
-  token?: string;
-  error?: string;
-}
-
-function parseRemoteMcpCredential(value: string): RemoteMcpCredential {
-  const parsed = JSON.parse(value) as Record<string, unknown>;
-  if (parsed.version !== 1) throw new Error("Stored Remote MCP settings are invalid.");
-  if (parsed.state === "disabled") return { version: 1, state: "disabled" };
-  if (
-    parsed.state === "active" &&
-    typeof parsed.connectorId === "string" && parsed.connectorId &&
-    typeof parsed.deviceId === "string" && parsed.deviceId &&
-    typeof parsed.token === "string" && parsed.token
-  ) {
-    return {
-      version: 1,
-      state: "active",
-      connectorId: parsed.connectorId,
-      deviceId: parsed.deviceId,
-      token: parsed.token,
-    };
-  }
-  throw new Error("Stored Remote MCP settings are invalid.");
-}
-
-async function readDesktopRemoteMcpCredential(): Promise<RemoteMcpCredential | null | undefined> {
-  const invoke = desktopInvoke();
-  if (!invoke) return undefined;
-  const value = await invoke("credential_get", { key: "remote_mcp_connector" });
-  if (value === null || value === undefined) return null;
-  if (typeof value !== "string") throw new Error("Stored Remote MCP settings are invalid.");
-  return parseRemoteMcpCredential(value);
-}
-
-async function storeDesktopRemoteMcpCredential(value: RemoteMcpCredential): Promise<void> {
-  const invoke = desktopInvoke();
-  if (!invoke) throw new Error("Remote MCP settings are available in the desktop app.");
-  await invoke("credential_set", { key: "remote_mcp_connector", secret: JSON.stringify(value) });
-}
-
-async function deleteDesktopRemoteMcpCredential(): Promise<void> {
-  const invoke = desktopInvoke();
-  if (invoke) await invoke("credential_delete", { key: "remote_mcp_connector" });
-}
 
 function desktopInvoke(): DesktopInvoke | undefined {
   return (window as any).__TAURI_INTERNALS__?.invoke as DesktopInvoke | undefined;
 }
 
-// On Windows the app raises a Firefox window itself: Windows lets only the active app move another
-// app's window forward, and Firefox's own raise only restores a minimized window.
 async function bringToFront(id: string) {
   const result = await raiseProfile(id);
   if (result?.ok && typeof result.browserPid === "number") {
@@ -962,14 +659,12 @@ async function bringToFront(id: string) {
   return result;
 }
 
-/** Percent of the bytes these browser downloads have received. */
 function downloadPercent(downloads: RuntimeDownload[]): number {
   const total = downloads.reduce((sum, download) => sum + download.totalBytes, 0);
   const received = downloads.reduce((sum, download) => sum + download.receivedBytes, 0);
   return Math.floor(received * 100 / total);
 }
 
-/** The browser downloads that opening this profile waits for. */
 function profileDownloads(profile: UiProfile, downloads: RuntimeDownload[]): RuntimeDownload[] {
   const runtime = profile.engine === "firefox" ? "firefox" : profile.chromiumRuntime ?? "cloakbrowser";
   return downloads.filter((download) => download.runtime === runtime);
@@ -986,48 +681,12 @@ function RuntimeDownloadProgressView({ downloads }: { downloads: RuntimeDownload
   );
 }
 
-async function readDesktopCloudCredentials(): Promise<{
-  refreshToken?: string;
-  deviceCredential?: string;
-  queueKey?: string;
-} | null> {
-  const invoke = desktopInvoke();
-  if (!invoke) return null;
-  const [refreshToken, deviceCredential, queueKey] = await Promise.all([
-    invoke("credential_get", { key: "refresh_token" }),
-    invoke("credential_get", { key: "device_credential" }),
-    invoke("credential_get", { key: "queue_encryption_key" }),
-  ]);
-  return {
-    ...(typeof refreshToken === "string" && refreshToken ? { refreshToken } : {}),
-    ...(typeof deviceCredential === "string" && deviceCredential ? { deviceCredential } : {}),
-    ...(typeof queueKey === "string" && queueKey ? { queueKey } : {}),
-  };
-}
-
-async function storeDesktopCloudCredentials(
-  refreshToken: string,
-  deviceCredential: string,
-  createdQueueKey?: string,
-): Promise<boolean> {
-  const invoke = desktopInvoke();
-  if (!invoke) return false;
-  if (createdQueueKey) {
-    await invoke("credential_set", { key: "queue_encryption_key", secret: createdQueueKey });
-  }
-  await invoke("credential_set", { key: "device_credential", secret: deviceCredential });
-  await invoke("credential_set", { key: "refresh_token", secret: refreshToken });
-  return true;
-}
-
 const BLANK_FORM = {
   name: "", engine: "chromium" as "chromium" | "firefox", chromiumRuntime: "" as "" | "aliasmode", group: "", platform: "",
   proxyMode: "direct" as "direct" | "local-clash" | "node",
   proxyType: "http", host: "", port: "", user: "", pass: "", uri: "", proxyLabel: "",
-  mihomo: undefined as Record<string, unknown> | undefined,
   preProxyMode: "none" as "none" | "local-clash" | "node",
   preProxyType: "http", preProxy: "",
-  preProxyMihomo: undefined as { type: string; host: string; port: string; uri?: string; label?: string; mihomo: Record<string, unknown> } | undefined,
   screen: "", platformOs: "", customNo: "", username: "", password: "", email: "", emailPassword: "", twofa: "",
 };
 
@@ -1119,21 +778,19 @@ function ProxyCheckFeedback({ hasProxy, state }: { hasProxy: boolean; state: Pro
   );
 }
 
-function GrantControl({ label, direct, inherited, busy, onChange }: {
-  label: string; direct: string; inherited: string; busy: boolean; onChange: (permission: string) => void;
-}) {
-  const { t } = useTranslation();
-  const effective = direct === "edit" || inherited === "edit" ? "edit" : direct || inherited;
-  const permissionLabel = (value: string) => value === "edit" ? t("Edit") : value === "view" ? t("View") : t("No access");
-  return <label className="grant-control">
-    <span>{label}</span>
-    <select className="select" aria-label={label} value={direct} disabled={busy} onChange={(event) => onChange(event.target.value)}>
-      <option value="">{inherited ? t("Inherited: {permission}", { permission: permissionLabel(inherited) }) : t("No access")}</option>
-      <option value="view">{t("View")}</option><option value="edit">{t("Edit")}</option>
-    </select>
-    <small>{t("Effective access: {permission}", { permission: permissionLabel(effective) })}{inherited && direct ? ` · ${t("Inherited: {permission}", { permission: permissionLabel(inherited) })}` : ""}</small>
-  </label>;
-}
+const DIRECT_PROXY_TYPES = [
+  "http",
+  "https",
+  "socks5",
+  "vless",
+  "vmess",
+  "trojan",
+  "ss",
+  "hysteria2",
+  "tuic",
+  "wireguard",
+  "anytls",
+] as const;
 
 function App() {
   const { t, language, setLanguage } = useTranslation();
@@ -1141,7 +798,6 @@ function App() {
   const [registeredGroups, setRegisteredGroups] = useState<string[]>([]);
   const [localFolders, setLocalFolders] = useState<FolderInfo[]>([]);
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
-  const [sharedOnly, setSharedOnly] = useState(false);
   const [folderMenu, setFolderMenu] = useState<string | null>(null);
   const [folderMenuPosition, setFolderMenuPosition] = useState({ left: 0, top: 0 });
   const [newFolderParent, setNewFolderParent] = useState<string | null>(null);
@@ -1149,47 +805,14 @@ function App() {
   const [folderParent, setFolderParent] = useState("");
   const [folderMoveBusy, setFolderMoveBusy] = useState(false);
   const [folderMoveErr, setFolderMoveErr] = useState<string | null>(null);
-  const [accessTarget, setAccessTarget] = useState<{ kind: "folder" | "profile"; id: string; name: string; folder: string } | null>(null);
   const [appMode, setAppMode] = useState<AppModeConfig | null>(null);
-  const [modeBusy, setModeBusy] = useState(false);
-  const [modeErr, setModeErr] = useState<string | null>(null);
-  const [restartRequired, setRestartRequired] = useState(false);
-  // "profiles" is the roster; "settings" replaces it in the same content area
-  // rather than opening a dialog — Settings outgrew a modal. New profile and
-  // Edit stay dialogs: short forms, and a page felt like too much ceremony.
-  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash">("profiles");
+  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "trash">("profiles");
   const [localNetwork, setLocalNetwork] = useState<LocalNetworkSettingsView>({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaMihomo: true });
   const [scriptRunOpen, setScriptRunOpen] = useState(false);
   const [scriptRunProfiles, setScriptRunProfiles] = useState<UiProfile[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [createProxyOpen, setCreateProxyOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
-  const [remoteMcp, setRemoteMcp] = useState<RemoteMcpSettings>({ state: "idle" });
-  const [remoteMcpTokenVisible, setRemoteMcpTokenVisible] = useState(false);
-  const [remoteMcpCopied, setRemoteMcpCopied] = useState<"url" | "token" | null>(null);
-  const [cloudEvents, setCloudEvents] = useState<CloudDiagnosticEvent[]>([]);
-  const [cloudEventsBusy, setCloudEventsBusy] = useState(false);
-  const [cloudEventsErr, setCloudEventsErr] = useState<string | null>(null);
-  const [pendingMode, setPendingMode] = useState<"local" | "cloud" | null>(null);
-  const [cloudAuth, setCloudAuth] = useState<CloudAuthState | null>(null);
-  const [savedSessionPhase, setSavedSessionPhase] = useState<SavedSessionPhase>("restoring");
-  const [scheduledRefreshPending, setScheduledRefreshPending] = useState(false);
-  const [authView, setAuthView] = useState<"signin" | "signup" | "verify">("signin");
-  const [authEmail, setAuthEmail] = useState("");
-  const [authPassword, setAuthPassword] = useState("");
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authErr, setAuthErr] = useState<string | null>(null);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [confirmationEmail, setConfirmationEmail] = useState("");
-  const [authCode, setAuthCode] = useState("");
-  const [localPrompt, setLocalPrompt] = useState(false);
-  const [invitationCode, setInvitationCode] = useState("");
-  const [team, setTeam] = useState<CloudTeamState | null>(null);
-  const [teamEmail, setTeamEmail] = useState("");
-  const [teamRole, setTeamRole] = useState<"admin" | "member">("member");
-  const [teamBusy, setTeamBusy] = useState(false);
-  const [teamErr, setTeamErr] = useState<string | null>(null);
-  const [healthSources, setHealthSources] = useState<HealthSource[]>([]);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("network");
   const [appVersion, setAppVersion] = useState("");
   const [logDir, setLogDir] = useState<string | undefined>(undefined);
   const [diskSpace, setDiskSpace] = useState<DiskSpace | null>(null);
@@ -1205,27 +828,23 @@ function App() {
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "no", dir: 1 });
   const [hiddenCols, setHiddenCols] = useState<Set<ColumnKey>>(readHiddenColumns);
   const [colsOpen, setColsOpen] = useState(false);
-  const [nodesOpen, setNodesOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [railForced, setRailForced] = useState(readRailForced);
   const [tableScrolled, setTableScrolled] = useState(false);
   const [theme, setTheme] = useState<ThemeChoice>(readTheme);
+  const themeUserTouchedRef = useRef(false);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [runtimeDownloads, setRuntimeDownloads] = useState<RuntimeDownload[]>([]);
-  // Two error slots so an auto-refresh can't silently wipe why an action failed:
-  // actionErr is sticky (Open/Close/move/import), connErr tracks load() only.
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [connErr, setConnErr] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null); // transient success banner
+  const [notice, setNotice] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [deleting, setDeleting] = useState(false);
   const deleteInFlight = useRef(false);
   const rosterLoader = useRef(serialLoader(() => loadRoster()));
-  // Active profile export: null when idle, otherwise how far the server-side
-  // collection has progressed ({completed: total} = file being built).
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [moveTarget, setMoveTarget] = useState("");
   const [newMode, setNewMode] = useState(false);
@@ -1244,10 +863,8 @@ function App() {
   const [pendingView, setPendingView] = useState<{ profile: UiProfile; cookies: Array<{ domain: string; name: string }> | null; error: string | null; busy: boolean } | null>(null);
   const [proxyPaste, setProxyPaste] = useState("");
   const [proxyPasteOk, setProxyPasteOk] = useState<string | null>(null);
-  const [poolPickerNodes, setPoolPickerNodes] = useState<ProxyPoolNodeView[]>([]);
   // Edit modal + bulk export/update + group rename
   const [editId, setEditId] = useState<string | null>(null);
-  const [editExpectedVersion, setEditExpectedVersion] = useState<number | null>(null);
   const [editForm, setEditForm] = useState<Record<string, string>>({});
   const [editInitialFingerprint, setEditInitialFingerprint] = useState<Record<string, string>>({});
   const [editInitialProxy, setEditInitialProxy] = useState({ proxyMode: "direct", proxy: "", proxyType: "http", preProxyMode: "none", preProxy: "", preProxyType: "http" });
@@ -1256,21 +873,11 @@ function App() {
   const [editErr, setEditErr] = useState<string | null>(null);
   const [editSaving, setEditSaving] = useState(false);
   const [editLoading, setEditLoading] = useState(false);
-  // Cloud profile open on this device: edits land in the local cache and sync
-  // to Cloud with the running session — no expectedVersion handshake.
-  const [editLive, setEditLive] = useState(false);
-  // Null until the profile detail loads, so a failed load never names a browser.
   const [editEngine, setEditEngine] = useState<"chromium" | "firefox" | null>(null);
   const [editChromiumRuntime, setEditChromiumRuntime] = useState("");
   const [editHardware, setEditHardware] = useState<{ gpu?: string; cores?: number } | undefined>();
   const [timezoneBusy, setTimezoneBusy] = useState(false);
   const editFetchId = useRef<string | null>(null);
-  const createPrimaryRevealSeqRef = useRef(0);
-  const createPreRevealSeqRef = useRef(0);
-  const editPrimaryRevealSeqRef = useRef(0);
-  const editPreRevealSeqRef = useRef(0);
-  const [editProxyMihomo, setEditProxyMihomo] = useState<{ type: string; host: string; port: string; uri?: string; label?: string; mihomo: Record<string, unknown> } | null>(null);
-  const [editPreProxyMihomo, setEditPreProxyMihomo] = useState<{ type: string; host: string; port: string; uri?: string; label?: string; mihomo: Record<string, unknown> } | null>(null);
   const [editMobile, setEditMobile] = useState<NonNullable<EditProfile["desktopConversion"]> | null>(null);
   const [editTotp, setEditTotp] = useState<{ code: string; secs: number } | null>(null);
   const [twoFaFlash, setTwoFaFlash] = useState<{ id: string; code: string } | null>(null);
@@ -1287,8 +894,8 @@ function App() {
   const [extBusy, setExtBusy] = useState(false);
   const [extErr, setExtErr] = useState<string | null>(null);
   const extFileRef = useRef<HTMLInputElement>(null);
-  const [bulkExt, setBulkExt] = useState(""); // extension chosen for bulk assign
-  // Update-from-file modal (export → edit → re-upload, matched by id)
+  const [bulkExt, setBulkExt] = useState("");
+  // Update-from-file modal
   const [showUpdate, setShowUpdate] = useState(false);
   const [updateFile, setUpdateFile] = useState<File | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -1301,7 +908,7 @@ function App() {
   const [renameVal, setRenameVal] = useState("");
   const [addingGroup, setAddingGroup] = useState(false);
   const [sidebarGroupName, setSidebarGroupName] = useState("");
-  // Bulk add accounts from provider files or pasted AdsPower text.
+  // Bulk add accounts modal
   const [showBulk, setShowBulk] = useState(false);
   const [bulkFiles, setBulkFiles] = useState<File[]>([]);
   const [bulkText, setBulkText] = useState("");
@@ -1310,35 +917,12 @@ function App() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkErr, setBulkErr] = useState<string | null>(null);
   const [bulkOver, setBulkOver] = useState(false);
-  // One source at a time: two full-height inputs stacked made it ambiguous which
-  // one the Import button would actually read.
   const [bulkSource, setBulkSource] = useState<"file" | "paste">("file");
   const bulkFileRef = useRef<HTMLInputElement>(null);
-  const authGeneration = useRef(0);
-  const remoteMcpInFlight = useRef<Promise<void> | null>(null);
-  const remoteMcpAccountExit = useRef(false);
-  const publishedRuntimeReadiness = useRef<string | null>(null);
+  const publishedRuntimeReadiness = useRef(false);
   const [runtimeReadinessAttempt, setRuntimeReadinessAttempt] = useState(0);
-  const restoreInFlight = useRef(false);
-  const savedSessionRestoreEnabled = useRef(true);
-  const isCloudMode = false;
-  const workspaceReady = !!appMode;
-  const canEditCloud = !isCloudMode || cloudAuth?.workspace?.role === "owner" || cloudAuth?.workspace?.role === "admin" ||
-    team?.folders.some((folder) => folder.permission === "edit" && !folder.archivedAt) === true;
-  const canManageCloudFolders = cloudAuth?.workspace?.role === "owner" || cloudAuth?.workspace?.role === "admin";
-  // Support AliasMode: the supporter record in Cloud mode, the panel's placement while it is open, and the prompt card.
-  const support = useSupportStatus(isCloudMode && workspaceReady && !restartRequired, `${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`);
-  const supporter = supporterOf(support.state);
-  const [supportSource, setSupportSource] = useState<SupportSource | null>(null);
-  const supportPrompt = useSupportPrompt({ eligible: isCloudMode && support.state?.available === true, supporter: isActiveSupporter(supporter) });
-  const openCountedProfile = async (id: string) => {
-    const result = await openProfile(id);
-    if (result?.ok !== false) supportPrompt.note({ kind: "open" });
-    return result;
-  };
 
-  // The app resolves "system" itself and stamps the result on <html>, so the
-  // stylesheet carries exactly one dark palette instead of a duplicated media query.
+  // Resolve "system" theme and stamp <html data-theme="..."> + notify native Tauri window.
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
@@ -1347,7 +931,6 @@ function App() {
     };
     apply();
     void desktopInvoke()?.("set_window_theme", { theme }).catch(() => {});
-    // Only follow the OS while the operator has actually asked us to.
     if (theme !== "system") return;
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
@@ -1360,14 +943,10 @@ function App() {
     return () => media.removeEventListener("change", apply);
   }, []);
 
-  // Escape closes whatever dialog is open, topmost first — standard desktop
-  // behavior the mouse-only close buttons don't cover.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (accessTarget) { if (!teamBusy) setAccessTarget(null); return; }
       if (movingFolder) { if (!folderMoveBusy) setMovingFolder(null); return; }
-      if (pendingMode) { if (!modeBusy) setPendingMode(null); return; }
       if (logView || logErr) { setLogView(null); setLogErr(null); return; }
       if (showUpdate) { setShowUpdate(false); return; }
       if (showBulk) { closeBulk(); return; }
@@ -1388,9 +967,6 @@ function App() {
     }
   };
 
-  // One roster request at a time: on a slow link a large roster takes longer
-  // than the poll interval, and stacked requests share the bandwidth until
-  // every one of them fails.
   const { load, poll: pollRoster } = rosterLoader.current;
 
   const loadRoster = async () => {
@@ -1399,8 +975,7 @@ function App() {
       setProfiles(roster.profiles);
       setRegisteredGroups(roster.groups);
       setLocalFolders(roster.folders ?? []);
-      setHealthSources(roster.healthSources);
-      setConnErr(null); // manages connectivity only; never clears an action error
+      setConnErr(null);
     } catch (e) {
       setConnErr(String(e));
     } finally {
@@ -1408,553 +983,35 @@ function App() {
     }
   };
 
-  const loadCloudEvents = async () => {
-    if (!isCloudMode) {
-      setCloudEvents([]);
-      setCloudEventsErr(null);
-      return;
-    }
-    setCloudEventsBusy(true);
-    setCloudEventsErr(null);
-    try {
-      setCloudEvents((await fetchCloudEvents()).slice().reverse());
-    } catch {
-      setCloudEventsErr("Recent diagnostics could not be loaded.");
-    } finally {
-      setCloudEventsBusy(false);
-    }
-  };
-
-  const loadTeam = async () => {
-    if (!isCloudMode) return;
-    setTeamBusy(true);
-    setTeamErr(null);
-    try { setTeam(await fetchCloudTeam()); }
-    catch (error) { setTeamErr(error instanceof Error ? error.message : String(error)); }
-    finally { setTeamBusy(false); }
-  };
-
-  const runTeamAction = async (action: string, input: Record<string, string>, done?: string): Promise<boolean> => {
-    setTeamBusy(true);
-    setTeamErr(null);
-    try {
-      await cloudWorkspaceAction(action, input);
-      await loadTeam();
-      if (done) flash(done);
-      return true;
-    } catch (error) {
-      setTeamErr(error instanceof Error ? error.message : String(error));
-      setTeamBusy(false);
-      return false;
-    }
-  };
-
-  const inviteTeamMember = async () => {
-    const email = teamEmail.trim();
-    const ok = await runTeamAction("invite", { email, role: teamRole }, `Invitation sent to ${email}`);
-    if (ok) setTeamEmail("");
-  };
-
-  const provisionRemoteMcp = async (): Promise<RemoteMcpSettings> => {
-    const created = await createCloudConnector();
-    if (
-      created.state !== "active" ||
-      typeof created.connectorId !== "string" || !created.connectorId ||
-      typeof created.deviceId !== "string" || !created.deviceId ||
-      typeof created.url !== "string" || !created.url ||
-      typeof created.token !== "string" || !created.token
-    ) {
-      throw new Error("AliasMode Cloud returned invalid Remote MCP settings.");
-    }
-    try {
-      await storeDesktopRemoteMcpCredential({
-        version: 1,
-        state: "active",
-        connectorId: created.connectorId,
-        deviceId: created.deviceId,
-        token: created.token,
-      });
-    } catch {
-      await revokeCloudConnector(created.connectorId).catch(() => undefined);
-      throw new Error("The Remote MCP access key could not be stored securely.");
-    }
-    return {
-      state: "active",
-      connectorId: created.connectorId,
-      deviceId: created.deviceId,
-      url: created.url,
-      token: created.token,
-    };
-  };
-
-  const runRemoteMcpTask = (work: () => Promise<void>): Promise<void> => {
-    if (remoteMcpAccountExit.current) return Promise.resolve();
-    if (remoteMcpInFlight.current) return remoteMcpInFlight.current;
-    const task = work().finally(() => {
-      if (remoteMcpInFlight.current === task) remoteMcpInFlight.current = null;
-    });
-    remoteMcpInFlight.current = task;
-    return task;
-  };
-
-  const loadRemoteMcp = (): Promise<void> => runRemoteMcpTask(async () => {
-    if (!isCloudMode || !cloudWorkspaceReady(cloudAuth)) {
-      setRemoteMcp({ state: "idle" });
-      return;
-    }
-    setRemoteMcpTokenVisible(false);
-    setRemoteMcpCopied(null);
-    setRemoteMcp({ state: "loading" });
-    try {
-      const stored = await readDesktopRemoteMcpCredential();
-      if (stored === undefined) {
-        throw new Error("Remote MCP settings are available in the desktop app.");
-      }
-      if (stored?.state === "disabled") {
-        setRemoteMcp({ state: "disabled" });
-        return;
-      }
-      if (stored?.state === "active") {
-        const status = await fetchCloudConnector(stored.connectorId);
-        if (status.state === "active" && status.url) {
-          setRemoteMcp({
-            state: "active",
-            connectorId: stored.connectorId,
-            deviceId: stored.deviceId,
-            url: status.url,
-            token: stored.token,
-          });
-          return;
-        }
-      }
-      setRemoteMcp(await provisionRemoteMcp());
-    } catch (error) {
-      setRemoteMcp({ state: "error", error: error instanceof Error ? error.message : String(error) });
-    }
-  });
-
-  const enableRemoteMcp = (): Promise<void> => runRemoteMcpTask(async () => {
-    setRemoteMcp({ state: "loading" });
-    setRemoteMcpTokenVisible(false);
-    try {
-      setRemoteMcp(await provisionRemoteMcp());
-    } catch (error) {
-      setRemoteMcp({ state: "error", error: error instanceof Error ? error.message : String(error) });
-    }
-  });
-
-  const disableRemoteMcp = async () => {
-    if (remoteMcp.state !== "active" || !remoteMcp.connectorId) return;
-    if (!window.confirm("Disable this Remote MCP connection? Connected clients will stop working.")) return;
-    await runRemoteMcpTask(async () => {
-      setRemoteMcp({ state: "loading" });
-      setRemoteMcpTokenVisible(false);
-      try {
-        await revokeCloudConnector(remoteMcp.connectorId!);
-        await storeDesktopRemoteMcpCredential({ version: 1, state: "disabled" });
-        setRemoteMcp({ state: "disabled" });
-      } catch (error) {
-        setRemoteMcp({ state: "error", error: error instanceof Error ? error.message : String(error) });
-      }
-    });
-  };
-
-  const regenerateRemoteMcp = async () => {
-    if (remoteMcp.state !== "active" || !remoteMcp.connectorId) return;
-    if (!window.confirm("Generate a new Remote MCP access key? Existing clients will disconnect.")) return;
-    await runRemoteMcpTask(async () => {
-      setRemoteMcp({ state: "loading" });
-      setRemoteMcpTokenVisible(false);
-      try {
-        await revokeCloudConnector(remoteMcp.connectorId!);
-        await storeDesktopRemoteMcpCredential({ version: 1, state: "disabled" });
-        setRemoteMcp(await provisionRemoteMcp());
-      } catch (error) {
-        setRemoteMcp({ state: "error", error: error instanceof Error ? error.message : String(error) });
-      }
-    });
-  };
-
-  const copyRemoteMcp = async (kind: "url" | "token", value: string) => {
-    try {
-      await copyPlainText(value);
-      setRemoteMcpCopied(kind);
-      window.setTimeout(() => setRemoteMcpCopied((current) => current === kind ? null : current), 1200);
-    } catch {
-      setRemoteMcp((current) => ({ ...current, error: "Remote MCP connection details could not be copied." }));
-    }
-  };
-
-  const prepareRemoteMcpForAccountExit = async (bestEffort = false) => {
-    remoteMcpAccountExit.current = true;
-    try {
-      if (remoteMcpInFlight.current) await remoteMcpInFlight.current;
-      const connector = await readDesktopRemoteMcpCredential();
-      if (connector?.state === "active") {
-        await revokeCloudConnector(connector.connectorId);
-        await storeDesktopRemoteMcpCredential({ version: 1, state: "disabled" });
-        setRemoteMcp({ state: "disabled" });
-        setRemoteMcpTokenVisible(false);
-      }
-    } catch (error) {
-      if (!bestEffort) throw error;
-    }
-  };
-
-  const openAccountSettings = () => {
-    setModeErr(null);
-    setView("settings");
-    setRemoteMcpTokenVisible(false);
-    void loadRemoteMcp();
-    void loadCloudEvents();
-    void loadTeam();
-  };
-
-  /** Leaving Settings must never keep a revealed Remote MCP key on screen. */
-  const closeAccountSettings = () => {
-    setRemoteMcpTokenVisible(false);
-    setRemoteMcpCopied(null);
-    setView("profiles");
-  };
-
-  const chooseMode = async (mode: "local" | "cloud"): Promise<boolean> => {
-    setModeBusy(true);
-    setModeErr(null);
-    try {
-      const result = await selectAppMode(mode);
-      setAppMode(result.config);
-      const needsRestart = result.restartRequired === true;
-      setRestartRequired(needsRestart);
-      const invoke = desktopInvoke();
-      if (needsRestart && invoke) await invoke("restart_after_mode_change");
-      return true;
-    } catch (error) {
-      setModeErr(error instanceof Error ? error.message : String(error));
-      return false;
-    } finally {
-      setModeBusy(false);
-    }
-  };
-
-  const requestModeSwitch = (mode: "local" | "cloud") => {
-    setModeErr(null);
-    setPendingMode(mode);
-  };
-
-  const confirmModeSwitch = async () => {
-    if (!pendingMode) return;
-    if (await chooseMode(pendingMode)) {
-      setPendingMode(null);
-      closeAccountSettings();
-    }
-  };
-
-  const restoreSavedSession = async (startup: boolean) => {
-    if (!savedSessionRestoreEnabled.current || restoreInFlight.current) return;
-    restoreInFlight.current = true;
-    const generation = authGeneration.current;
-    if (startup) {
-      setSavedSessionPhase("restoring");
-      setAuthBusy(true);
-    }
-    try {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const stored = await readDesktopCloudCredentials();
-          if (generation !== authGeneration.current || !savedSessionRestoreEnabled.current) return;
-          if (!stored?.refreshToken || !stored.deviceCredential || !stored.queueKey) {
-            setCloudAuth({ authenticated: false });
-            setSavedSessionPhase("manual-signin");
-            setScheduledRefreshPending(false);
-            setAuthErr(null);
-            return;
-          }
-          const result = await restoreCloudSession(
-            stored.refreshToken,
-            stored.deviceCredential,
-            stored.queueKey,
-            startup,
-          );
-          if (generation !== authGeneration.current || !savedSessionRestoreEnabled.current) return;
-          if (typeof result.refreshToken !== "string" || !result.refreshToken) {
-            throw new Error("Cloud did not return a refresh token");
-          }
-          await storeDesktopCloudCredentials(result.refreshToken, stored.deviceCredential);
-          if (generation !== authGeneration.current || !savedSessionRestoreEnabled.current) return;
-          setCloudAuth({
-            authenticated: true,
-            expiresAt: result.expiresAt,
-            user: result.user,
-            workspace: result.workspace,
-            legal: result.legal,
-          });
-          setSavedSessionPhase("manual-signin");
-          setScheduledRefreshPending(false);
-          setAuthErr(null);
-          return;
-        } catch (error) {
-          if (generation !== authGeneration.current || !savedSessionRestoreEnabled.current) return;
-          if (error instanceof CloudSessionRestoreError && !error.retryable) {
-            await deleteDesktopRemoteMcpCredential().catch(() => undefined);
-            setRemoteMcp({ state: "idle" });
-            setRemoteMcpTokenVisible(false);
-            setCloudAuth({ authenticated: false });
-            setSavedSessionPhase("manual-signin");
-            setScheduledRefreshPending(false);
-            setAuthErr(error.message);
-            return;
-          }
-          if (attempt === 0) continue;
-          const message = error instanceof CloudSessionRestoreError
-            ? error.message
-            : "Saved Cloud session could not be restored. Try again when the connection is available.";
-          setAuthErr(message);
-          if (startup) setSavedSessionPhase("retryable-failure");
-          else setScheduledRefreshPending(true);
-        }
-      }
-    } finally {
-      restoreInFlight.current = false;
-      if (startup && generation === authGeneration.current) setAuthBusy(false);
-    }
-  };
-
-  const signInInstead = async () => {
-    savedSessionRestoreEnabled.current = false;
-    const generation = ++authGeneration.current;
-    setAuthBusy(true);
-    setAuthErr(null);
-    try {
-      await prepareRemoteMcpForAccountExit(true);
-      await forgetCloudSession();
-      await deleteDesktopRemoteMcpCredential().catch(() => undefined);
-      setRemoteMcp({ state: "idle" });
-      if (generation !== authGeneration.current) return;
-      setCloudAuth({ authenticated: false });
-      setSavedSessionPhase("manual-signin");
-      setScheduledRefreshPending(false);
-      setProfiles([]);
-      setHealthSources([]);
-      setSelected(new Set());
-      setTeam(null);
-      setCloudEvents([]);
-      setAuthPassword("");
-      setAuthNotice(null);
-    } catch (error) {
-      if (generation === authGeneration.current) {
-        savedSessionRestoreEnabled.current = true;
-        setAuthErr(error instanceof Error ? error.message : String(error));
-      }
-    } finally {
-      remoteMcpAccountExit.current = false;
-      if (generation === authGeneration.current) setAuthBusy(false);
-    }
-  };
-
-  const submitCloudAuth = async () => {
-    const generation = authGeneration.current;
-    setAuthBusy(true);
-    setAuthErr(null);
-    setAuthNotice(null);
-    try {
-      if (authView === "signup") {
-        const result = await signUpCloud(authEmail, authPassword);
-        if (result.verificationRequired) {
-          setConfirmationEmail(authEmail);
-          setAuthCode("");
-          setAuthView("verify");
-        } else {
-          setAuthNotice(t("Account created. You can sign in now."));
-          setAuthView("signin");
-        }
-      } else {
-        if (authView === "verify") {
-          await verifyCloudSignUp(confirmationEmail, authCode);
-          // The code works once: if the sign-in below fails, the user retries from the sign-in form.
-          setAuthView("signin");
-        }
-        const stored = await readDesktopCloudCredentials();
-        const result = await signInCloud(authEmail, authPassword, stored?.queueKey);
-        if (generation !== authGeneration.current) return;
-        if (typeof result.refreshToken !== "string" || !result.refreshToken) {
-          throw new Error("Cloud did not return a refresh token");
-        }
-        if (typeof result.deviceCredential !== "string" || !result.deviceCredential) {
-          throw new Error("Cloud did not return a device credential");
-        }
-        if (
-          !stored?.queueKey &&
-          result.queueKeyPersisted !== true &&
-          (typeof result.queueKey !== "string" || !result.queueKey)
-        ) {
-          throw new Error("Cloud did not initialize encrypted pending sync");
-        }
-        const persisted = await storeDesktopCloudCredentials(
-          result.refreshToken,
-          result.deviceCredential,
-          typeof result.queueKey === "string" ? result.queueKey : undefined,
-        );
-        if (generation !== authGeneration.current) return;
-        savedSessionRestoreEnabled.current = true;
-        setCloudAuth({
-          authenticated: true,
-          expiresAt: result.expiresAt,
-          user: result.user,
-          workspace: result.workspace,
-          legal: result.legal,
-        });
-        setSavedSessionPhase("manual-signin");
-        setScheduledRefreshPending(false);
-        setAuthPassword("");
-        if (!persisted) setAuthNotice(t("Signed in for this run; desktop credential storage is unavailable."));
-      }
-    } catch (error) {
-      if (generation !== authGeneration.current) return;
-      if (error instanceof CloudAuthError && error.code === "email_not_confirmed") {
-        // An account that was never confirmed signs in through the code screen.
-        setConfirmationEmail(authEmail);
-        setAuthCode("");
-        setAuthView("verify");
-        setAuthNotice(t("Confirm your email first. Enter the code from the email, or send a new code."));
-      } else if (error instanceof CloudAuthError && error.code === "otp_invalid") {
-        setAuthErr(t("The code is wrong or has expired. Check the newest email, or send a new code."));
-      } else {
-        setAuthErr(error instanceof Error ? error.message : String(error));
-      }
-    } finally {
-      if (generation === authGeneration.current) setAuthBusy(false);
-    }
-  };
-
-  const signOut = async () => {
-    setAuthBusy(true);
-    setAuthErr(null);
-    try {
-      await prepareRemoteMcpForAccountExit();
-      await signOutCloud();
-      await deleteDesktopRemoteMcpCredential().catch(() => undefined);
-      setRemoteMcp({ state: "idle" });
-      authGeneration.current++;
-      setCloudAuth({ authenticated: false });
-      setSavedSessionPhase("manual-signin");
-      setScheduledRefreshPending(false);
-      setProfiles([]);
-      setHealthSources([]);
-      setSelected(new Set());
-      setTeam(null);
-      setCloudEvents([]);
-      setAuthPassword("");
-      setAuthNotice(null);
-      closeAccountSettings();
-    } catch (error) {
-      setAuthErr(error instanceof Error ? error.message : String(error));
-    } finally {
-      remoteMcpAccountExit.current = false;
-      setAuthBusy(false);
-    }
-  };
-
-  const resendConfirmation = async () => {
-    setAuthBusy(true);
-    setAuthErr(null);
-    try {
-      await resendCloudSignUp(confirmationEmail);
-      setAuthCode("");
-      setAuthNotice(t("We sent a new email to {email}.", { email: confirmationEmail }));
-    } catch (error) {
-      setAuthErr(error instanceof Error ? error.message : String(error));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const forgotPassword = async () => {
-    const email = authEmail.trim();
-    setAuthErr(null);
-    setAuthNotice(null);
-    if (!email) {
-      setAuthErr(t("Enter your email, then select Forgot password."));
-      return;
-    }
-    setAuthBusy(true);
-    try {
-      await requestCloudPasswordReset(email);
-      setAuthNotice(t("If {email} has an account, a password reset link is on its way. Check spam too.", { email }));
-    } catch (error) {
-      setAuthErr(error instanceof Error ? error.message : String(error));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const acceptInvitation = async () => {
-    setAuthBusy(true);
-    setAuthErr(null);
-    try {
-      await acceptCloudInvitation(invitationCode);
-      setInvitationCode("");
-      setAuthNotice("Invitation accepted.");
-      setCloudAuth(await fetchCloudAuth());
-      await Promise.all([load(), loadTeam()]);
-    } catch (error) {
-      setAuthErr(error instanceof Error ? error.message : String(error));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const acceptCurrentLegal = async () => {
-    setAuthBusy(true);
-    setAuthErr(null);
-    try {
-      const result = await acceptCloudLegal();
-      setCloudAuth((state) => state ? { ...state, legal: result.legal } : state);
-    } catch (error) {
-      setAuthErr(error instanceof Error ? error.message : String(error));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
   useEffect(() => {
+    let active = true;
     fetchAppMode().then((config) => {
-      // Run the local workspace directly.
-      if (config.mode !== "local" && !config.legacyRemote) {
-        setAppMode({ ...config, mode: "local" });
-        setRestartRequired(false);
-        void selectAppMode("local").catch(() => {});
-      } else {
-        setAppMode(config);
-        setRestartRequired(config.restartRequired === true);
-      }
+      if (active) setAppMode(config);
     }).catch((error) => {
-      setConnErr(String(error));
-      setLoaded(true);
+      if (active) {
+        setConnErr(String(error));
+        setLoaded(true);
+      }
     });
-    fetchLocalNetwork().then((res) => setLocalNetwork(res.settings)).catch(() => {});
+    fetchLocalNetwork().then((res) => { if (active) setLocalNetwork(res.settings); }).catch(() => {});
     fetchShellTheme().then((saved) => {
-      if (!saved) return;
+      if (!active || !saved || themeUserTouchedRef.current) return;
       setTheme(saved);
       writeSetting(THEME_KEY, saved);
       try { document.cookie = themeCookie(saved); } catch {}
     }).catch(() => {});
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
-    if (restartRequired) return;
-    const readiness = appMode?.mode === "local"
-      ? "local"
-      : appMode?.mode === "cloud" && cloudAuth !== null
-        ? cloudAuth.authenticated ? "cloud_authenticated" : "sign_in_required"
-        : null;
     const invoke = desktopInvoke();
-    if (!readiness || !invoke || publishedRuntimeReadiness.current === readiness) return;
+    if (!appMode || !invoke || publishedRuntimeReadiness.current) return;
     let active = true;
     let retry: number | undefined;
-    publishedRuntimeReadiness.current = readiness;
-    void invoke("agent_runtime_ready", { readiness }).catch(() => {
-      if (!active || publishedRuntimeReadiness.current !== readiness) return;
-      publishedRuntimeReadiness.current = null;
+    publishedRuntimeReadiness.current = true;
+    void invoke("agent_runtime_ready", { readiness: "local" }).catch(() => {
+      if (!active) return;
+      publishedRuntimeReadiness.current = false;
       retry = window.setTimeout(() => {
         if (active) setRuntimeReadinessAttempt((attempt) => attempt + 1);
       }, 500);
@@ -1963,81 +1020,20 @@ function App() {
       active = false;
       if (retry !== undefined) window.clearTimeout(retry);
     };
-  }, [appMode?.mode, cloudAuth?.authenticated, restartRequired, runtimeReadinessAttempt]);
+  }, [appMode, runtimeReadinessAttempt]);
 
   useEffect(() => {
-    if (appMode?.mode !== "cloud" || restartRequired) return;
-    let active = true;
-    const generation = authGeneration.current;
-    setSavedSessionPhase("restoring");
-    const restore = async () => {
-      try {
-        const state = await fetchCloudAuth();
-        if (cloudSessionContextReady(state)) {
-          if (active && generation === authGeneration.current) {
-            setCloudAuth(state);
-            setSavedSessionPhase("manual-signin");
-            setAuthErr(null);
-          }
-          return;
-        }
-      } catch {
-        // A saved session can still recover when the first status probe fails.
-      }
-      if (active && generation === authGeneration.current) await restoreSavedSession(true);
-    };
-    void restore();
-    return () => { active = false; };
-  }, [appMode?.mode, restartRequired]);
-
-  useEffect(() => {
-    if (
-      appMode?.mode !== "cloud" ||
-      restartRequired ||
-      !cloudAuth?.authenticated ||
-      !cloudAuth.expiresAt
-    ) return;
-    const delay = Math.max(1_000, cloudAuth.expiresAt - Date.now() - 60_000);
-    const timer = window.setTimeout(() => { void restoreSavedSession(false); }, delay);
-    return () => window.clearTimeout(timer);
-  }, [appMode?.mode, restartRequired, cloudAuth?.authenticated, cloudAuth?.expiresAt]);
-
-  useEffect(() => {
-    if (appMode?.mode !== "cloud" || restartRequired) return;
-    const retryWhenOnline = () => {
-      if (savedSessionPhase === "retryable-failure") void restoreSavedSession(true);
-      else if (scheduledRefreshPending) void restoreSavedSession(false);
-    };
-    window.addEventListener("online", retryWhenOnline);
-    return () => window.removeEventListener("online", retryWhenOnline);
-  }, [appMode?.mode, restartRequired, savedSessionPhase, scheduledRefreshPending]);
-
-  useEffect(() => {
-    if (!isCloudMode || !workspaceReady || restartRequired) return;
-    void loadTeam();
-  }, [isCloudMode, restartRequired, workspaceReady]);
-
-  useEffect(() => {
-    if (view !== "settings" || !isCloudMode || !workspaceReady || restartRequired) return;
-    void loadRemoteMcp();
-  }, [view, isCloudMode, restartRequired, workspaceReady]);
-
-  useEffect(() => {
-    if (!appMode || !workspaceReady || restartRequired) return;
+    if (!appMode) return;
     load();
     fetchHealth().then((health) => { setAppVersion(health.version); setLogDir(health.logDir); }).catch(() => {});
-    // The extension registry is local to this computer in both modes; Cloud
-    // profiles carry assignments and load the matching uploads at launch.
     fetchExtensions().then(setExtensions).catch(() => {});
-    if (appMode.mode === "local") {
-      fetchDiagnose().then(setDiag).catch(() => {});
-    }
-  }, [appMode?.mode, restartRequired, workspaceReady]);
+    fetchDiagnose().then(setDiag).catch(() => {});
+  }, [appMode]);
 
   useEffect(() => {
-    if (view !== "extensions" || !appMode || !workspaceReady || restartRequired) return;
+    if (view !== "extensions" || !appMode) return;
     void reloadGroupExtensionDefaults();
-  }, [view, appMode?.mode, restartRequired, workspaceReady]);
+  }, [view, appMode]);
 
   useEffect(() => {
     const editable = groupExtensionDefaults.filter((item) => item.permission === "edit");
@@ -2053,12 +1049,11 @@ function App() {
   }, [groupExtensionDefaults, groupDefaultName]);
 
   useEffect(() => {
-    if (!appMode || !workspaceReady || restartRequired) return;
-    const t = setInterval(pollRoster, REFRESH_MS);
-    return () => clearInterval(t);
-  }, [appMode?.mode, restartRequired, workspaceReady]);
+    if (!appMode) return;
+    const timer = setInterval(pollRoster, REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [appMode]);
 
-  // Both browsers delete saved site data when the profiles drive is almost full.
   useEffect(() => {
     let live = true;
     const check = () => void fetchDiskSpace().then((next) => { if (live) setDiskSpace(next); }).catch(() => {});
@@ -2067,8 +1062,6 @@ function App() {
     return () => { live = false; clearInterval(timer); };
   }, []);
 
-  // Browser runtime downloads: read once when the profile count changes (a new profile
-  // starts its download), then every second while one runs or a row is busy opening.
   const anyBusy = Object.values(busy).some(Boolean);
   useEffect(() => {
     let live = true;
@@ -2079,7 +1072,6 @@ function App() {
         setRuntimeDownloads(next);
         if (next.length > 0 || anyBusy) timer = window.setTimeout(poll, 1000);
       }).catch(() => {
-        // A missed check must not freeze the label while a row still opens.
         if (live && anyBusy) timer = window.setTimeout(poll, 1000);
       });
     };
@@ -2087,10 +1079,8 @@ function App() {
     return () => { live = false; window.clearTimeout(timer); };
   }, [anyBusy, profiles.length]);
 
-  // Live 2FA code in the Edit modal: fetch the current TOTP, count it down
-  // locally, and refetch when the window rolls over.
   useEffect(() => {
-    if (!editId || isCloudMode) { setEditTotp(null); return; }
+    if (!editId) { setEditTotp(null); return; }
     let alive = true;
     const tick = async () => {
       try {
@@ -2100,34 +1090,27 @@ function App() {
     };
     tick();
     const timer = setInterval(() => {
-      setEditTotp((t) => {
-        if (!t) return t;
-        if (t.secs <= 1) { tick(); return t; }
-        return { ...t, secs: t.secs - 1 };
+      setEditTotp((cur) => {
+        if (!cur) return cur;
+        if (cur.secs <= 1) { tick(); return cur; }
+        return { ...cur, secs: cur.secs - 1 };
       });
     }, 1000);
     return () => { alive = false; clearInterval(timer); };
-  }, [editId, isCloudMode]);
+  }, [editId]);
 
   const folders = useMemo<FolderInfo[]>(() => {
-    if (isCloudMode) return team?.folders.filter((folder) => !folder.archivedAt) ?? [];
     const metadata = new Map(localFolders.map((folder) => [folder.name, folder]));
     return [...new Set([...registeredGroups, ...profiles.map((profile) => profile.group).filter(Boolean)])]
       .map((name) => metadata.get(name) ?? { name });
-  }, [isCloudMode, team?.folders, localFolders, registeredGroups, profiles]);
+  }, [localFolders, registeredGroups, profiles]);
   const tree = useMemo(() => folderTree(folders), [folders]);
   const groups = useMemo(() => ["all", ...tree.map((folder) => folder.name)], [tree]);
   const selectedScope = useMemo(() => folderScope(folders, group), [folders, group]);
-  const sharedProfiles = useMemo(() => isCloudMode
-    ? profiles.filter((profile) => !folders.some((folder) => folder.name === profile.group)) : [], [isCloudMode, profiles, folders]);
   const breadcrumb = tree.find((folder) => folder.name === group);
-  const selectFolder = (name: string) => { setSharedOnly(false); setGroup(name); setView("profiles"); };
+  const selectFolder = (name: string) => { setGroup(name); setView("profiles"); };
   const folderLabel = (name: string) => folders.find((folder) => folder.name === name)?.label ?? name;
 
-  /**
-   * Every profile's visible "No.", resolved once against the unsorted roster so
-   * sorting or paging can never renumber a row underneath the operator.
-   */
   const numbering = useMemo(() => {
     const map = new Map<string, { value: string; custom: boolean }>();
     profiles.forEach((profile, index) => map.set(profile.id, displayNo(profile, index)));
@@ -2148,7 +1131,7 @@ function App() {
 
   const filtered = useMemo(() => {
     const matched = profiles.filter((p) => {
-      if (sharedOnly ? !sharedProfiles.includes(p) : group !== "all" && !selectedScope.has(p.group)) return false;
+      if (group !== "all" && !selectedScope.has(p.group)) return false;
       if (q) {
         const needle = q.toLowerCase();
         const no = numbering.get(p.id)?.value ?? "";
@@ -2161,8 +1144,6 @@ function App() {
       }
       return true;
     });
-    // Running profiles stay on top regardless of the chosen column: an open
-    // browser is the row an operator acts on next.
     return matched.sort((a, b) => {
       if (a.running !== b.running) return a.running ? -1 : 1;
       const left = sortField(a, sort.key);
@@ -2171,40 +1152,35 @@ function App() {
       if (left > right) return sort.dir;
       return a.id.localeCompare(b.id);
     });
-  }, [profiles, group, sharedOnly, sharedProfiles, selectedScope, q, sort, numbering]);
+  }, [profiles, group, selectedScope, q, sort, numbering]);
 
   const profilePageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const visibleProfilePage = Math.min(profilePage, profilePageCount - 1);
   const visibleProfiles = filtered.slice(visibleProfilePage * pageSize, (visibleProfilePage + 1) * pageSize);
-  useEffect(() => setProfilePage(0), [q, group, sharedOnly, pageSize]);
+  useEffect(() => setProfilePage(0), [q, group, pageSize]);
 
   const editSerial = editId ? profiles.find((profile) => profile.id === editId)?.serial ?? null : null;
   const editRunning = editId ? profiles.find((profile) => profile.id === editId)?.running === true : false;
   const createHasProxy = form.proxyMode === "local-clash"
     || (form.proxyMode === "node" && (
-      form.mihomo
-        ? !!form.host.trim()
-        : isMihomoType(form.proxyType)
-          ? !!form.uri.trim()
-          : !!(form.host.trim() || form.port.trim() || form.user.trim() || form.pass)
+      isMihomoType(form.proxyType)
+        ? !!form.uri.trim()
+        : !!(form.host.trim() || form.port.trim() || form.user.trim() || form.pass)
     ));
   const editHasProxy = editForm.proxyMode === "local-clash"
     || (editForm.proxyMode !== "direct" && !!(editForm.proxy ?? "").trim());
   const editPrimaryProxyChanged = (editForm.proxyMode ?? "direct") !== editInitialProxy.proxyMode
     || (editForm.proxy ?? "") !== editInitialProxy.proxy
-    || (editHasProxy && editForm.proxyMode === "node" && editForm.proxyType !== editInitialProxy.proxyType)
-    || editProxyMihomo !== null;
+    || (editHasProxy && editForm.proxyMode === "node" && editForm.proxyType !== editInitialProxy.proxyType);
   const editPreProxyChanged = (editForm.preProxyMode ?? "none") !== editInitialProxy.preProxyMode
     || (editForm.preProxy ?? "") !== editInitialProxy.preProxy
-    || (!!(editForm.preProxy ?? "").trim() && editForm.preProxyType !== editInitialProxy.preProxyType)
-    || editPreProxyMihomo !== null;
+    || (!!(editForm.preProxy ?? "").trim() && editForm.preProxyType !== editInitialProxy.preProxyType);
   const editProxyChanged = editPrimaryProxyChanged || editPreProxyChanged;
 
   const pastedRecordCount = bulkText.trim() ? countPastedRecords(bulkText) : null;
 
   const folderMenuRef = useDismiss<HTMLSpanElement>(folderMenu !== null, () => setFolderMenu(null));
   const colsRef = useDismiss<HTMLDivElement>(colsOpen, () => setColsOpen(false));
-  const nodesRef = useDismiss<HTMLDivElement>(nodesOpen, () => setNodesOpen(false));
   const exportRef = useDismiss<HTMLDivElement>(exportOpen, () => setExportOpen(false));
 
   const columnVisible = (key: ColumnKey) => !hiddenCols.has(key);
@@ -2218,6 +1194,7 @@ function App() {
     });
   const applyPageSize = (size: number) => { setPageSize(size); writeSetting(PAGE_SIZE_KEY, String(size)); };
   const chooseTheme = (choice: ThemeChoice) => {
+    themeUserTouchedRef.current = true;
     setTheme(choice);
     writeSetting(THEME_KEY, choice);
     try { document.cookie = themeCookie(choice); } catch {}
@@ -2232,7 +1209,7 @@ function App() {
     setSort((current) => (current.key === key ? { key, dir: current.dir === 1 ? -1 : 1 } : { key, dir: 1 }));
   const refreshRoster = async () => {
     setRefreshing(true);
-    try { await Promise.all([load(), isCloudMode ? loadTeam() : Promise.resolve()]); } finally { setRefreshing(false); }
+    try { await load(); } finally { setRefreshing(false); }
   };
   useEffect(() => {
     if (profilePage !== visibleProfilePage) setProfilePage(visibleProfilePage);
@@ -2240,12 +1217,7 @@ function App() {
 
   const runningCount = profiles.filter((p) => p.running).length;
   const selectedMobileCount = profiles.filter((p) => selected.has(p.id) && p.mobilePersona).length;
-  const existingGroups = groups.slice(1); // drop the "all" pseudo-group
-  const editableGroups = isCloudMode
-    ? existingGroups.filter((name) => team?.folders.some((folder) => folder.name === name && folder.permission === "edit" && !folder.archivedAt))
-    : existingGroups;
-  const selectedEditable = [...selected].every((id) => profiles.find((profile) => profile.id === id)?.permission === "edit");
-  // Bulk assignment offers the extensions of the browsers among the selected profiles.
+  const existingGroups = groups.slice(1);
   const selectedEngines = new Set([...selected].map((id) => profiles.find((profile) => profile.id === id)?.engine));
   const bulkExtensionChoices = extensions.filter((item) => selectedEngines.has(item.engine));
   const folderCounts = useMemo(() => {
@@ -2257,9 +1229,6 @@ function App() {
     return counts;
   }, [tree, profiles]);
   const countFor = (g: string) => folderCounts.get(g) ?? 0;
-  const canEditGroup = (name: string) => !isCloudMode ||
-    team?.folders.some((folder) => folder.name === name && folder.permission === "edit" && !folder.archivedAt) === true;
-  const selectedMovable = !isCloudMode || [...selected].every((id) => canEditGroup(profiles.find((profile) => profile.id === id)?.group ?? ""));
   const editableDefaultGroups = groupExtensionDefaults.filter((item) => item.permission === "edit");
   const installedExtensionIds = new Set(extensions.map((item) => item.id));
   const storedGroupDefaultExts = groupExtensionDefaults.find((item) => item.name === groupDefaultName)?.extensions ?? [];
@@ -2300,12 +1269,11 @@ function App() {
 
   const moveSelected = async () => {
     const ids = [...selected];
-    const group = newMode ? newGroup.trim() : moveTarget;
-    if (ids.length === 0 || !group) return;
+    const targetGroup = newMode ? newGroup.trim() : moveTarget;
+    if (ids.length === 0 || !targetGroup) return;
     setActionErr(null);
     try {
-      if (isCloudMode && newMode) await cloudWorkspaceAction("create-folder", { name: group });
-      const r = await moveProfiles(ids, group);
+      const r = await moveProfiles(ids, targetGroup);
       if (r.ok === false) {
         setActionErr(r.error || "move failed");
         return;
@@ -2323,16 +1291,12 @@ function App() {
   const deleteSelected = async () => {
     const ids = [...selected];
     if (ids.length === 0 || deleteInFlight.current) return;
-    if (!confirm(appMode?.legacyRemote
-      ? `Delete ${ids.length} profile(s)? This removes them from the roster (and any saved session). This can't be undone.`
-      : `Move all ${ids.length.toLocaleString()} selected profiles to Trash? This includes every selected page. You can restore them with their saved data.`)) return;
+    if (!confirm(`Move all ${ids.length.toLocaleString()} selected profiles to Trash? This includes every selected page. You can restore them with their saved data.`)) return;
     deleteInFlight.current = true;
     setDeleting(true);
     setActionErr(null);
-    const generation = authGeneration.current;
     try {
       const r = await deleteProfiles(ids);
-      if (generation !== authGeneration.current) return;
       if (r.ok === false) {
         setActionErr(r.error || "delete failed");
         return;
@@ -2343,29 +1307,25 @@ function App() {
       ].filter(Boolean);
       if (problems.length) setActionErr(`${problems.join("; ")}. These profiles remain selected.`);
       setSelected(new Set([...(r.locked ?? []), ...(r.failed ?? [])]));
-      flash(`${r.deleted.toLocaleString()} profiles ${appMode?.legacyRemote ? "deleted" : "moved to Trash"}`);
+      flash(`${r.deleted.toLocaleString()} profiles moved to Trash`);
       await load();
     } catch (e) {
-      if (generation === authGeneration.current) setActionErr(String(e));
+      setActionErr(String(e));
     } finally {
       deleteInFlight.current = false;
       setDeleting(false);
     }
   };
 
-  /** A Cloud close whose final capture failed gets a translated notice instead of the server's English one. */
-  const actionWarning = (r: any): string => r.captureFailed
-    ? t("Browser closed, but its latest session could not be read. Cloud keeps the last saved copy, and this device saves the newer session to Cloud the next time you open the profile here.")
-    : r.warning;
   const fingerprintPage = language.startsWith("ru") ? "ru" : language.startsWith("zh") ? "zh-cn" : "en";
   const act = async (id: string, fn: (id: string) => Promise<any>) => {
     setActionErr(null);
     setBusy((b) => ({ ...b, [id]: true }));
     try {
       const r = await fn(id);
-      await load(); // refresh first; load() no longer clears action errors
+      await load();
       if (r && r.ok === false) setActionErr(r.error || "action failed");
-      else if (r && r.warning) setActionErr(actionWarning(r));
+      else if (r && r.warning) setActionErr(r.warning);
     } catch (e) {
       await load().catch(() => {});
       setActionErr(String(e));
@@ -2374,29 +1334,12 @@ function App() {
     }
   };
 
-  /** While a profile opens, its Open button shows the browser download it waits for. */
   const openLabel = (profile: UiProfile) => {
     if (!busy[profile.id]) return t("Open");
     const waiting = profileDownloads(profile, runtimeDownloads);
     return waiting.length > 0
       ? t("Downloading browser… {percent}%", { percent: String(downloadPercent(waiting)) })
       : t("Opening…");
-  };
-
-  /**
-   * A session Cloud refused is kept encrypted here. Restoring writes it back as
-   * the profile's current session, replacing the logins Cloud holds now.
-   */
-  const restoreSession = (profile: UiProfile) => {
-    const savedAt = profile.parkedSession
-      ? new Date(profile.parkedSession.savedAt).toLocaleString()
-      : "";
-    if (!confirm(
-      `Restore the session saved on this device for ${profile.name} (${savedAt})?\n\n` +
-      "Its cookies and logins replace the ones Cloud has for this profile. " +
-      "Everything else keeps its current Cloud values.",
-    )) return;
-    void act(profile.id, restoreParkedSession);
   };
 
   const openCookie = (targets: UiProfile[]) => {
@@ -2415,9 +1358,9 @@ function App() {
     setPendingView({ profile, cookies: null, error: null, busy: false });
     try {
       const result = await fetchPendingCookies(profile.id);
-      setPendingView((view) => view && { ...view, cookies: result.cookies ?? [], error: result.ok ? null : result.error ?? t("Cookies could not be loaded.") });
+      setPendingView((cur) => cur && { ...cur, cookies: result.cookies ?? [], error: result.ok ? null : result.error ?? t("Cookies could not be loaded.") });
     } catch (error) {
-      setPendingView((view) => view && { ...view, cookies: [], error: error instanceof Error ? error.message : t("Cookies could not be loaded.") });
+      setPendingView((cur) => cur && { ...cur, cookies: [], error: error instanceof Error ? error.message : t("Cookies could not be loaded.") });
     }
   };
   const removePendingCookies = async () => {
@@ -2430,7 +1373,7 @@ function App() {
       await load().catch(() => {});
       flash(t("Pending cookies removed."));
     } catch (error) {
-      setPendingView((view) => view && { ...view, busy: false, error: error instanceof Error ? error.message : t("Cookies could not be removed.") });
+      setPendingView((cur) => cur && { ...cur, busy: false, error: error instanceof Error ? error.message : t("Cookies could not be removed.") });
     }
   };
   const setCookieField = (key: keyof typeof BLANK_COOKIE_FORM, value: string) =>
@@ -2462,7 +1405,6 @@ function App() {
     }
   };
 
-
   const doUpload = async (files: FileList | File[]) => {
     setActionErr(null);
     try {
@@ -2473,18 +1415,16 @@ function App() {
       if (r.ok) {
         const issues = r.errors?.length ? ` Reported ${r.errors.length} invalid record(s); invalid proxies were quarantined for repair.` : "";
         alert(`Imported ${r.profiles} profile(s) from ${r.files} file(s).${issues}`);
-      }
-      else setActionErr(r.error || "import failed");
+      } else setActionErr(r.error || "import failed");
     } catch (e) {
       setActionErr(String(e));
     }
   };
 
-  // ---- Bulk add accounts from provider export files or AdsPower text ----
   const openBulk = () => {
     setBulkFiles([]);
     setBulkText("");
-    setBulkGroup(group !== "all" && (!isCloudMode || editableGroups.includes(group)) ? group : "");
+    setBulkGroup(group !== "all" ? group : "");
     setBulkPlatform("");
     setBulkErr(null);
     setBulkSource("file");
@@ -2497,7 +1437,7 @@ function App() {
     setBulkErr(null);
   };
   const submitBulk = async () => {
-    if ((!bulkFiles.length && !bulkText.trim()) || (isCloudMode && !bulkGroup.trim())) return;
+    if (!bulkFiles.length && !bulkText.trim()) return;
     setBulkBusy(true);
     setBulkErr(null);
     try {
@@ -2510,8 +1450,7 @@ function App() {
         await load();
         const issues = r.errors?.length ? ` Reported ${r.errors.length} invalid record(s); invalid proxies were quarantined for repair.` : "";
         alert(`Imported ${r.profiles} profile(s) from ${r.files} file(s).${issues}`);
-      }
-      else setBulkErr(r.error || "import failed");
+      } else setBulkErr(r.error || "import failed");
     } catch (e) {
       setBulkErr(String(e));
     } finally {
@@ -2524,44 +1463,25 @@ function App() {
     setCreateProxyCheck(EMPTY_PROXY_CHECK);
   };
   const setF = (k: keyof typeof BLANK_FORM, v: string) => {
-    if (k === "proxyType" || k === "host" || k === "port" || k === "user" || k === "pass") {
+    if (k === "proxyType" || k === "host" || k === "port" || k === "user" || k === "pass" || k === "uri" || k === "preProxy" || k === "preProxyType" || k === "proxyMode" || k === "preProxyMode") {
       resetCreateProxyCheck();
-      createPrimaryRevealSeqRef.current++;
-    } else if (k === "uri" || k === "preProxy" || k === "preProxyType" || k === "proxyMode" || k === "preProxyMode") {
-      resetCreateProxyCheck();
-      if (k === "uri" || k === "proxyMode") createPrimaryRevealSeqRef.current++;
-      if (k === "preProxy" || k === "preProxyType" || k === "preProxyMode" || k === "proxyMode") createPreRevealSeqRef.current++;
     }
     setForm((f) => {
       if (k === "proxyType") {
-        // Switching protocol clears stale URI / host / native mihomo fields (P1-2 & P2-3 fix).
         const nextIsMihomo = isMihomoType(v);
         const prevIsMihomo = isMihomoType(f.proxyType);
         return {
           ...f,
           proxyType: v,
-          mihomo: undefined,
           proxyLabel: "",
           ...(nextIsMihomo || prevIsMihomo ? { uri: "", host: "", port: "", user: "", pass: "" } : {}),
         };
       }
-      if (k === "host" || k === "port") {
-        // Preserve native mihomo config (e.g. TUIC v4 / Snell) when editing host/port without silently falling back on invalid/empty port (P2-3 / P2-5 fix).
-        if (f.mihomo) {
-          const parsedPort = v.trim() !== "" && /^\d+$/.test(v.trim()) ? Number(v.trim()) : v;
-          const nextMihomo = {
-            ...f.mihomo,
-            ...(k === "host" ? { server: v } : { port: parsedPort }),
-          };
-          return { ...f, [k]: v, uri: "", mihomo: nextMihomo };
-        }
-        return { ...f, [k]: v, uri: "", mihomo: undefined };
-      }
-      if (k === "user" || k === "pass") {
-        return { ...f, [k]: v, uri: "", mihomo: undefined };
+      if (k === "host" || k === "port" || k === "user" || k === "pass") {
+        return { ...f, [k]: v, uri: "" };
       }
       if (k === "uri") {
-        return { ...f, uri: v, mihomo: undefined, proxyLabel: "" };
+        return { ...f, uri: v, proxyLabel: "" };
       }
       if (k === "preProxy") {
         const trimmed = v.trim();
@@ -2569,38 +1489,21 @@ function App() {
         const nextPreType = schemeMatch
           ? schemeMatch[1]!.toLowerCase()
           : (isMihomoType(f.preProxyType) ? "http" : f.preProxyType);
-        return { ...f, preProxy: v, preProxyType: nextPreType, preProxyMihomo: undefined };
-      }
-      if (k === "preProxyType") {
-        return { ...f, preProxyType: v, preProxyMihomo: undefined };
+        return { ...f, preProxy: v, preProxyType: nextPreType };
       }
       return { ...f, [k]: v };
     });
   };
-  const loadPoolNodesForPicker = () => {
-    if (appMode?.legacyRemote || isCloudMode) {
-      setPoolPickerNodes([]);
-      return;
-    }
-    fetchProxyPool().then((state) => setPoolPickerNodes(state.nodes)).catch(() => {});
-    fetchLocalNetwork().then((res) => setLocalNetwork(res.settings)).catch(() => {});
-  };
-  const sortedPickerNodes = useMemo(
-    () => sortNodesForPicker(
-      isCloudMode
-        ? poolPickerNodes.filter((n) => !(isMihomoType(n.type) && !isMihomoUriType(n.type)))
-        : poolPickerNodes,
-    ),
-    [poolPickerNodes, isCloudMode],
-  );
-  // Open prefilled with the folder you're browsing; close always resets so a
-  // cancelled draft never leaks into the next open.
+
   const openCreate = () => {
-    createPrimaryRevealSeqRef.current++;
-    createPreRevealSeqRef.current++;
     resetCreateProxyCheck();
-    loadPoolNodesForPicker();
-    setForm({ ...BLANK_FORM, engine: appMode?.defaultEngine ?? "chromium", chromiumRuntime: appMode?.defaultChromiumRuntime ?? "", group: group !== "all" && (!isCloudMode || editableGroups.includes(group)) ? group : "" });
+    fetchLocalNetwork().then((res) => setLocalNetwork(res.settings)).catch(() => {});
+    setForm({
+      ...BLANK_FORM,
+      engine: appMode?.defaultEngine ?? "chromium",
+      chromiumRuntime: appMode?.defaultChromiumRuntime ?? "",
+      group: group !== "all" ? group : "",
+    });
     setProxyPaste("");
     setProxyPasteOk(null);
     setCreateErr(null);
@@ -2610,40 +1513,29 @@ function App() {
   const closeCreate = () => {
     resetCreateProxyCheck();
     setShowCreate(false);
-    createPrimaryRevealSeqRef.current++;
-    createPreRevealSeqRef.current++;
     setForm(BLANK_FORM);
     setProxyPaste("");
     setProxyPasteOk(null);
     setCreateErr(null);
   };
-  const applyProxyPaste = (
-    raw: string,
-    overrideType?: string,
-    mihomo?: Record<string, unknown>,
-    label?: string,
-    fromPoolPicker = false,
-  ) => {
+  const applyProxyPaste = (raw: string) => {
     try {
-      if (!fromPoolPicker) createPrimaryRevealSeqRef.current++;
-      const effectiveType = overrideType ?? form.proxyType;
-      const fallbackType = effectiveType === "https" ? "https" : effectiveType === "socks5" ? "socks5" : "http";
+      const fallbackType = form.proxyType === "https" ? "https" : form.proxyType === "socks5" ? "socks5" : "http";
       const parsed = parsePastedProxy(raw, fallbackType);
       resetCreateProxyCheck();
       setForm((current) => ({
         ...current,
         proxyMode: "node",
-        proxyType: mihomo && overrideType ? overrideType : parsed.type,
+        proxyType: parsed.type,
         host: parsed.host,
         port: parsed.port,
         user: parsed.user,
         pass: parsed.pass,
         uri: parsed.uri ?? "",
-        proxyLabel: label ?? parsed.label ?? "",
-        mihomo,
+        proxyLabel: parsed.label ?? "",
       }));
       setProxyPaste("");
-      setProxyPasteOk(`✓ ${(mihomo && overrideType ? overrideType : parsed.type).toUpperCase()} proxy fields filled`);
+      setProxyPasteOk(`✓ ${parsed.type.toUpperCase()} proxy fields filled`);
       setCreateErr(null);
     } catch (error) {
       setProxyPasteOk(null);
@@ -2652,43 +1544,14 @@ function App() {
   };
   const buildCreateProxyPayload = (): ProxyCheckInput | null => {
     if (form.proxyMode === "direct") return null;
-    if (form.proxyMode === "local-clash") {
-      if (isCloudMode) throw new Error("Local Clash proxy is only available in Local mode");
-      return { mode: "local-clash" };
-    }
+    if (form.proxyMode === "local-clash") return { mode: "local-clash" };
     const preRaw = form.preProxy.trim();
     const preFallback = form.preProxyType === "https" ? "https" : form.preProxyType === "socks5" ? "socks5" : "http";
-    const preProxy: ProxyCheckInput | null = isCloudMode
-      ? null
-      : form.preProxyMode === "local-clash"
+    const preProxy: ProxyCheckInput | null = form.preProxyMode === "local-clash"
       ? { mode: "local-clash" }
-      : form.preProxyMode === "node" && form.preProxyMihomo
-        ? ({
-            type: form.preProxyMihomo.type,
-            host: form.preProxyMihomo.host,
-            port: form.preProxyMihomo.port,
-            user: "",
-            pass: "",
-            ...(form.preProxyMihomo.uri ? { uri: form.preProxyMihomo.uri } : {}),
-            ...(form.preProxyMihomo.label ? { label: form.preProxyMihomo.label } : {}),
-            mihomo: form.preProxyMihomo.mihomo,
-          } as ProxyCheckInput)
-        : form.preProxyMode === "node" && preRaw
-          ? parsePastedProxy(preRaw, preFallback)
-          : null;
-    if (form.mihomo && form.host.trim()) {
-      return {
-        type: form.proxyType,
-        host: form.host,
-        port: form.port,
-        user: form.user,
-        pass: form.pass,
-        ...(form.uri.trim() ? { uri: form.uri.trim() } : {}),
-        ...(form.proxyLabel.trim() ? { label: form.proxyLabel.trim() } : {}),
-        mihomo: form.mihomo,
-        ...(preProxy ? { preProxy } : {}),
-      } as ProxyCheckInput;
-    }
+      : form.preProxyMode === "node" && preRaw
+        ? parsePastedProxy(preRaw, preFallback)
+        : null;
     if (isMihomoType(form.proxyType)) {
       const uri = form.uri.trim();
       if (!uri) return null;
@@ -2737,12 +1600,6 @@ function App() {
     setCreating(true);
     setCreateErr(null);
     try {
-      // Native URI-less protocols (snell, ssr, hysteria, ssh, mieru) require selecting from Node Pool rather than silently creating a direct profile (P2-5 / R8 P2-6 fix).
-      if (form.proxyMode === "node" && isMihomoType(form.proxyType) && !isMihomoUriType(form.proxyType) && !form.mihomo) {
-        setCreateErr(t("{type} requires selecting a saved node from the Node Pool or importing Clash YAML first.", { type: form.proxyType }));
-        return;
-      }
-      // Reject partial host/port/credential input (e.g. cleared Host with non-empty Port/User/Pass) instead of silently creating a direct profile (P3-3 / R8 P2-6 / P3-5 fix).
       if (form.proxyMode === "node" && !form.uri.trim() && !form.host.trim() && (form.port.trim() || form.user.trim() || form.pass)) {
         setCreateErr(t("Proxy host is required"));
         return;
@@ -2751,12 +1608,12 @@ function App() {
       const r = await createProfile({
         name: form.name,
         engine: form.engine,
-        ...(form.engine === "chromium" && !appMode?.legacyRemote ? { chromiumRuntime: form.chromiumRuntime || "cloakbrowser" } : {}),
+        ...(form.engine === "chromium" ? { chromiumRuntime: form.chromiumRuntime || "cloakbrowser" } : {}),
         group: form.group,
         platform: form.platform,
         screen: form.screen,
         ...(form.platformOs ? { platformOs: form.platformOs } : {}),
-        ...(isCloudMode ? {} : { customNo: form.customNo }),
+        customNo: form.customNo,
         username: form.username,
         password: form.password,
         email: form.email,
@@ -2768,7 +1625,7 @@ function App() {
         closeCreate();
         await load();
       } else {
-        setCreateErr(r.error || "create failed"); // shown inside the modal
+        setCreateErr(r.error || "create failed");
       }
     } catch (e) {
       setCreateErr(String(e));
@@ -2777,38 +1634,21 @@ function App() {
     }
   };
 
-  // ---- Edit one profile (full detail) ----
+  // ---- Edit one profile ----
   const resetEditProxyCheck = () => {
     editProxyCheckGeneration.current++;
     setEditProxyCheck(EMPTY_PROXY_CHECK);
   };
   const setEF = (k: string, v: string) => {
-    if (k === "proxy" || k === "proxyType") {
+    if (k === "proxy" || k === "proxyType" || k === "preProxy" || k === "preProxyType" || k === "proxyMode" || k === "preProxyMode") {
       resetEditProxyCheck();
       setTimezoneBusy(false);
-      editPrimaryRevealSeqRef.current++;
-      setEditProxyMihomo(null);
-    } else if (k === "preProxy" || k === "preProxyType" || k === "proxyMode" || k === "preProxyMode") {
-      resetEditProxyCheck();
-      setTimezoneBusy(false);
-      if (k === "preProxy" || k === "preProxyType") {
-        editPreRevealSeqRef.current++;
-        setEditPreProxyMihomo(null);
-      }
-      if (k === "proxyMode") {
-        editPrimaryRevealSeqRef.current++;
-        editPreRevealSeqRef.current++;
-      }
-      if (k === "preProxyMode") {
-        editPreRevealSeqRef.current++;
-      }
     }
     setEditForm((f) => {
       if (k === "proxyType" && f.proxyType !== v && (isMihomoType(v) || isMihomoType(f.proxyType ?? ""))) {
         return { ...f, proxyType: v, proxy: "" };
       }
       if (k === "preProxy") {
-        // When manually replacing a Mihomo preProxy with a plain host:port[:u:p] string, reset stale Mihomo preProxyType back to "http" (P1-6 fix).
         const trimmed = v.trim();
         const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\//i);
         const currentPreType = f.preProxyType ?? "http";
@@ -2820,25 +1660,17 @@ function App() {
       return { ...f, [k]: v };
     });
   };
-  // The dialog opens on the click; the detail fetch fills it in when it lands.
-  // The ref discards a stale response if the operator has moved on meanwhile.
   const openEdit = (id: string) => {
-    editPrimaryRevealSeqRef.current++;
-    editPreRevealSeqRef.current++;
     resetEditProxyCheck();
-    loadPoolNodesForPicker();
+    fetchLocalNetwork().then((res) => setLocalNetwork(res.settings)).catch(() => {});
     setActionErr(null);
     editFetchId.current = id;
     setEditId(id);
     setEditForm({});
-    setEditProxyMihomo(null);
-    setEditPreProxyMihomo(null);
     setEditInitialFingerprint({});
     setEditExts([]);
     setEditInitialExts([]);
     setEditMobile(null);
-    setEditExpectedVersion(null);
-    setEditLive(false);
     setEditEngine(null);
     setEditChromiumRuntime("");
     setEditHardware(undefined);
@@ -2868,8 +1700,6 @@ function App() {
           cores: p.cores ?? "",
           fingerprintSeed: p.fingerprintSeed ?? "",
         });
-        setEditProxyMihomo(null);
-        setEditPreProxyMihomo(null);
         setEditInitialProxy({
           proxyMode: resolvedProxyMode,
           proxy: p.proxy,
@@ -2888,8 +1718,6 @@ function App() {
         setEditExts(p.extensions ?? []);
         setEditInitialExts(p.extensions ?? []);
         setEditMobile(p.desktopConversion ?? null);
-        setEditExpectedVersion(p.expectedVersion ?? null);
-        setEditLive(p.liveEdit === true);
       } catch (e) {
         if (editFetchId.current === id) setEditErr(String(e));
       } finally {
@@ -2898,15 +1726,9 @@ function App() {
     })();
   };
   const closeEdit = () => {
-    editPrimaryRevealSeqRef.current++;
-    editPreRevealSeqRef.current++;
     resetEditProxyCheck();
     editFetchId.current = null;
-    setEditProxyMihomo(null);
-    setEditPreProxyMihomo(null);
     setEditId(null);
-    setEditExpectedVersion(null);
-    setEditLive(false);
     setEditEngine(null);
     setEditChromiumRuntime("");
     setEditHardware(undefined);
@@ -2925,55 +1747,18 @@ function App() {
     if (mode === "direct") return;
     setEditProxyCheck({ checking: true, result: null, error: null });
 
-    const primaryChanged = (editForm.proxyMode ?? "direct") !== editInitialProxy.proxyMode
-      || (editForm.proxy ?? "") !== editInitialProxy.proxy
-      || (editHasProxy && editForm.proxyMode === "node" && editForm.proxyType !== editInitialProxy.proxyType)
-      || editProxyMihomo !== null;
-    const preChanged = (editForm.preProxyMode ?? "none") !== editInitialProxy.preProxyMode
-      || (editForm.preProxy ?? "") !== editInitialProxy.preProxy
-      || (!!(editForm.preProxy ?? "").trim() && editForm.preProxyType !== editInitialProxy.preProxyType)
-      || editPreProxyMihomo !== null;
-
-    // When either hop is unmodified on a saved profile, check server-side via /profiles/:id/check-proxy
-    // so saved URI-less native Mihomo configs are never downgraded or lost (P1-7 / P2-5 / P2-8 fix).
-    if (editId && (!primaryChanged || !preChanged)) {
+    if (editId && (!editPrimaryProxyChanged || !editPreProxyChanged)) {
       const overrides: Record<string, unknown> = {};
-      if (primaryChanged) {
+      if (editPrimaryProxyChanged) {
         overrides.proxyMode = mode;
         overrides.proxyType = editForm.proxyType ?? "http";
-        if (mode === "node") {
-          overrides.proxy = editProxyMihomo
-            ? {
-                type: editProxyMihomo.type,
-                host: editProxyMihomo.host,
-                port: editProxyMihomo.port,
-                user: "",
-                pass: "",
-                ...(editProxyMihomo.uri ? { uri: editProxyMihomo.uri } : {}),
-                ...(editProxyMihomo.label ? { label: editProxyMihomo.label } : {}),
-                mihomo: editProxyMihomo.mihomo,
-              }
-            : (editForm.proxy ?? "");
-        }
+        if (mode === "node") overrides.proxy = editForm.proxy ?? "";
       }
-      if (preChanged && !isCloudMode) {
+      if (editPreProxyChanged) {
         const preMode = editForm.preProxyMode ?? "none";
         overrides.preProxyMode = preMode;
         overrides.preProxyType = editForm.preProxyType ?? "http";
-        if (preMode === "node") {
-          overrides.preProxy = editPreProxyMihomo
-            ? {
-                type: editPreProxyMihomo.type,
-                host: editPreProxyMihomo.host,
-                port: editPreProxyMihomo.port,
-                user: "",
-                pass: "",
-                ...(editPreProxyMihomo.uri ? { uri: editPreProxyMihomo.uri } : {}),
-                ...(editPreProxyMihomo.label ? { label: editPreProxyMihomo.label } : {}),
-                mihomo: editPreProxyMihomo.mihomo,
-              }
-            : (editForm.preProxy ?? "");
-        }
+        if (preMode === "node") overrides.preProxy = editForm.preProxy ?? "";
       }
       try {
         const result = await checkSavedProfileProxy(editId, overrides);
@@ -2991,6 +1776,7 @@ function App() {
       }
       return;
     }
+
     const value = editForm.proxy ?? "";
     const preMode = editForm.preProxyMode ?? "none";
     const preValue = (editForm.preProxy ?? "").trim();
@@ -2999,42 +1785,20 @@ function App() {
       if (mode === "local-clash") {
         proxy = { mode: "local-clash" };
       } else {
-        if (!editProxyMihomo && isMihomoType(editForm.proxyType ?? "") && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value.trim())) {
+        if (isMihomoType(editForm.proxyType ?? "") && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value.trim())) {
           throw new Error("invalid");
         }
         const defaultType = editForm.proxyType === "https" ? "https" : editForm.proxyType === "socks5" ? "socks5" : "http";
-        const primary: ProxyCheckInput = editProxyMihomo
-          ? ({
-              type: editProxyMihomo.type,
-              host: editProxyMihomo.host,
-              port: editProxyMihomo.port,
-              user: "",
-              pass: "",
-              ...(editProxyMihomo.uri ? { uri: editProxyMihomo.uri } : {}),
-              ...(editProxyMihomo.label ? { label: editProxyMihomo.label } : {}),
-              mihomo: editProxyMihomo.mihomo,
-            } as ProxyCheckInput)
-          : parsePastedProxy(value, defaultType);
-        if (preMode === "node" && preValue && !editPreProxyMihomo && isMihomoType(editForm.preProxyType ?? "") && !/^[a-z][a-z0-9+.-]*:\/\//i.test(preValue)) {
+        const primary = parsePastedProxy(value, defaultType);
+        if (preMode === "node" && preValue && isMihomoType(editForm.preProxyType ?? "") && !/^[a-z][a-z0-9+.-]*:\/\//i.test(preValue)) {
           throw new Error("invalid");
         }
         const preDefaultType = editForm.preProxyType === "https" ? "https" : editForm.preProxyType === "socks5" ? "socks5" : "http";
         const preProxy: ProxyCheckInput | null = preMode === "local-clash"
           ? { mode: "local-clash" }
-          : preMode === "node" && editPreProxyMihomo
-            ? ({
-                type: editPreProxyMihomo.type,
-                host: editPreProxyMihomo.host,
-                port: editPreProxyMihomo.port,
-                user: "",
-                pass: "",
-                ...(editPreProxyMihomo.uri ? { uri: editPreProxyMihomo.uri } : {}),
-                ...(editPreProxyMihomo.label ? { label: editPreProxyMihomo.label } : {}),
-                mihomo: editPreProxyMihomo.mihomo,
-              } as ProxyCheckInput)
-            : preMode === "node" && preValue
-              ? parsePastedProxy(preValue, preDefaultType)
-              : null;
+          : preMode === "node" && preValue
+            ? parsePastedProxy(preValue, preDefaultType)
+            : null;
         proxy = { ...primary, ...(preProxy ? { preProxy } : {}) };
       }
     } catch {
@@ -3059,7 +1823,7 @@ function App() {
     }
   };
   const refreshEditedTimezone = async () => {
-    if (!editId || editProxyChanged || timezoneBusy || editSaving || editForm.proxyError || editLive || !confirm(t(FINGERPRINT_EDIT_WARNING))) return;
+    if (!editId || editProxyChanged || timezoneBusy || editSaving || editForm.proxyError || !confirm(t(FINGERPRINT_EDIT_WARNING))) return;
     const id = editId;
     const generation = editProxyCheckGeneration.current;
     setTimezoneBusy(true);
@@ -3067,7 +1831,7 @@ function App() {
     try {
       const { timezone, locale } = await refreshProfileTimezone(id);
       if (editFetchId.current !== id || generation !== editProxyCheckGeneration.current) return;
-      setEditForm((form) => ({ ...form, timezone, locale }));
+      setEditForm((cur) => ({ ...cur, timezone, locale }));
       setEditInitialFingerprint((initial) => ({ ...initial, timezone }));
       await load();
     } catch (error) {
@@ -3101,73 +1865,18 @@ function App() {
       || (editInitialProxy.preProxyMode === "node" && nextPreProxyMode === "local-clash")
     );
     if ((removesSavedProxy || removesSavedPreProxy) && !confirm(t("This will remove the saved proxy configuration from this profile. Continue?"))) return;
-    // Native URI-less protocols (snell, ssr, hysteria, ssh, mieru) require selecting from Node Pool rather than hitting HTTP 500 on save (R13 P2-9 / R14 P2-6 fix: gate primary & pre-proxy independently).
-    if (
-      editPrimaryProxyChanged
-      && nextProxyMode === "node"
-      && isMihomoType(editForm.proxyType ?? "")
-      && !isMihomoUriType(editForm.proxyType ?? "")
-      && !editProxyMihomo
-    ) {
-      setEditErr(t("{type} requires selecting a saved node from the Node Pool or importing Clash YAML first.", { type: editForm.proxyType ?? "" }));
-      return;
-    }
-    if (
-      editPreProxyChanged
-      && !isCloudMode
-      && nextProxyMode === "node"
-      && nextPreProxyMode === "node"
-      && isMihomoType(editForm.preProxyType ?? "")
-      && !isMihomoUriType(editForm.preProxyType ?? "")
-      && !editPreProxyMihomo
-    ) {
-      setEditErr(t("{type} requires selecting a saved node from the Node Pool or importing Clash YAML first.", { type: editForm.preProxyType ?? "" }));
-      return;
-    }
     setEditSaving(true);
     setEditErr(null);
     try {
-      if (isCloudMode && !editLive && editExpectedVersion === null) throw new Error("Cloud profile version is missing; close and reopen Edit");
       const proxyPayloadFields = editProxyChanged
-        ? (isCloudMode
-            ? {
-                proxy: editForm.proxyMode === "node" ? (editForm.proxy ?? "") : "",
-                proxyType: editForm.proxyType ?? "http",
-              }
-            : {
-                proxyMode: editForm.proxyMode ?? "direct",
-                proxy: editForm.proxyMode === "node"
-                  ? (editProxyMihomo
-                      ? {
-                          type: editProxyMihomo.type,
-                          host: editProxyMihomo.host,
-                          port: editProxyMihomo.port,
-                          user: "",
-                          pass: "",
-                          ...(editProxyMihomo.uri ? { uri: editProxyMihomo.uri } : {}),
-                          ...(editProxyMihomo.label ? { label: editProxyMihomo.label } : {}),
-                          mihomo: editProxyMihomo.mihomo,
-                        }
-                      : (editForm.proxy ?? ""))
-                  : "",
-                proxyType: editForm.proxyType ?? "http",
-                preProxyMode: editForm.proxyMode === "node" ? (editForm.preProxyMode ?? "none") : "none",
-                preProxy: editForm.proxyMode === "node" && editForm.preProxyMode === "node"
-                  ? (editPreProxyMihomo
-                      ? {
-                          type: editPreProxyMihomo.type,
-                          host: editPreProxyMihomo.host,
-                          port: editPreProxyMihomo.port,
-                          user: "",
-                          pass: "",
-                          ...(editPreProxyMihomo.uri ? { uri: editPreProxyMihomo.uri } : {}),
-                          ...(editPreProxyMihomo.label ? { label: editPreProxyMihomo.label } : {}),
-                          mihomo: editPreProxyMihomo.mihomo,
-                        }
-                      : (editForm.preProxy ?? ""))
-                  : "",
-                preProxyType: editForm.preProxyType ?? "http",
-              })
+        ? {
+            proxyMode: editForm.proxyMode ?? "direct",
+            proxy: editForm.proxyMode === "node" ? (editForm.proxy ?? "") : "",
+            proxyType: editForm.proxyType ?? "http",
+            preProxyMode: editForm.proxyMode === "node" ? (editForm.preProxyMode ?? "none") : "none",
+            preProxy: editForm.proxyMode === "node" && editForm.preProxyMode === "node" ? (editForm.preProxy ?? "") : "",
+            preProxyType: editForm.preProxyType ?? "http",
+          }
         : {};
       const r = await updateProfile(editId, {
         name: editForm.name ?? "", group: editForm.group ?? "", platform: editForm.platform ?? "",
@@ -3175,18 +1884,13 @@ function App() {
         username: editForm.username ?? "", password: editForm.password ?? "",
         email: editForm.email ?? "", emailPassword: editForm.emailPassword ?? "", twofa: editForm.twofa ?? "",
         tags: editForm.tags ?? "", ...fingerprintEdits,
-        ...(!isCloudMode ? { customNo: editForm.customNo ?? "" } : {}),
+        customNo: editForm.customNo ?? "",
         ...(!sameExtensionSelection(editExts, editInitialExts) ? { extensions: editExts } : {}),
-      }, isCloudMode && !editLive ? editExpectedVersion ?? undefined : undefined);
+      });
       if (r.ok) {
         closeEdit();
         await load();
         if (r.restartRequired) flash(t("Saved. The open browser keeps its current proxy and fingerprint until it restarts."));
-      }
-      else if (r.status === 409) {
-        const message = r.error || "Cloud profile changed; reopen Edit before saving";
-        closeEdit();
-        setActionErr(message);
       } else setEditErr(r.error || "save failed");
     } catch (e) {
       setEditErr(String(e));
@@ -3218,7 +1922,7 @@ function App() {
     }
   };
 
-  // ---- Extensions manager (Store URL / upload / delete) ----
+  // ---- Extensions manager ----
   const reloadExtensions = async () => { try { setExtensions(await fetchExtensions()); } catch {} };
   const toggleGroupDefaultExt = (id: string) =>
     setGroupDefaultExts((ids) => (ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id]));
@@ -3276,10 +1980,7 @@ function App() {
     }
   };
   const doRemoveExtension = async (id: string, name: string) => {
-    const message = isCloudMode
-      ? `Remove extension "${name}" from this device? Cloud assignments remain and will show as not installed here.`
-      : `Remove extension "${name}"? It will be unassigned from all profiles.`;
-    if (!confirm(message)) return;
+    if (!confirm(`Remove extension "${name}"? It will be unassigned from all profiles.`)) return;
     setExtErr(null);
     try {
       const r = await removeExtension(id);
@@ -3307,7 +2008,7 @@ function App() {
     }
   };
 
-  // ---- 2FA quick-copy (row authenticator button) ----
+  // ---- 2FA quick-copy ----
   const copy2fa = async (id: string) => {
     setActionErr(null);
     try {
@@ -3321,7 +2022,7 @@ function App() {
     }
   };
 
-  // ---- Bulk open / close (bounded concurrency) ----
+  // ---- Bulk open / close ----
   const bulkRun = async (op: (id: string) => Promise<any>, pick: (p: UiProfile) => boolean) => {
     const ids = [...selected].filter((id) => { const p = profiles.find((x) => x.id === id); return p && pick(p); });
     if (!ids.length) return;
@@ -3332,7 +2033,7 @@ function App() {
       try {
         const r = await op(id);
         if (r?.ok === false) issues.push(`${id}: ${r.error || "action failed"}`);
-        else if (r?.warning) issues.push(`${id}: ${actionWarning(r)}`);
+        else if (r?.warning) issues.push(`${id}: ${r.warning}`);
       } catch (error) {
         issues.push(`${id}: ${String(error)}`);
       }
@@ -3341,7 +2042,7 @@ function App() {
     setBusy((b) => { const n = { ...b }; ids.forEach((id) => delete n[id]); return n; });
     if (issues.length > 0) setActionErr(issues.join("; "));
   };
-  const openSelected = () => bulkRun(openCountedProfile, (p) => !p.running && !p.mobilePersona);
+  const openSelected = () => bulkRun(openProfile, (p) => !p.running && !p.mobilePersona);
   const closeSelected = () => bulkRun(closeProfile, (p) => p.running);
   const convertSelectedMobile = async () => {
     const ids = [...selected].filter((id) => profiles.find((p) => p.id === id)?.mobilePersona);
@@ -3367,7 +2068,7 @@ function App() {
     else flash(`Converted ${ids.length} mobile persona(s) to stable desktop personas`);
   };
 
-  // ---- Export selected → file ----
+  // ---- Export selected ----
   const exportSelected = async (format: ExportFormat) => {
     setExportOpen(false);
     if (!selected.size || exportProgress) return;
@@ -3384,10 +2085,9 @@ function App() {
     }
   };
 
-  // ---- Transient success banner ----
   const flash = (m: string) => { setNotice(m); setTimeout(() => setNotice((cur) => (cur === m ? null : cur)), 3500); };
 
-  // ---- File-based bulk update (export → edit → re-upload, matched by id) ----
+  // ---- File-based bulk update ----
   const openUpdate = () => { setShowUpdate(true); setUpdateFile(null); setUpdateErr(null); setUpdateResult(null); };
   const submitUpdate = async () => {
     if (!updateFile) return;
@@ -3412,7 +2112,7 @@ function App() {
     }
   };
 
-  // ---- Group create / rename / delete ----
+  // ---- Group create / rename / move / delete ----
   const createSidebarGroup = async () => {
     const name = sidebarGroupName.trim();
     if (!name) return;
@@ -3422,14 +2122,12 @@ function App() {
     }
     setActionErr(null);
     try {
-      const result = isCloudMode
-        ? await cloudWorkspaceAction("create-folder", { name, parentName: newFolderParent })
-        : await createGroup(name, newFolderParent);
+      const result = await createGroup(name, newFolderParent);
       if (result.ok === false) {
         setActionErr(result.error || "create failed");
         return;
       }
-      await Promise.all([load(), isCloudMode ? loadTeam() : Promise.resolve()]);
+      await load();
       selectFolder(result.folder?.name ?? name);
       setCollapsedFolders((current) => new Set([...current].filter((folder) => folder !== newFolderParent)));
       setSidebarGroupName("");
@@ -3447,20 +2145,14 @@ function App() {
     setFolderMoveBusy(true);
     setFolderMoveErr(null);
     try {
-      const result = isCloudMode
-        ? await cloudWorkspaceAction("move-folder", { name: movingFolder, parentName: folderParent || null })
-        : await moveGroup(movingFolder, folderParent || null);
+      const result = await moveGroup(movingFolder, folderParent || null);
       if (result.ok === false) throw new Error(result.error || "Move failed");
       remapSelectedFolder(movingFolder, result.folder.name);
       setMovingFolder(null);
-      await Promise.all([load(), isCloudMode ? loadTeam() : Promise.resolve()]);
+      await load();
     } catch (error) {
       setFolderMoveErr(error instanceof Error ? error.message : String(error));
     } finally { setFolderMoveBusy(false); }
-  };
-  const openAccess = (target: NonNullable<typeof accessTarget>) => {
-    setAccessTarget(target);
-    void loadTeam();
   };
   const commitRename = async () => {
     const from = renaming, to = renameVal.trim();
@@ -3472,7 +2164,7 @@ function App() {
       if (r.ok === false) setActionErr(r.error || "rename failed");
       else {
         remapSelectedFolder(from, r.folder?.name ?? to);
-        await Promise.all([load(), isCloudMode ? loadTeam() : Promise.resolve()]);
+        await load();
       }
     } catch (e) {
       setActionErr(String(e));
@@ -3480,194 +2172,40 @@ function App() {
   };
   const removeGroup = async (g: string) => {
     const n = countFor(g);
-    const prompt = isCloudMode
-      ? `Permanently delete folder "${g}"? Only an empty folder can be deleted.`
-      : `Delete group "${g}"?${n ? ` Its ${n} profile(s) move to Ungrouped (not deleted).` : ""}`;
+    const prompt = `Delete group "${g}"?${n ? ` Its ${n} profile(s) move to Ungrouped (not deleted).` : ""}`;
     if (!confirm(prompt)) return;
     setActionErr(null);
     try {
-      const r = isCloudMode
-        ? await cloudWorkspaceAction("delete-folder", { name: g })
-        : await deleteGroup(g);
+      const r = await deleteGroup(g);
       if (r.ok === false) setActionErr(r.error || "delete failed");
       else {
         if (group === g) setGroup("all");
-        await Promise.all([load(), isCloudMode ? loadTeam() : Promise.resolve()]);
+        await load();
       }
     } catch (e) {
       setActionErr(e instanceof Error ? e.message : String(e));
     }
   };
 
-  if (!appMode || !workspaceReady || restartRequired) {
+  if (!appMode) {
     return (
-      <>
-        <main className="onboarding">
+      <main className="onboarding">
         <section className="onboarding-card" aria-labelledby="onboarding-title">
-          <div className="onboarding-brand"><AliasLoop />AliasMode <span>by Xreacher</span></div>
-          {restartRequired ? (
-            <>
-              <h1 id="onboarding-title">{appMode?.mode === "cloud" ? t("Switching to Cloud mode") : t("Switching to Local mode")}</h1>
-              {desktopInvoke() ? (
-                <>
-                  <p role="status">{t("AliasMode restarts to finish the switch.")}</p>
-                  {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
-                  <button className="mode-primary" type="button" onClick={() => void desktopInvoke()?.("restart_after_mode_change").catch((error) => setModeErr(String(error)))}>{t("Restart AliasMode")}</button>
-                </>
-              ) : (
-                <>
-                  <p>{t("Quit and reopen AliasMode to finish the switch.")}</p>
-                  {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
-                  <button className="mode-primary" type="button" onClick={() => window.close()}>{t("Quit AliasMode")}</button>
-                </>
-              )}
-            </>
-          ) : appMode?.mode === "cloud" ? (
-            cloudAuth?.authenticated ? (
-              <>
-                <h1 id="onboarding-title">{t("Review the Cloud terms")}</h1>
-                <p>{t("Accept the terms to start using AliasMode Cloud.")}</p>
-                <div className="auth-actions">
-                  <a href="https://aliasmode.com/terms/" target="_blank" rel="noreferrer">{t("Terms")}</a>
-                  <a href="https://aliasmode.com/privacy/" target="_blank" rel="noreferrer">{t("Privacy")}</a>
-                  <a href="https://aliasmode.com/acceptable-use/" target="_blank" rel="noreferrer">{t("Acceptable Use")}</a>
-                </div>
-                {authErr && <div className="mode-error" role="alert">{authErr}</div>}
-                <button
-                  className="mode-primary"
-                  type="button"
-                  disabled={authBusy || !cloudAuth.legal}
-                  onClick={() => void acceptCurrentLegal()}
-                >
-                  {authBusy ? t("Working…") : cloudAuth.legal ? t("Accept and continue to Cloud") : t("Checking workspace…")}
-                </button>
-                {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
-              </>
-            ) : savedSessionPhase === "restoring" ? (
-              <>
-                <h1 id="onboarding-title">{t("Restoring saved session")}</h1>
-                <p role="status">{t("Checking the saved Cloud session on this device…")}</p>
-              </>
-            ) : savedSessionPhase === "retryable-failure" ? (
-              <>
-                <h1 id="onboarding-title">{t("Restoring saved session")}</h1>
-                <p>{t("The saved session is still on this device. Reconnect and try again.")}</p>
-                {authErr && <div className="mode-error" role="alert">{authErr}</div>}
-                <div className="auth-actions">
-                  <button className="mode-primary" type="button" disabled={authBusy} onClick={() => void restoreSavedSession(true)}>{t("Try again")}</button>
-                  <button className="mode-secondary" type="button" disabled={authBusy} onClick={() => void signInInstead()}>{t("Sign in instead")}</button>
-                </div>
-              </>
-            ) : localPrompt ? (
-              <>
-                <h1 id="onboarding-title">{t("Continue without Cloud?")}</h1>
-                <p>{t("Local profiles stay on this computer only. They do not sync across your devices. You can switch to Cloud later in Settings.")}</p>
-                {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
-                <div className="local-choice">
-                  <button className="mode-primary" type="button" disabled={modeBusy} onClick={() => { setModeErr(null); setLocalPrompt(false); }}>{t("Back to Cloud sign-in")}</button>
-                  <button className="mode-secondary" type="button" disabled={modeBusy} onClick={() => void chooseMode("local")}>{modeBusy ? t("Switching…") : t("Continue locally")}</button>
-                </div>
-              </>
-            ) : authView === "verify" ? (
-              <>
-                <h1 id="onboarding-title">{t("Check your email")}</h1>
-                <p>{t("Enter the 6-digit code we sent to {email}.", { email: confirmationEmail })}</p>
-                <form className="auth-form" onSubmit={(event) => { event.preventDefault(); void submitCloudAuth(); }}>
-                  <label>{t("Confirmation code")}
-                    <input
-                      className="code-input"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      autoFocus
-                      required
-                      value={authCode}
-                      onChange={(event) => setAuthCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
-                    />
-                  </label>
-                  {authErr && <div className="mode-error" role="alert">{authErr}</div>}
-                  {authNotice && <div className="auth-notice" role="status">{authNotice}</div>}
-                  <button className="mode-primary" type="submit" disabled={authBusy || authCode.length !== 6}>{authBusy ? t("Working…") : t("Confirm and sign in")}</button>
-                </form>
-                <div className="auth-actions">
-                  <button type="button" disabled={authBusy} onClick={() => void resendConfirmation()}>{t("Send a new code")}</button>
-                  <button type="button" disabled={authBusy} onClick={() => { setAuthErr(null); setAuthNotice(null); setAuthView("signin"); }}>{t("Back to sign in")}</button>
-                </div>
-                <p className="auth-hint">{t("Did not get it? Check your spam folder, or send a new code. If the email has a link instead of a code, open it, then sign in.")}</p>
-              </>
-            ) : (
-              <>
-                <h1 id="onboarding-title">{authView === "signin" ? t("Sign in to AliasMode Cloud") : t("Create your Cloud account")}</h1>
-                <p>{t("Sync your profiles across your computers and work with your team.")}</p>
-                <form className="auth-form" onSubmit={(event) => { event.preventDefault(); void submitCloudAuth(); }}>
-                  <label>{t("Email")}<input type="email" autoComplete="email" required value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} /></label>
-                  <label>{t("Password")}<input type="password" autoComplete={authView === "signin" ? "current-password" : "new-password"} required value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} /></label>
-                  {authErr && <div className="mode-error" role="alert">{authErr}</div>}
-                  {authNotice && <div className="auth-notice" role="status">{authNotice}</div>}
-                  <button className="mode-primary" type="submit" disabled={authBusy}>{authBusy ? t("Working…") : authView === "signin" ? t("Sign in") : t("Create account")}</button>
-                </form>
-                <div className="auth-actions">
-                  <button type="button" onClick={() => { setAuthErr(null); setAuthNotice(null); setAuthView(authView === "signin" ? "signup" : "signin"); }}>
-                    {authView === "signin" ? t("Create an account") : t("Back to sign in")}
-                  </button>
-                  {authView === "signin" && <button type="button" disabled={authBusy} onClick={() => void forgotPassword()}>{t("Forgot password?")}</button>}
-                </div>
-                {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
-                <button type="button" className="continue-local" disabled={authBusy} onClick={() => { setModeErr(null); setLocalPrompt(true); }}>{t("Continue locally instead")}</button>
-              </>
-            )
-          ) : appMode ? (
-            <>
-              <h1 id="onboarding-title">{t("How do you want to use AliasMode?")}</h1>
-              <p>{t("Choose where browser profiles live for this installation.")}</p>
-              <div className="mode-options">
-                <button className="mode-option primary" type="button" disabled={modeBusy} onClick={() => chooseMode("cloud")}>
-                  <span className="badge"><Icon name="cloud" className="lg" /></span>
-                  <strong>AliasMode Cloud</strong>
-                  <span>{t("Sync your profiles across your computers and work with your team.")}</span>
-                </button>
-                <button className="mode-option" type="button" disabled={modeBusy} onClick={() => chooseMode("local")}>
-                  <span className="badge"><Icon name="laptop" className="lg" /></span>
-                  <strong>AliasMode Local</strong>
-                  <span>{t("No account. Profile data stays on this computer and analytics is off.")}</span>
-                </button>
-              </div>
-              {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
-            </>
-          ) : (
-            <>
-              <h1 id="onboarding-title">{t("Starting AliasMode")}</h1>
-              <p>{connErr ?? t("Loading your configuration…")}</p>
-              {connErr && <button className="mode-primary" type="button" onClick={() => window.location.reload()}>{t("Try again")}</button>}
-            </>
-          )}
-          </section>
-        </main>
-        {pendingMode && (
-          <ModeSwitchConfirmation
-            mode={pendingMode}
-            busy={modeBusy}
-            error={modeErr}
-            onConfirm={() => void confirmModeSwitch()}
-            onCancel={() => { if (!modeBusy) setPendingMode(null); }}
-          />
-        )}
-      </>
+          <div className="onboarding-brand"><AliasLoop />AliasMode</div>
+          <h1 id="onboarding-title">{t("Starting AliasMode")}</h1>
+          <p>{connErr ?? t("Loading your configuration…")}</p>
+          {connErr && <button className="mode-primary" type="button" onClick={() => window.location.reload()}>{t("Try again")}</button>}
+        </section>
+      </main>
     );
   }
 
   const diagWhen = diag ? new Date(diag.generatedAt).toLocaleTimeString() : null;
   const shownColumns = COLUMNS.filter((column) => columnVisible(column.key));
   const visibleColumnCount = 1 + shownColumns.length;
-  // Sum of what is actually on screen: below this the wrapper scrolls rather
-  // than letting the browser crush Name down to "mia.h…".
   const tableMinWidth = CHECKBOX_COLUMN_WIDTH + shownColumns.reduce((total, column) => total + column.width, 0);
   const columnHead = (column: (typeof COLUMNS)[number]) => {
-    // The Action column carries no header text: its buttons explain themselves,
-    // and a floating "ACTION" label over a right-aligned cluster read as an
-    // empty column. The column chooser still lists it by its registry label.
-    const label = column.key === "action" ? "" : column.key === "group" && isCloudMode ? t("Folder") : t(column.label);
-    // Every column declares its width, so a wide window's extra space spreads
-    // proportionally across all of them — an even layout, no dead gap.
+    const label = column.key === "action" ? "" : t(column.label);
     const style = { width: column.width } as CSSProperties;
     if (!column.sort) return <th key={column.key} className={`col-${column.key}`} style={style}>{label}</th>;
     const key = column.key as SortKey;
@@ -3690,16 +2228,15 @@ function App() {
   return (
     <div
       className="app"
-      onDragOver={(e) => { e.preventDefault(); if (isCloudMode) return; if (!dragging) setDragging(true); }}
-      onDragLeave={(e) => { e.preventDefault(); if (isCloudMode) return; if (e.currentTarget === e.target) setDragging(false); }}
+      onDragOver={(e) => { e.preventDefault(); if (!dragging) setDragging(true); }}
+      onDragLeave={(e) => { e.preventDefault(); if (e.currentTarget === e.target) setDragging(false); }}
       onDrop={(e) => {
         e.preventDefault();
-        if (isCloudMode) return;
         setDragging(false);
         if (e.dataTransfer.files?.length) doUpload(e.dataTransfer.files);
       }}
     >
-      {!isCloudMode && dragging && (
+      {dragging && (
         <div className="dropzone">
           <Icon name="fileImport" />
           <span>Drop TXT, CSV, JSON, or XLSX profile exports to import</span>
@@ -3707,7 +2244,6 @@ function App() {
       )}
 
       <aside className={`sidebar${sidebarCollapsed || railForced ? " collapsed" : ""}`}>
-        {/* A too-narrow window forces the rail; the toggle would be a no-op. */}
         {!railForced && (
           <button
             type="button"
@@ -3725,14 +2261,13 @@ function App() {
           {appVersion && <span className="appversion" title={appVersion}>{appVersion}</span>}
         </div>
         <div className="newrow">
-          <button className="btn primary newbtn" data-tip={t("New profile")} title={t("New profile")} disabled={!canEditCloud} onClick={openCreate}>
+          <button className="btn primary newbtn" data-tip={t("New profile")} title={t("New profile")} onClick={openCreate}>
             <Icon name="plus" /><span className="navlabel">{t("New Profile")}</span>
           </button>
           <button
             className="btn importbtn tip"
             data-tip={t("Import profiles")}
             aria-label={t("Import profiles")}
-            disabled={!canEditCloud}
             title={t("Import profiles from AdsPower, GoLogin, Multilogin, Donut, and other readable exports")}
             onClick={openBulk}
           ><Icon name="fileImport" /><span className="navlabel">{t("Import profiles")}</span></button>
@@ -3741,7 +2276,7 @@ function App() {
         <nav className="sidenav" aria-label={t("Sections")}>
           <button
             type="button"
-            className={`navitem${view === "profiles" && group === "all" && !sharedOnly ? " active" : ""}`}
+            className={`navitem${view === "profiles" && group === "all" ? " active" : ""}`}
             data-tip={t("All profiles")}
             title={t("All profiles")}
             onClick={() => selectFolder("all")}
@@ -3749,17 +2284,9 @@ function App() {
             <Icon name="profiles" /><span className="navlabel">{t("All profiles")}</span>
             <span className="cnt">{profiles.length}</span>
           </button>
-          {isCloudMode && sharedProfiles.length > 0 && <button type="button" className={`navitem${view === "profiles" && sharedOnly ? " active" : ""}`} title={t("Shared with me")} onClick={() => { setGroup("all"); setSharedOnly(true); setView("profiles"); }}>
-            <Icon name="user" /><span className="navlabel">{t("Shared with me")}</span><span className="cnt">{sharedProfiles.length}</span>
-          </button>}
-          {!appMode?.legacyRemote && <>
-            <button type="button" className={`navitem${view === "proxies" ? " active" : ""}`} data-tip={t("Proxies")} title={t("Proxies")} onClick={() => setView("proxies")}>
-              <Icon name="activity" /><span className="navlabel">{t("Proxies")}</span>
-            </button>
-            <button type="button" className={`navitem${view === "trash" ? " active" : ""}`} data-tip={t("Trash")} title={t("Trash")} onClick={() => setView("trash")}>
-              <Icon name="trash" /><span className="navlabel">{t("Trash")}</span>
-            </button>
-          </>}
+          <button type="button" className={`navitem${view === "trash" ? " active" : ""}`} data-tip={t("Trash")} title={t("Trash")} onClick={() => setView("trash")}>
+            <Icon name="trash" /><span className="navlabel">{t("Trash")}</span>
+          </button>
           <button
             type="button"
             className={`navitem${view === "scripts" ? " active" : ""}`}
@@ -3784,18 +2311,18 @@ function App() {
         <div className="sidesection">
           <button className="sidehead" onClick={() => setGroupsOpen((o) => !o)}>
             <span className={`chev${groupsOpen ? " open" : ""}`}><Icon name="chevronRight" className="sm" /></span>
-            <span>{isCloudMode ? t("Folders") : t("Groups")}</span>
+            <span>{t("Groups")}</span>
             <span className="grow" />
             <span className="cnt">{existingGroups.length}</span>
           </button>
           {groupsOpen && <>
             <div className="folders">
-            {existingGroups.length === 0 && <div className="folders-empty">{isCloudMode ? t("No folders yet") : t("No groups yet")}</div>}
+            {existingGroups.length === 0 && <div className="folders-empty">{t("No groups yet")}</div>}
             {tree.filter((folder) => !folder.ancestors.some((name) => collapsedFolders.has(name))).map(({ name: g, label, depth }) => (
               <div
                 key={g}
                 style={{ paddingLeft: 10 + depth * 16 }}
-                className={`folder${view === "profiles" && !sharedOnly && group === g ? " active" : ""}`}
+                className={`folder${view === "profiles" && group === g ? " active" : ""}`}
                 onClick={() => { if (renaming !== g) selectFolder(g); }}
               >
                 {renaming === g ? (
@@ -3814,22 +2341,15 @@ function App() {
                       event.stopPropagation(); setCollapsedFolders((current) => { const next = new Set(current); if (next.has(g)) next.delete(g); else next.add(g); return next; });
                     }}><Icon name={collapsedFolders.has(g) ? "chevronRight" : "chevronDown"} className="sm" /></button> : <Icon name="folder" className="sm" />}
                     <button className="fname folder-select" title={g} onClick={() => selectFolder(g)}>{label ?? g}</button>
-                    {!appMode?.legacyRemote && (canEditGroup(g) || canManageCloudFolders) && (
-                      <span className="gactions menuwrap" ref={folderMenu === g ? folderMenuRef : undefined} onClick={(event) => event.stopPropagation()}>
-                        <button type="button" title={t("Folder actions")} aria-label={t("Actions for {folder}", { folder: g })} aria-expanded={folderMenu === g} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setFolderMenuPosition({ left: rect.right + 8, top: Math.min(rect.top, window.innerHeight - 220) }); setFolderMenu(folderMenu === g ? null : g); }}><Icon name="more" className="sm" /></button>
-                        {folderMenu === g && <span className="popover folder-menu" style={folderMenuPosition} onClick={() => setFolderMenu(null)}>
-                          {canEditGroup(g) && <>
-                            <button className="pop-item" onClick={() => { setNewFolderParent(g); setSidebarGroupName(""); setAddingGroup(true); }}><Icon name="plus" className="sm" />{t("New subfolder")}</button>
-                            <button className="pop-item" onClick={() => startRename(g)}><Icon name="edit" className="sm" />{t("Rename")}</button>
-                          </>}
-                          {(!isCloudMode || canManageCloudFolders) && <>
-                            <button className="pop-item" onClick={() => { setMovingFolder(g); setFolderParent(folders.find((folder) => folder.name === g)?.parentName ?? ""); setFolderMoveErr(null); }}><Icon name="move" className="sm" />{t("Move to…")}</button>
-                            <button className="pop-item danger" disabled={folders.some((folder) => folder.parentName === g)} onClick={() => void removeGroup(g)}><Icon name="trash" className="sm" />{t("Delete")}</button>
-                          </>}
-                          {isCloudMode && canManageCloudFolders && <button className="pop-item" onClick={() => openAccess({ kind: "folder", id: g, name: g, folder: g })}><Icon name="user" className="sm" />{t("Manage access")}</button>}
-                        </span>}
-                      </span>
-                    )}
+                    <span className="gactions menuwrap" ref={folderMenu === g ? folderMenuRef : undefined} onClick={(event) => event.stopPropagation()}>
+                      <button type="button" title={t("Folder actions")} aria-label={t("Actions for {folder}", { folder: g })} aria-expanded={folderMenu === g} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setFolderMenuPosition({ left: rect.right + 8, top: Math.min(rect.top, window.innerHeight - 220) }); setFolderMenu(folderMenu === g ? null : g); }}><Icon name="more" className="sm" /></button>
+                      {folderMenu === g && <span className="popover folder-menu" style={folderMenuPosition} onClick={() => setFolderMenu(null)}>
+                        <button className="pop-item" onClick={() => { setNewFolderParent(g); setSidebarGroupName(""); setAddingGroup(true); }}><Icon name="plus" className="sm" />{t("New subfolder")}</button>
+                        <button className="pop-item" onClick={() => startRename(g)}><Icon name="edit" className="sm" />{t("Rename")}</button>
+                        <button className="pop-item" onClick={() => { setMovingFolder(g); setFolderParent(folders.find((folder) => folder.name === g)?.parentName ?? ""); setFolderMoveErr(null); }}><Icon name="move" className="sm" />{t("Move to…")}</button>
+                        <button className="pop-item danger" disabled={folders.some((folder) => folder.parentName === g)} onClick={() => void removeGroup(g)}><Icon name="trash" className="sm" />{t("Delete")}</button>
+                      </span>}
+                    </span>
                     <span className="cnt">{countFor(g)}</span>
                   </>
                 )}
@@ -3841,7 +2361,7 @@ function App() {
                 {newFolderParent && <small>{t("In {folder}", { folder: folderLabel(newFolderParent) })}</small>}
                 <input
                   autoFocus
-                  aria-label={isCloudMode ? t("New folder name") : t("New group name")}
+                  aria-label={t("New group name")}
                   value={sidebarGroupName}
                   onChange={(event) => setSidebarGroupName(event.target.value)}
                   onKeyDown={(event) => {
@@ -3853,19 +2373,18 @@ function App() {
                 <button type="button" title={t("Cancel")} onClick={() => { setAddingGroup(false); setSidebarGroupName(""); }}><Icon name="close" className="sm" /></button>
               </div>
             ) : (
-              <button className="newgroup" type="button" disabled={!canEditCloud || appMode?.legacyRemote} onClick={() => { setNewFolderParent(null); setAddingGroup(true); }}>
-                <Icon name="plus" className="sm" />{isCloudMode ? t("New folder") : t("New group")}
+              <button className="newgroup" type="button" onClick={() => { setNewFolderParent(null); setAddingGroup(true); }}>
+                <Icon name="plus" className="sm" />{t("New group")}
               </button>
             )}
           </>}
         </div>
 
         <div className="sidefoot">
-          <button type="button" className={`navitem${view === "settings" ? " active" : ""}`} data-tip={t("Settings")} title={t("Settings")} onClick={openAccountSettings}>
+          <button type="button" className={`navitem${view === "settings" ? " active" : ""}`} data-tip={t("Settings")} title={t("Settings")} onClick={() => setView("settings")}>
             <Icon name="settings" /><span className="navlabel">{t("Settings")}</span>
           </button>
         </div>
-        {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
       </aside>
 
       <div className="main">
@@ -3879,71 +2398,35 @@ function App() {
         <span className="spacer" />
         <div className="headactions">
           {view === "profiles" && <>
-          {/* Health snapshots are pushed by automation workers through the hub, so
-              in Local mode this list is always empty (see ui.ts: the local roster
-              returns healthSources: []). Show the control only when something
-              actually reports, instead of a button that can only say "none". */}
-          {healthSources.length > 0 && (
-          <div className="menuwrap" ref={nodesRef}>
             <button
               type="button"
-              className={`iconbtn tip${nodesOpen ? " on" : ""}`}
-              data-tip={t("Automation nodes")}
-              aria-label={t("Automation node freshness")}
-              onClick={() => setNodesOpen((o) => !o)}
-            ><Icon name="activity" /></button>
-            {nodesOpen && (
-              <div className="popover below-right">
-                <div className="pop-head">{t("Automation nodes")}</div>
-                <HealthSources sources={healthSources} />
-              </div>
-            )}
-          </div>
-          )}
-          <button
-            type="button"
-            className="iconbtn tip"
-            data-tip={t("Refresh")}
-            aria-label={t("Refresh profiles")}
-            disabled={refreshing}
-            onClick={() => void refreshRoster()}
-          ><Icon name="refresh" /></button>
-          <div className="menuwrap" ref={colsRef}>
-            <button
-              type="button"
-              className={`iconbtn tip${colsOpen ? " on" : ""}`}
-              data-tip={t("Columns")}
-              aria-label={t("Choose visible columns")}
-              onClick={() => setColsOpen((o) => !o)}
-            ><Icon name="columns" /></button>
-            {colsOpen && (
-              <div className="popover below-right">
-                <div className="pop-head">{t("Visible columns")}</div>
-                {COLUMNS.map((column) => (
-                  <label className="pop-item" key={column.key}>
-                    <input type="checkbox" checked={columnVisible(column.key)} onChange={() => toggleColumn(column.key)} />
-                    {t(column.label)}
-                  </label>
-                ))}
-              </div>
-            )}
-          </div>
+              className="iconbtn tip"
+              data-tip={t("Refresh")}
+              aria-label={t("Refresh profiles")}
+              disabled={refreshing}
+              onClick={() => void refreshRoster()}
+            ><Icon name="refresh" /></button>
+            <div className="menuwrap" ref={colsRef}>
+              <button
+                type="button"
+                className={`iconbtn tip${colsOpen ? " on" : ""}`}
+                data-tip={t("Columns")}
+                aria-label={t("Choose visible columns")}
+                onClick={() => setColsOpen((o) => !o)}
+              ><Icon name="columns" /></button>
+              {colsOpen && (
+                <div className="popover below-right">
+                  <div className="pop-head">{t("Visible columns")}</div>
+                  {COLUMNS.map((column) => (
+                    <label className="pop-item" key={column.key}>
+                      <input type="checkbox" checked={columnVisible(column.key)} onChange={() => toggleColumn(column.key)} />
+                      {t(column.label)}
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
           </>}
-          <button
-            className="account-button"
-            type="button"
-            aria-label={t("Open Account and Settings")}
-            title={t("Account & Settings")}
-            onClick={openAccountSettings}
-          >
-            <span className="avatar"><Icon name="user" /></span>
-            <span className="who">
-              <b>{isCloudMode ? cloudAuth?.user?.email ?? "Cloud account" : "Local workspace"}</b>
-              <span>{isCloudMode ? cloudAuth?.workspace?.role ?? "member" : "No account"}</span>
-            </span>
-            {supporter?.tier && <SupporterBadge tier={supporter.tier} className="account-badge" />}
-            <Icon name="chevronRight" className="sm" />
-          </button>
         </div>
       </header>
 
@@ -3981,32 +2464,21 @@ function App() {
           </button>
         </div>
       )}
-      {!appMode?.legacyRemote && <>
-        <ProxiesPage key={`proxies:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
-          active={view === "proxies"} groups={[...(isCloudMode ? [] : [""]), ...groups.slice(1)]} folders={folders} onChanged={load} />
-        <TrashPage key={`trash:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
-          active={view === "trash"} onChanged={load} folderTree={folders} />
-      </>}
-      {supportSource && <SupportPanel source={supportSource} mode={isCloudMode && workspaceReady ? "cloud" : "local"} owner={cloudAuth?.workspace?.role === "owner"} state={support.state}
-        balanceCents={null} onClose={() => setSupportSource(null)}
-        onReload={support.reload}
-        onUseCloud={() => { setSupportSource(null); requestModeSwitch("cloud"); }} />}
-      {supportPrompt.visible && !supportSource && <SupportPromptCard bonusCents={supportBonusCents(tiersOf(support.state), DEFAULT_SUPPORT_CENTS)}
-        onSupport={() => { supportPrompt.hide(); setSupportSource("prompt-card"); }} onSnooze={supportPrompt.snooze} />}
+      <TrashPage active={view === "trash"} onChanged={load} folderTree={folders} />
       {view === "profiles" ? (
       <div className="workspace">
-        {(breadcrumb || sharedOnly) && <nav className="folder-breadcrumb" aria-label={t("Folder path")}>
+        {breadcrumb && <nav className="folder-breadcrumb" aria-label={t("Folder path")}>
           <button className="btn ghost xs" onClick={() => selectFolder("all")}>{t("All profiles")}</button>
-          {sharedOnly ? <span>{t("Shared with me")}</span> : [...(breadcrumb?.ancestors ?? []), group].map((name) => <span key={name}> / <button className="btn ghost xs" onClick={() => selectFolder(name)}>{folderLabel(name)}</button></span>)}
+          {[...(breadcrumb?.ancestors ?? []), group].map((name) => <span key={name}> / <button className="btn ghost xs" onClick={() => selectFolder(name)}>{folderLabel(name)}</button></span>)}
         </nav>}
         <div className="filterbar">
           <select
             className="select group-filter"
-            aria-label={isCloudMode ? "Folder filter" : "Group filter"}
+            aria-label="Group filter"
             value={group}
             onChange={(e) => selectFolder(e.target.value)}
           >
-            <option value="all">All {isCloudMode ? "folders" : "groups"}</option>
+            <option value="all">All groups</option>
             {existingGroups.map((g) => <option key={g} value={g}>{g}</option>)}
           </select>
           <div className="searchfield">
@@ -4033,8 +2505,6 @@ function App() {
           </div>
         )}
 
-        {/* Bulk actions only exist once there is a selection to act on — an
-            always-present strip of disabled buttons read as clutter. */}
         {selected.size > 0 && (
         <div className="toolbar active">
           <span className="selcount">
@@ -4048,7 +2518,6 @@ function App() {
           <button className="btn solid-danger tip" data-tip={t("Close selected browsers")} disabled={!selected.size} onClick={closeSelected}>
             <Icon name="power" className="sm" />{t("Close")}
           </button>
-          {(!isCloudMode || selectedEditable) && <>
           <button
             className="btn"
             type="button"
@@ -4064,12 +2533,11 @@ function App() {
             onClick={() => openCookie(profiles.filter((profile) => selected.has(profile.id)))}
           ><Icon name="cookie" className="sm" />{t("Add cookies")}</button>
           <span className="vsep" />
-          {!isCloudMode && selectedMobileCount > 0 && (
+          {selectedMobileCount > 0 && (
             <button className="btn warn" onClick={convertSelectedMobile}>
               <Icon name="laptop" className="sm" />Convert mobile ({selectedMobileCount})
             </button>
           )}
-          {/* Export and file edits work in Cloud; mobile conversion remains Local-only. */}
           <div className="menuwrap" ref={exportRef}>
             <button className="btn tip" data-tip={t("Export selected profiles")} disabled={!selected.size || !!exportProgress} onClick={() => setExportOpen((o) => !o)}>
               <Icon name="export" className="sm" />{t("Export")}<Icon name="chevronDown" className="sm" />
@@ -4094,12 +2562,12 @@ function App() {
                 className="select move-group"
                 aria-label={t("Move to group")}
                 title={moveTarget || "Choose group"}
-                disabled={!selected.size || !selectedMovable}
+                disabled={!selected.size}
                 value={moveTarget}
                 onChange={(e) => (e.target.value === "__new__" ? setNewMode(true) : setMoveTarget(e.target.value))}
               >
                 <option value="">{t("Move to…")}</option>
-                {editableGroups.map((g) => (
+                {existingGroups.map((g) => (
                   <option key={g} value={g}>{g}</option>
                 ))}
                 <option value="__new__">{t("+ new group…")}</option>
@@ -4108,11 +2576,11 @@ function App() {
             {newMode && (
               <button className="btn ghost" onClick={() => { setNewMode(false); setNewGroup(""); }}>{t("cancel")}</button>
             )}
-            <button className="btn accent" disabled={!selected.size || !selectedMovable || (newMode ? !newGroup.trim() : !moveTarget)} onClick={moveSelected}>
+            <button className="btn accent" disabled={!selected.size || (newMode ? !newGroup.trim() : !moveTarget)} onClick={moveSelected}>
               <Icon name="move" className="sm" />{t("Move")}
             </button>
           </div>
-          {!isCloudMode && bulkExtensionChoices.length > 0 && (
+          {bulkExtensionChoices.length > 0 && (
             <>
               <span className="vsep" />
               <div className="extctl">
@@ -4127,12 +2595,9 @@ function App() {
             </>
           )}
           <span className="spacer" />
-          {(!isCloudMode || selectedEditable) && (
-            <button className="btn danger tip" data-tip={appMode?.legacyRemote ? t("Delete selected profiles") : t("Move selected profiles to Trash")} disabled={!selected.size || deleting} onClick={deleteSelected}>
-              <Icon name="trash" className="sm" />{deleting ? t("Processing…") : appMode?.legacyRemote ? t("Delete") : t("Move {count} to Trash", { count: selected.size.toLocaleString() })}
-            </button>
-          )}
-          </>}
+          <button className="btn danger tip" data-tip={t("Move selected profiles to Trash")} disabled={!selected.size || deleting} onClick={deleteSelected}>
+            <Icon name="trash" className="sm" />{deleting ? t("Processing…") : t("Move {count} to Trash", { count: selected.size.toLocaleString() })}
+          </button>
         </div>
         )}
 
@@ -4151,14 +2616,7 @@ function App() {
             </thead>
             <tbody>
               {visibleProfiles.map((p) => {
-                // The numbering memo covers every roster profile, so this
-                // lookup cannot miss; a silent fallback here would renumber
-                // rows wrongly if that invariant ever broke.
                 const no = numbering.get(p.id)!;
-                // Running rows are editable too: an open Cloud profile is edited
-                // live through the local cache. Only rows locked by ANOTHER
-                // session stay read-only — that writer owns the profile.
-                const canEditRow = !isCloudMode || (p.permission === "edit" && !p.lockedBy);
                 return (
                 <tr key={p.id} className={`${p.running ? "running" : ""}${selected.has(p.id) ? " selected" : ""}`}>
                   <td className="chk">
@@ -4179,18 +2637,6 @@ function App() {
                             {browserLabel(p.engine, p.chromiumRuntime)}
                           </span>
                           {p.running && <span className="live"><StatusDot running />running</span>}
-                          {p.lockedBy && (
-                            <span className="lockedby" title={`in use by ${p.lockedBy}`}>
-                              <Icon name="lock" className="sm" />{p.lockedBy}
-                            </span>
-                          )}
-                          {p.cloudUnsavedSince && (
-                            <span className="unsaved" title={p.running
-                              ? t("Cloud has an older copy since {time}. This device keeps the latest session and retries.", { time: new Date(p.cloudUnsavedSince).toLocaleString() })
-                              : t("Closed at {time} without its latest session in Cloud. This device saves it to Cloud the next time the profile opens here.", { time: new Date(p.cloudUnsavedSince).toLocaleString() })}>
-                              <Icon name="warning" className="sm" />{t("not saved to Cloud yet")}
-                            </span>
-                          )}
                         </span>
                         {(p.restartPending || !!p.pendingCookieCount) && (
                           <span className="status">
@@ -4225,7 +2671,7 @@ function App() {
                   {columnVisible("platform") && <td className="col-platform"><PlatformPill platform={p.platform} /></td>}
                   {columnVisible("tags") && (
                     <td className="col-tags" title={p.tags?.length ? p.tags.join(", ") : "No tags"}>
-                      {p.tags?.length ? p.tags.map((t) => <span key={t} className="chip">{t}</span>) : <span className="muted">—</span>}
+                      {p.tags?.length ? p.tags.map((tag) => <span key={tag} className="chip">{tag}</span>) : <span className="muted">—</span>}
                     </td>
                   )}
                   {columnVisible("proxy") && (
@@ -4240,7 +2686,7 @@ function App() {
                   {columnVisible("action") && (
                     <td className="col-action">
                       <span className="rowactions">
-                        {!isCloudMode && p.has2fa && (
+                        {p.has2fa && (
                           <button
                             className={`iconbtn twofa tip${twoFaFlash?.id === p.id ? " flash" : ""}`}
                             data-tip={twoFaFlash?.id === p.id ? `Copied ${twoFaFlash.code}` : "Copy current 2FA code"}
@@ -4250,20 +2696,15 @@ function App() {
                             <Icon name={twoFaFlash?.id === p.id ? "check" : "key"} className="sm" />
                           </button>
                         )}
-                        {isCloudMode && canManageCloudFolders && <button className="iconbtn tip" data-tip={t("Manage access")} aria-label={t("Manage access for {profile}", { profile: p.name })} onClick={() => openAccess({ kind: "profile", id: p.id, name: p.name, folder: p.group })}><Icon name="user" className="sm" /></button>}
-                        {canEditRow && (
-                          <button className="iconbtn tip" data-tip={t("Edit profile")} aria-label={`Edit ${p.name}`} onClick={() => openEdit(p.id)}>
-                            <Icon name="edit" className="sm" />
-                          </button>
-                        )}
-                        {canEditRow && (
-                          <button
-                            className="iconbtn tip"
-                            data-tip={t("Add cookies")}
-                            aria-label={t("Add cookies to {profile}", { profile: p.name })}
-                            onClick={() => openCookie([p])}
-                          ><Icon name="cookie" className="sm" /></button>
-                        )}
+                        <button className="iconbtn tip" data-tip={t("Edit profile")} aria-label={`Edit ${p.name}`} onClick={() => openEdit(p.id)}>
+                          <Icon name="edit" className="sm" />
+                        </button>
+                        <button
+                          className="iconbtn tip"
+                          data-tip={t("Add cookies")}
+                          aria-label={t("Add cookies to {profile}", { profile: p.name })}
+                          onClick={() => openCookie([p])}
+                        ><Icon name="cookie" className="sm" /></button>
                         {p.running ? (
                           <>
                             <button
@@ -4285,38 +2726,15 @@ function App() {
                             </button>
                           </>
                         ) : p.mobilePersona ? (
-                          !p.lockedBy && (!isCloudMode || p.permission === "edit") ? (
-                            <button className="btn sm warn" disabled={busy[p.id]} title={t("Convert this mobile persona to a desktop device")} onClick={() => openEdit(p.id)}>
-                              <Icon name="laptop" className="sm" />Convert
-                            </button>
-                          ) : null
-                        ) : p.parkedSession && p.permission === "edit" ? (
-                          <>
-                            <button
-                              className="btn sm warn tip"
-                              data-tip={`Saved on this device ${new Date(p.parkedSession.savedAt).toLocaleString()}`}
-                              aria-label={`Restore the saved session of ${p.name}`}
-                              disabled={busy[p.id]}
-                              onClick={() => restoreSession(p)}
-                            >
-                              <Icon name="refresh" className="sm" />Restore session
-                            </button>
-                            <button
-                              className="btn sm primary"
-                              aria-label={`Open ${p.name}`}
-                              disabled={busy[p.id]}
-                              onClick={() => act(p.id, openCountedProfile)}
-                            >
-                              <Icon name="play" className="sm" />{openLabel(p)}
-                            </button>
-                          </>
+                          <button className="btn sm warn" disabled={busy[p.id]} title={t("Convert this mobile persona to a desktop device")} onClick={() => openEdit(p.id)}>
+                            <Icon name="laptop" className="sm" />Convert
+                          </button>
                         ) : (
                           <button
                             className="btn sm primary"
                             aria-label={`Open ${p.name}`}
-                            title={p.lockedBy ? `Open — session writer: ${p.lockedBy}; this browser will not save its session back` : undefined}
                             disabled={busy[p.id]}
-                            onClick={() => act(p.id, openCountedProfile)}
+                            onClick={() => act(p.id, openProfile)}
                           >
                             <Icon name="play" className="sm" />{openLabel(p)}
                           </button>
@@ -4337,8 +2755,8 @@ function App() {
                           <b>{t("No profiles yet")}</b>
                           <p>{t("Create a profile or import a readable export from another browser.")}</p>
                           <div className="empty-actions">
-                            <button className="btn primary" disabled={!canEditCloud} onClick={openCreate}><Icon name="plus" className="sm" />{t("New Profile")}</button>
-                            <button className="btn" disabled={!canEditCloud} onClick={openBulk}><Icon name="fileImport" className="sm" />{t("Import profiles")}</button>
+                            <button className="btn primary" onClick={openCreate}><Icon name="plus" className="sm" />{t("New Profile")}</button>
+                            <button className="btn" onClick={openBulk}><Icon name="fileImport" className="sm" />{t("Import profiles")}</button>
                           </div>
                         </>
                       ) : (
@@ -4425,7 +2843,7 @@ function App() {
           <p className="formnote">{t("Store buttons inside the browser do not install for all profiles. Paste the store link above, or upload a ZIP/CRX archive or a signed XPI file. Chrome extensions load in Chromium profiles, Firefox add-ons in Firefox profiles.")}</p>
           <ol className="steps">
             <li>{t("Install the extension here. New installs stay unassigned.")}</li>
-            <li>{t("Use")} <b>{t("Edit > Extensions")}</b> {isCloudMode ? t("to assign it to a profile.") : t("to assign it to a profile, or assign many at once from the roster toolbar.")}</li>
+            <li>{t("Use")} <b>{t("Edit > Extensions")}</b> {t("to assign it to a profile, or assign many at once from the roster toolbar.")}</li>
             <li>{t("Reopen the profile. AliasMode loads the extension when the browser starts.")}</li>
           </ol>
           <section className="settings-card">
@@ -4539,7 +2957,7 @@ function App() {
           ))}
         </div>
         <div className="settingspage">
-          {settingsTab === "account" && (
+          {settingsTab === "network" && (
             <>
               <h2 className="sect-title">{t("Network & Appearance")}</h2>
               <LocalNetworkPanel onChanged={setLocalNetwork} />
@@ -4576,33 +2994,6 @@ function App() {
           {settingsTab === "advanced" && (
             <>
               <h2 className="sect-title">{t("Diagnostics and logs")}</h2>
-              {isCloudMode && (
-                <section className="settings-card diagnostics-section">
-                  <header>
-                    <Icon name="activity" className="sm" /><h2>{t("Recent diagnostics")}</h2>
-                    <button className="btn xs" type="button" disabled={cloudEventsBusy} onClick={() => void loadCloudEvents()}>
-                      {cloudEventsBusy ? t("Loading…") : t("Refresh")}
-                    </button>
-                  </header>
-                  <div className="card-body">
-                  {cloudEventsErr && <div className="diagnostics-error" role="alert">{t(cloudEventsErr)}</div>}
-                  {!cloudEventsErr && cloudEvents.length === 0 && (
-                    <p>{cloudEventsBusy ? t("Loading recent Cloud events…") : t("No Cloud lifecycle events in this run.")}</p>
-                  )}
-                  {cloudEvents.length > 0 && (
-                    <div className="diagnostics-list" role="log" aria-label={t("Recent Cloud diagnostics")}>
-                      {cloudEvents.map((event, index) => (
-                        <div className={`diagnostics-row${cloudDiagnosticFailed(event.type) ? " failed" : ""}`} key={`${event.timestamp}-${index}`}>
-                          <time dateTime={new Date(event.timestamp).toISOString()}>{new Date(event.timestamp).toLocaleTimeString()}</time>
-                          <span>{t(CLOUD_DIAGNOSTIC_LABELS[event.type])}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <p>{t("Diagnostics contain fixed lifecycle labels only. They exclude profile data and credentials.")}</p>
-                  </div>
-                </section>
-              )}
               <section className="settings-card">
                 <header><Icon name="logs" className="sm" /><h2>{t("Logs")}</h2></header>
                 <div className="card-body">
@@ -4618,7 +3009,6 @@ function App() {
               </section>
             </>
           )}
-          {modeErr && <div className="modal-err" role="alert"><Icon name="alert" className="sm" />{t(modeErr)}</div>}
         </div>
         <footer className="pagefoot">
           <span className="spacer" />
@@ -4643,16 +3033,6 @@ function App() {
             <div className="modal-foot"><button className="btn ghost" type="button" onClick={() => { setLogView(null); setLogErr(null); }}>{t("Close")}</button></div>
           </div>
         </div>
-      )}
-
-      {pendingMode && (
-        <ModeSwitchConfirmation
-          mode={pendingMode}
-          busy={modeBusy}
-          error={modeErr}
-          onConfirm={() => void confirmModeSwitch()}
-          onCancel={() => { if (!modeBusy) setPendingMode(null); }}
-        />
       )}
 
       {pendingView && (
@@ -4748,35 +3128,13 @@ function App() {
               <option value="">{t("Top level")}</option>
               {tree.filter((folder) => folder.name !== movingFolder && !folder.ancestors.includes(movingFolder)).map((folder) => <option key={folder.name} value={folder.name}>{folder.name}</option>)}
             </select></label>
-            {isCloudMode && <p className="hint">{t("Inherited access follows the new parent folder.")}</p>}
             {folderMoveErr && <div className="modal-err" role="alert">{folderMoveErr}</div>}
           </div>
           <div className="modal-foot"><button className="btn ghost" disabled={folderMoveBusy} onClick={() => setMovingFolder(null)}>{t("Cancel")}</button><button className="btn primary" disabled={folderMoveBusy} onClick={() => void commitFolderMove()}>{t("Move")}</button></div>
         </div>
       </div>}
 
-      {accessTarget && isCloudMode && canManageCloudFolders && <div className="modal-backdrop" onClick={() => { if (!teamBusy) setAccessTarget(null); }}>
-        <div className="modal mode-confirm" role="dialog" aria-modal="true" aria-labelledby="manage-access-title" onClick={(event) => event.stopPropagation()}>
-          <div className="modal-head" id="manage-access-title">{t("Manage access")} · {accessTarget.name}</div>
-          <div className="modal-body">
-            <p className="hint">{t("Owners and admins have access to all folders and profiles.")}</p>
-            <p className="hint">{accessTarget.kind === "folder" ? t("Folder access includes all subfolders. The strongest grant applies.") : t("Profile access shares only this profile and follows it when moved.")}</p>
-            {team?.members.filter((member) => member.role === "member").map((member) => {
-              const profile = accessTarget.kind === "profile";
-              const direct = profile ? member.profileGrants?.find((grant) => grant.profileId === accessTarget.id)?.permission ?? ""
-                : member.grants.find((grant) => grant.folderName === accessTarget.id)?.permission ?? "";
-              return <GrantControl key={member.accountId} label={member.email} direct={direct} inherited={folderGrantPermission(team.folders, member.grants, accessTarget.folder, profile)} busy={teamBusy} onChange={(permission) => void runTeamAction(profile ? permission ? "profile-grant" : "remove-profile-grant" : permission ? "grant" : "remove-grant", { ...(profile ? { profileId: accessTarget.id } : { folderName: accessTarget.id }), accountId: member.accountId, permission })} />;
-            })}
-            {team && !team.members.some((member) => member.role === "member") && <p>{t("Invite members in Settings → Team to share access.")}</p>}
-            {teamErr && <div className="modal-err" role="alert">{teamErr}</div>}
-          </div>
-          <div className="modal-foot"><button className="btn" disabled={teamBusy} onClick={() => setAccessTarget(null)}>{t("Close")}</button></div>
-        </div>
-      </div>}
-
       {showCreate && (
-        /* Form dialog: a stray backdrop click must not discard typed input —
-           close via Cancel, the X, or Escape (the backdrop has no onClick). */
         <div className="modal-backdrop">
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="create-profile-title" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head" id="create-profile-title">
@@ -4790,23 +3148,21 @@ function App() {
                   <span>{t("Name")}</span>
                   <input value={form.name} placeholder={t("auto if blank")} onChange={(e) => setF("name", e.target.value)} />
                 </label>
-                {!isCloudMode && (
-                  <label className="fld no">
-                    <span>{t("Custom NO.")}</span>
-                    <input
-                      value={form.customNo}
-                      inputMode="numeric"
-                      maxLength={MAX_CUSTOM_NO}
-                      placeholder="auto"
-                      onChange={(e) => setF("customNo", e.target.value.replace(/\D/g, "").slice(0, MAX_CUSTOM_NO))}
-                    />
-                  </label>
-                )}
+                <label className="fld no">
+                  <span>{t("Custom NO.")}</span>
+                  <input
+                    value={form.customNo}
+                    inputMode="numeric"
+                    maxLength={MAX_CUSTOM_NO}
+                    placeholder="auto"
+                    onChange={(e) => setF("customNo", e.target.value.replace(/\D/g, "").slice(0, MAX_CUSTOM_NO))}
+                  />
+                </label>
               </div>
               <div className="fld-row">
                 <label className="fld grow">
                   <span>{t("Folder")}</span>
-                  <GroupPicker value={form.group} onChange={(v) => setF("group", v)} groups={editableGroups} allowCreate={!isCloudMode} />
+                  <GroupPicker value={form.group} onChange={(v) => setF("group", v)} groups={existingGroups} allowCreate />
                 </label>
                 <label className="fld grow">
                   <span>{t("Platform")}</span>
@@ -4824,8 +3180,7 @@ function App() {
                     path: "M8.824 7.287c.008 0 .004 0 0 0zm-2.8-1.4c.006 0 .003 0 0 0zm16.754 2.161c-.505-1.215-1.53-2.528-2.333-2.943.654 1.283 1.033 2.57 1.177 3.53l.002.02c-1.314-3.278-3.544-4.6-5.366-7.477-.091-.147-.184-.292-.273-.446a3.545 3.545 0 01-.13-.24 2.118 2.118 0 01-.172-.46.03.03 0 00-.027-.03.038.038 0 00-.021 0l-.006.001a.037.037 0 00-.01.005L15.624 0c-2.585 1.515-3.657 4.168-3.932 5.856a6.197 6.197 0 00-2.305.587.297.297 0 00-.147.37c.057.162.24.24.396.17a5.622 5.622 0 012.008-.523l.067-.005a5.847 5.847 0 011.957.222l.095.03a5.816 5.816 0 01.616.228c.08.036.16.073.238.112l.107.055a5.835 5.835 0 01.368.211 5.953 5.953 0 012.034 2.104c-.62-.437-1.733-.868-2.803-.681 4.183 2.09 3.06 9.292-2.737 9.02a5.164 5.164 0 01-1.513-.292 4.42 4.42 0 01-.538-.232c-1.42-.735-2.593-2.121-2.74-3.806 0 0 .537-2 3.845-2 .357 0 1.38-.998 1.398-1.287-.005-.095-2.029-.9-2.817-1.677-.422-.416-.622-.616-.8-.767a3.47 3.47 0 00-.301-.227 5.388 5.388 0 01-.032-2.842c-1.195.544-2.124 1.403-2.8 2.163h-.006c-.46-.584-.428-2.51-.402-2.913-.006-.025-.343.176-.389.206-.406.29-.787.616-1.136.974-.397.403-.76.839-1.085 1.303a9.816 9.816 0 00-1.562 3.52c-.003.013-.11.487-.19 1.073-.013.09-.026.181-.037.272a7.8 7.8 0 00-.069.667l-.002.034-.023.387-.001.06C.386 18.795 5.593 24 12.016 24c5.752 0 10.527-4.176 11.463-9.661.02-.149.035-.298.052-.448.232-1.994-.025-4.09-.753-5.844z",
                   },
                 ] as const).map(({ engine, label, path }) => {
-                  // The help text names the engine that this computer and this form create.
-                  const runtime = browserLabel(engine, appMode?.legacyRemote ? "" : appMode?.chromiumRuntime ?? form.chromiumRuntime);
+                  const runtime = browserLabel(engine, appMode?.chromiumRuntime ?? form.chromiumRuntime);
                   return (
                   <div className="browser-option" key={engine}>
                     <label className="browser-card">
@@ -4838,7 +3193,7 @@ function App() {
                   );
                 })}
               </div>
-              {form.engine === "chromium" && !appMode?.legacyRemote && !appMode?.chromiumRuntime && (
+              {form.engine === "chromium" && !appMode?.chromiumRuntime && (
                 <label className="fld">
                   <span>{t("Chrome version")}</span>
                   <select value={form.chromiumRuntime} onChange={(e) => setF("chromiumRuntime", e.target.value as "" | "aliasmode")}>
@@ -4866,17 +3221,11 @@ function App() {
                 </summary>
                 <div className="proxy-settings">
                   <div className="segmented" role="radiogroup" aria-label={t("Network mode")}>
-                    {(isCloudMode
-                      ? ([
-                          { key: "direct", label: "Direct (no proxy)" },
-                          { key: "node", label: "Proxy node" },
-                        ] as const)
-                      : ([
-                          { key: "direct", label: "Direct (no proxy)" },
-                          { key: "local-clash", label: "Local Clash" },
-                          { key: "node", label: "Proxy node" },
-                        ] as const)
-                    ).map((opt) => (
+                    {([
+                      { key: "direct", label: "Direct (no proxy)" },
+                      { key: "local-clash", label: "Local Clash" },
+                      { key: "node", label: "Proxy node" },
+                    ] as const).map((opt) => (
                       <button
                         key={opt.key}
                         type="button"
@@ -4902,27 +3251,6 @@ function App() {
 
                   {form.proxyMode === "node" && (
                     <>
-                      {sortedPickerNodes.length > 0 && (
-                        <label className="fld">
-                          <span>{t("Pick from node pool")}</span>
-                          <select value="" onChange={(e) => {
-                            const node = poolPickerNodes.find((n) => n.id === e.target.value);
-                            if (!node) return;
-                            const seq = ++createPrimaryRevealSeqRef.current;
-                            void revealProxyPoolNode(node.id).then((revealed) => {
-                              if (createPrimaryRevealSeqRef.current !== seq) return;
-                              applyProxyPaste(revealed.value, revealed.type, revealed.mihomo, revealed.label, true);
-                            }).catch((err) => {
-                              if (createPrimaryRevealSeqRef.current === seq) setCreateErr(String(err));
-                            });
-                          }}>
-                            <option value="">{t("Select a saved node…")}</option>
-                            {sortedPickerNodes.map((n) => (
-                              <option key={n.id} value={n.id}>{formatPoolPickerOption(n, t)}</option>
-                            ))}
-                          </select>
-                        </label>
-                      )}
                       <div className="proxy-paste-row">
                         <label className="fld grow">
                           <span>{t("Paste proxy to autofill")} <span className="muted">{t("(select type first · host:port:username:password)")}</span></span>
@@ -4946,25 +3274,10 @@ function App() {
                         <label className="fld type">
                           <span>{t("Proxy type")}</span>
                           <select value={form.proxyType} onChange={(e) => setF("proxyType", e.target.value)}>
-                            <option value="http">http</option>
-                            <option value="https">https</option>
-                            <option value="socks5">socks5</option>
-                            <option value="vless">vless</option>
-                            <option value="vmess">vmess</option>
-                            <option value="trojan">trojan</option>
-                            <option value="ss">ss</option>
-                            <option value="hysteria2">hysteria2</option>
-                            <option value="tuic">tuic</option>
-                            <option value="wireguard">wireguard</option>
-                            <option value="anytls">anytls</option>
-                            <option value="snell">snell</option>
-                            <option value="ssr">ssr</option>
-                            <option value="hysteria">hysteria</option>
-                            <option value="ssh">ssh</option>
-                            <option value="mieru">mieru</option>
+                            {DIRECT_PROXY_TYPES.map((proto) => <option key={proto} value={proto}>{proto}</option>)}
                           </select>
                         </label>
-                        {isMihomoUriType(form.proxyType) && !(form.mihomo && !form.uri.trim()) ? (
+                        {isMihomoUriType(form.proxyType) ? (
                           <label className="fld grow">
                             <span>{t("Share URI")}</span>
                             <input value={form.uri} placeholder={t("Paste vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, or anytls://")} onChange={(e) => setF("uri", e.target.value)} />
@@ -4988,7 +3301,7 @@ function App() {
                           <label className="fld grow"><span>{t("Proxy pass")}</span><input type="password" value={form.pass} onChange={(e) => setF("pass", e.target.value)} /></label>
                         </div>
                       )}
-                      {!isCloudMode && <details className="fingerprint-settings" open={form.preProxyMode !== "none"}>
+                      <details className="fingerprint-settings" open={form.preProxyMode !== "none"}>
                         <summary>
                           <span>{t("Pre-proxy (chain routing)")}</span>
                           <span className="automatic-badge">
@@ -5023,56 +3336,18 @@ function App() {
                             <small>{t("Chains this landing node over your local Clash ({url}) so unreachable residential proxies connect cleanly.", { url: localNetwork.localClashUrl })}</small>
                           )}
                           {form.preProxyMode === "node" && (
-                            <>
-                              {sortedPickerNodes.length > 0 && (
-                                <label className="fld">
-                                  <span>{t("Pick from node pool")}</span>
-                                  <select value="" onChange={(e) => {
-                                    const node = poolPickerNodes.find((n) => n.id === e.target.value);
-                                    if (!node) return;
-                                    const seq = ++createPreRevealSeqRef.current;
-                                    void revealProxyPoolNode(node.id).then((revealed) => {
-                                      if (createPreRevealSeqRef.current !== seq) return;
-                                      resetCreateProxyCheck();
-                                      setForm((f) => ({
-                                        ...f,
-                                        preProxyType: revealed.type,
-                                        preProxy: revealed.value,
-                                        preProxyMihomo: revealed.mihomo
-                                          ? {
-                                              type: revealed.type,
-                                              host: node.host,
-                                              port: node.port,
-                                              ...(/^[a-z][a-z0-9+.-]*:\/\//i.test(revealed.value) ? { uri: revealed.value } : {}),
-                                              ...(revealed.label ? { label: revealed.label } : {}),
-                                              mihomo: revealed.mihomo,
-                                            }
-                                          : undefined,
-                                      }));
-                                    }).catch((err) => {
-                                      if (createPreRevealSeqRef.current === seq) setCreateErr(String(err));
-                                    });
-                                  }}>
-                                    <option value="">{t("Select a saved node…")}</option>
-                                    {sortedPickerNodes.map((n) => (
-                                      <option key={n.id} value={n.id}>{formatPoolPickerOption(n, t)}</option>
-                                    ))}
-                                  </select>
-                                </label>
+                            <div className="fld-row">
+                              <label className="fld grow">
+                                <span>{t("Pre-proxy address or URI")}</span>
+                                <input value={form.preProxy} placeholder={t("Optional · paste vless://, trojan://, hy2://, socks5:// or host:port:user:pass")} onChange={(e) => setF("preProxy", e.target.value)} />
+                              </label>
+                              {form.preProxy.trim() && (
+                                <button type="button" className="btn ghost" onClick={() => { setF("preProxy", ""); setF("preProxyMode", "none"); }}>{t("Clear pre-proxy")}</button>
                               )}
-                              <div className="fld-row">
-                                <label className="fld grow">
-                                  <span>{t("Pre-proxy address or URI")}</span>
-                                  <input value={form.preProxy} placeholder={t("Optional · paste vless://, trojan://, hy2://, socks5:// or host:port:user:pass")} onChange={(e) => setF("preProxy", e.target.value)} />
-                                </label>
-                                {form.preProxy.trim() && (
-                                  <button type="button" className="btn ghost" onClick={() => { setF("preProxy", ""); setF("preProxyMode", "none"); }}>{t("Clear pre-proxy")}</button>
-                                )}
-                              </div>
-                            </>
+                            </div>
                           )}
                         </div>
-                      </details>}
+                      </details>
                     </>
                   )}
 
@@ -5093,7 +3368,7 @@ function App() {
                 </div>
               </details>
               <ProxyCheckFeedback hasProxy={createHasProxy} state={createProxyCheck} />
-              <FingerprintSettings engine={form.engine} chromiumRuntime={appMode?.legacyRemote ? "" : appMode?.chromiumRuntime ?? form.chromiumRuntime} screen={form.screen} onScreenChange={(value) => setF("screen", value)} platformOs={form.platformOs} onPlatformOsChange={(value) => setF("platformOs", value)} />
+              <FingerprintSettings engine={form.engine} chromiumRuntime={appMode?.chromiumRuntime ?? form.chromiumRuntime} screen={form.screen} onScreenChange={(value) => setF("screen", value)} platformOs={form.platformOs} onPlatformOsChange={(value) => setF("platformOs", value)} />
             </div>
             <div className="modal-foot">
               <button className="btn ghost" onClick={closeCreate}>{t("Cancel")}</button>
@@ -5104,8 +3379,6 @@ function App() {
       )}
 
       {editId && (
-        /* Form dialog: a stray backdrop click must not discard typed input —
-           close via Cancel, the X, or Escape (the backdrop has no onClick). */
         <div className="modal-backdrop">
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="edit-profile-title" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head" id="edit-profile-title">
@@ -5119,14 +3392,12 @@ function App() {
               ) : (
                 <>
                   {editForm.proxyError && <div className="modal-err"><Icon name="alert" className="sm" />Stored proxy quarantined: {editForm.proxyError}. Replace it below or clear the field.</div>}
-                  {(editLive || (!isCloudMode && editRunning)) && (
+                  {editRunning && (
                     <p className="hint" role="status">
-                      {editLive
-                        ? t("This browser is open. Changes save to this device now and sync to Cloud when it closes. Proxy and fingerprint changes apply at the next start.")
-                        : t("This browser is open. Changes save now. Proxy and fingerprint changes apply at the next start.")}
+                      {t("This browser is open. Changes save now. Proxy and fingerprint changes apply at the next start.")}
                     </p>
                   )}
-                  {!isCloudMode && editMobile && (
+                  {editMobile && (
                     <div className="persona-warning">
                       <strong><Icon name="warning" className="sm" />{t("Imported mobile persona cannot open safely")}</strong>
                       <span>
@@ -5146,26 +3417,22 @@ function App() {
                       <span>{t("Name")}</span>
                       <input value={editForm.name ?? ""} onChange={(e) => setEF("name", e.target.value)} />
                     </label>
-                    {!isCloudMode && (
-                      <label className="fld no">
-                        <span>{t("Custom NO.")}</span>
-                        <input
-                          value={editForm.customNo ?? ""}
-                          inputMode="numeric"
-                          maxLength={MAX_CUSTOM_NO}
-                          placeholder={editSerial != null ? String(editSerial) : "auto"}
-                          onChange={(e) => setEF("customNo", e.target.value.replace(/\D/g, "").slice(0, MAX_CUSTOM_NO))}
-                        />
-                        <small>{t("Digits only · blank uses the serial")}</small>
-                      </label>
-                    )}
+                    <label className="fld no">
+                      <span>{t("Custom NO.")}</span>
+                      <input
+                        value={editForm.customNo ?? ""}
+                        inputMode="numeric"
+                        maxLength={MAX_CUSTOM_NO}
+                        placeholder={editSerial != null ? String(editSerial) : "auto"}
+                        onChange={(e) => setEF("customNo", e.target.value.replace(/\D/g, "").slice(0, MAX_CUSTOM_NO))}
+                      />
+                      <small>{t("Digits only · blank uses the serial")}</small>
+                    </label>
                   </div>
                   <div className="fld-row">
                     <label className="fld grow">
                       <span>{t("Folder")}</span>
-                      {canEditGroup(profiles.find((profile) => profile.id === editId)?.group ?? "")
-                        ? <GroupPicker value={editForm.group ?? ""} onChange={(v) => setEF("group", v)} groups={editableGroups} allowCreate={!isCloudMode} />
-                        : <input value={editForm.group ?? ""} readOnly />}
+                      <GroupPicker value={editForm.group ?? ""} onChange={(v) => setEF("group", v)} groups={existingGroups} allowCreate />
                     </label>
                     <label className="fld grow">
                       <span>{t("Platform")}</span>
@@ -5187,17 +3454,11 @@ function App() {
                   <div className="fld">
                     <span>{t("Network & Proxy")}</span>
                     <div className="segmented" role="radiogroup" aria-label={t("Network mode")}>
-                      {(isCloudMode
-                        ? ([
-                            { key: "direct", label: "Direct (no proxy)" },
-                            { key: "node", label: "Proxy node" },
-                          ] as const)
-                        : ([
-                            { key: "direct", label: "Direct (no proxy)" },
-                            { key: "local-clash", label: "Local Clash" },
-                            { key: "node", label: "Proxy node" },
-                          ] as const)
-                      ).map((opt) => (
+                      {([
+                        { key: "direct", label: "Direct (no proxy)" },
+                        { key: "local-clash", label: "Local Clash" },
+                        { key: "node", label: "Proxy node" },
+                      ] as const).map((opt) => (
                         <button
                           key={opt.key}
                           type="button"
@@ -5219,60 +3480,14 @@ function App() {
                   )}
                   {(editForm.proxyMode ?? "direct") === "node" && (
                     <>
-                      {sortedPickerNodes.length > 0 && (
-                        <label className="fld">
-                          <span>{t("Pick from node pool")}</span>
-                          <select value="" onChange={(e) => {
-                            const node = poolPickerNodes.find((n) => n.id === e.target.value);
-                            if (!node) return;
-                            const targetEditId = editId;
-                            const seq = ++editPrimaryRevealSeqRef.current;
-                            void revealProxyPoolNode(node.id).then((revealed) => {
-                              if (editFetchId.current !== targetEditId || editPrimaryRevealSeqRef.current !== seq) return;
-                              resetEditProxyCheck();
-                              setTimezoneBusy(false);
-                              setEditForm((f) => ({ ...f, proxyType: revealed.type, proxy: revealed.value }));
-                              setEditProxyMihomo(revealed.mihomo
-                                ? {
-                                    type: revealed.type,
-                                    host: node.host,
-                                    port: node.port,
-                                    ...(/^[a-z][a-z0-9+.-]*:\/\//i.test(revealed.value) ? { uri: revealed.value } : {}),
-                                    ...(revealed.label ? { label: revealed.label } : {}),
-                                    mihomo: revealed.mihomo,
-                                  }
-                                : null);
-                            }).catch((err) => {
-                              if (editFetchId.current === targetEditId && editPrimaryRevealSeqRef.current === seq) setEditErr(String(err));
-                            });
-                          }}>
-                            <option value="">{t("Select a saved node…")}</option>
-                            {sortedPickerNodes.map((n) => (
-                              <option key={n.id} value={n.id}>{formatPoolPickerOption(n, t)}</option>
-                            ))}
-                          </select>
-                        </label>
-                      )}
                       <div className="fld-row">
                         <label className="fld type">
                           <span>{t("Proxy type")}</span>
                           <select value={editForm.proxyType ?? "http"} onChange={(e) => setEF("proxyType", e.target.value)}>
-                            <option value="http">http</option>
-                            <option value="https">https</option>
-                            <option value="socks5">socks5</option>
-                            <option value="vless">vless</option>
-                            <option value="vmess">vmess</option>
-                            <option value="trojan">trojan</option>
-                            <option value="ss">ss</option>
-                            <option value="hysteria2">hysteria2</option>
-                            <option value="tuic">tuic</option>
-                            <option value="wireguard">wireguard</option>
-                            <option value="anytls">anytls</option>
-                            <option value="snell">snell</option>
-                            <option value="ssr">ssr</option>
-                            <option value="hysteria">hysteria</option>
-                            <option value="ssh">ssh</option>
-                            <option value="mieru">mieru</option>
+                            {DIRECT_PROXY_TYPES.map((proto) => <option key={proto} value={proto}>{proto}</option>)}
+                            {editForm.proxyType && !(DIRECT_PROXY_TYPES as readonly string[]).includes(editForm.proxyType) && (
+                              <option value={editForm.proxyType}>{editForm.proxyType}</option>
+                            )}
                           </select>
                         </label>
                         <label className="fld grow">
@@ -5281,7 +3496,7 @@ function App() {
                           <small>{t("Independent proxy routed via Mihomo (bypasses Clash TUN when DIRECT rule is set).")}</small>
                         </label>
                       </div>
-                      {!isCloudMode && <details className="fingerprint-settings" open={(editForm.preProxyMode ?? "none") !== "none"}>
+                      <details className="fingerprint-settings" open={(editForm.preProxyMode ?? "none") !== "none"}>
                         <summary>
                           <span>{t("Pre-proxy (chain routing)")}</span>
                           <span className="automatic-badge">
@@ -5316,54 +3531,18 @@ function App() {
                             <small>{t("Chains this landing node over your local Clash ({url}) so unreachable residential proxies connect cleanly.", { url: localNetwork.localClashUrl })}</small>
                           )}
                           {editForm.preProxyMode === "node" && (
-                            <>
-                              {sortedPickerNodes.length > 0 && (
-                                <label className="fld">
-                                  <span>{t("Pick from node pool")}</span>
-                                  <select value="" onChange={(e) => {
-                                    const node = poolPickerNodes.find((n) => n.id === e.target.value);
-                                    if (!node) return;
-                                    const targetEditId = editId;
-                                    const seq = ++editPreRevealSeqRef.current;
-                                    void revealProxyPoolNode(node.id).then((revealed) => {
-                                      if (editFetchId.current !== targetEditId || editPreRevealSeqRef.current !== seq) return;
-                                      resetEditProxyCheck();
-                                      setTimezoneBusy(false);
-                                      setEditForm((f) => ({ ...f, preProxyType: revealed.type, preProxy: revealed.value }));
-                                      setEditPreProxyMihomo(revealed.mihomo
-                                        ? {
-                                            type: revealed.type,
-                                            host: node.host,
-                                            port: node.port,
-                                            ...(/^[a-z][a-z0-9+.-]*:\/\//i.test(revealed.value) ? { uri: revealed.value } : {}),
-                                            ...(revealed.label ? { label: revealed.label } : {}),
-                                            mihomo: revealed.mihomo,
-                                          }
-                                        : null);
-                                    }).catch((err) => {
-                                      if (editFetchId.current === targetEditId && editPreRevealSeqRef.current === seq) setEditErr(String(err));
-                                    });
-                                  }}>
-                                    <option value="">{t("Select a saved node…")}</option>
-                                    {sortedPickerNodes.map((n) => (
-                                      <option key={n.id} value={n.id}>{formatPoolPickerOption(n, t)}</option>
-                                    ))}
-                                  </select>
-                                </label>
+                            <div className="fld-row">
+                              <label className="fld grow">
+                                <span>{t("Pre-proxy address or URI")}</span>
+                                <input value={editForm.preProxy ?? ""} placeholder={t("Optional · paste vless://, trojan://, hy2://, socks5:// or host:port:user:pass")} onChange={(e) => setEF("preProxy", e.target.value)} />
+                              </label>
+                              {(editForm.preProxy ?? "").trim() && (
+                                <button type="button" className="btn ghost" onClick={() => { setEF("preProxy", ""); setEF("preProxyMode", "none"); }}>{t("Clear pre-proxy")}</button>
                               )}
-                              <div className="fld-row">
-                                <label className="fld grow">
-                                  <span>{t("Pre-proxy address or URI")}</span>
-                                  <input value={editForm.preProxy ?? ""} placeholder={t("Optional · paste vless://, trojan://, hy2://, socks5:// or host:port:user:pass")} onChange={(e) => setEF("preProxy", e.target.value)} />
-                                </label>
-                                {(editForm.preProxy ?? "").trim() && (
-                                  <button type="button" className="btn ghost" onClick={() => { setEF("preProxy", ""); setEF("preProxyMode", "none"); }}>{t("Clear pre-proxy")}</button>
-                                )}
-                              </div>
-                            </>
+                            </div>
                           )}
                         </div>
-                      </details>}
+                      </details>
                     </>
                   )}
                   {(editForm.proxyMode ?? "direct") !== "direct" && (
@@ -5381,24 +3560,20 @@ function App() {
                     </div>
                   )}
                   <ProxyCheckFeedback hasProxy={editHasProxy} state={editProxyCheck} />
-                  {!isCloudMode && !appMode?.legacyRemote && (
-                    <>
-                      <div className="proxy-check-actions">
-                        <button
-                          type="button"
-                          className="btn proxy-check-btn"
-                          disabled={timezoneBusy || editSaving || editProxyChanged || !!editForm.proxyError || editLive}
-                          onClick={refreshEditedTimezone}
-                        >
-                          <Icon name="activity" className="sm" />
-                          {timezoneBusy ? t("Looking up timezone and language…") : editHasProxy ? t("Set timezone and language from proxy") : t("Use current connection timezone and language")}
-                        </button>
-                      </div>
-                      <p className="hint">{editProxyChanged
-                        ? t("Save proxy changes before setting the timezone.")
-                        : t("This action saves the timezone immediately. It applies the next time this profile opens.")}</p>
-                    </>
-                  )}
+                  <div className="proxy-check-actions">
+                    <button
+                      type="button"
+                      className="btn proxy-check-btn"
+                      disabled={timezoneBusy || editSaving || editProxyChanged || !!editForm.proxyError}
+                      onClick={refreshEditedTimezone}
+                    >
+                      <Icon name="activity" className="sm" />
+                      {timezoneBusy ? t("Looking up timezone and language…") : editHasProxy ? t("Set timezone and language from proxy") : t("Use current connection timezone and language")}
+                    </button>
+                  </div>
+                  <p className="hint">{editProxyChanged
+                    ? t("Save proxy changes before setting the timezone.")
+                    : t("This action saves the timezone immediately. It applies the next time this profile opens.")}</p>
                   {editForm.locale && localeTimezoneMismatch(editForm.locale, editForm.timezone ?? "") && (
                     <p className="hint">{t("This language does not match the timezone's country. Use “Set timezone and language from proxy” to match them.")}</p>
                   )}
@@ -5411,7 +3586,7 @@ function App() {
                     <CopyField label={t("Email password")} value={editForm.emailPassword ?? ""} onChange={(value) => setEF("emailPassword", value)} />
                   </div>
                   <CopyField label={t("2FA secret")} value={editForm.twofa ?? ""} onChange={(value) => setEF("twofa", value)} />
-                  {!isCloudMode && editTotp && (
+                  {editTotp && (
                     <div className="authrow">
                       <span className="authlabel">{t("Authenticator")}</span>
                       <span className="authcode">{editTotp.code.slice(0, 3)} {editTotp.code.slice(3)}</span>
@@ -5429,7 +3604,7 @@ function App() {
                     cores={editForm.cores ?? ""} onCoresChange={(value) => setEF("cores", value)}
                     seed={editForm.fingerprintSeed ?? ""} onSeedChange={(value) => setEF("fingerprintSeed", value)}
                     disabled={editSaving || timezoneBusy}
-                    onUndo={() => setEditForm((form) => ({ ...form, ...editInitialFingerprint }))}
+                    onUndo={() => setEditForm((cur) => ({ ...cur, ...editInitialFingerprint }))}
                     hardware={editHardware}
                   />}
                   {editExtensionChoices.length > 0 && (
@@ -5461,8 +3636,6 @@ function App() {
       )}
 
       {showBulk && (
-        /* Form dialog: a stray backdrop click must not discard typed input —
-           close via Cancel, the X, or Escape (the backdrop has no onClick). */
         <div className="modal-backdrop">
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
@@ -5557,8 +3730,8 @@ function App() {
 
               <div className="fld-row">
                 <label className="fld grow">
-                  <span>{isCloudMode ? t("Destination folder") : t("Assign to group")}</span>
-                  <GroupPicker value={bulkGroup} onChange={setBulkGroup} groups={isCloudMode ? editableGroups : existingGroups} allowCreate={!isCloudMode} />
+                  <span>{t("Assign to group")}</span>
+                  <GroupPicker value={bulkGroup} onChange={setBulkGroup} groups={existingGroups} allowCreate />
                 </label>
                 <label className="fld grow">
                   <span>{t("Platform")}</span>
@@ -5586,7 +3759,7 @@ function App() {
               </button>
               <span className="spacer" />
               <button className="btn ghost" onClick={closeBulk}>{t("Cancel")}</button>
-              <button className="btn primary" disabled={bulkBusy || (!bulkFiles.length && !bulkText.trim()) || (isCloudMode && !bulkGroup)} onClick={submitBulk}>
+              <button className="btn primary" disabled={bulkBusy || (!bulkFiles.length && !bulkText.trim())} onClick={submitBulk}>
                 <Icon name="fileImport" className="sm" />{bulkBusy ? t("Importing…") : t("Import profiles")}
               </button>
             </div>
@@ -5595,8 +3768,6 @@ function App() {
       )}
 
       {showUpdate && (
-        /* Form dialog: a stray backdrop click must not discard typed input —
-           close via Cancel, the X, or Escape (the backdrop has no onClick). */
         <div className="modal-backdrop">
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">{t("Update profiles from file")}<button type="button" className="modal-close" aria-label={t("Close")} onClick={() => setShowUpdate(false)}><Icon name="close" className="sm" /></button></div>
@@ -5604,11 +3775,10 @@ function App() {
               {updateErr && <div className="modal-err"><Icon name="alert" className="sm" />{updateErr}</div>}
               {updateResult && <div className="modal-ok"><Icon name="check" className="sm" />{updateResult}</div>}
               <ol className="steps">
-                <li><b>{t("Export")}</b> {t("the profiles you want to change — that gives you a file with each profile's")} — that gives you a file with each profile's <code>id</code> {t("(how rows are matched).")}</li>
+                <li><b>{t("Export")}</b> {t("the profiles you want to change — that gives you a file with each profile's")} <code>id</code> {t("(how rows are matched).")}</li>
                 <li><b>{t("Edit")}</b> {t("the columns you want (name, username, password, 2FA, proxy…). Keep the")} <code>id</code> {t("column; delete any column you don't want to touch.")}</li>
-                {!isCloudMode && <li>{t("Add a")} <code>custom_no</code> {t("column to renumber profiles in bulk — that number shows in the roster and in the launched browser's window title.")}</li>}
+                <li>{t("Add a")} <code>custom_no</code> {t("column to renumber profiles in bulk — that number shows in the roster and in the launched browser's window title.")}</li>
                 <li><b>{t("Re-upload")}</b> {t("the edited file below. IDs in the file determine which profiles change, not the current selection. Cookies &amp; fingerprints are preserved — editing a")} <code>cookie</code> or <code>ua</code> {t("column has no effect.")}</li>
-                {isCloudMode && <li>{t("Close profiles before updating. Each Cloud profile saves separately; successful updates remain saved if other profiles fail.")}</li>}
               </ol>
               <div className="updexport">
                 {selected.size > 0 ? (
@@ -5663,9 +3833,6 @@ function App() {
 }
 
 const rootElement = document.getElementById("root")!;
-// The desktop shell opens outside links itself, from its allowlist. Its shell plugin also listens on
-// <body>: it cancels the click and asks for a command that AliasMode does not grant, so the link does
-// nothing. Stop the click here, so every outside link takes the allowlist path.
 rootElement.addEventListener("click", (event) => {
   if (event.target instanceof Element && event.target.closest('a[target="_blank"]')) event.stopPropagation();
 });

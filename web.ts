@@ -1,5 +1,5 @@
 /**
- * Dashboard + API server. Serves the Phase A web UI at "/" and routes
+ * Dashboard + API server. Serves the local web UI at "/" and routes
  * `/ui/api/*` to the dashboard API, with the AdsPower-compatible API
  * (handleRequest) as the fallback — so automation `/api/v1|v2/*` calls are
  * unaffected. The HTML import lives only here so unit tests (which import
@@ -10,20 +10,10 @@ import { join } from "node:path";
 import index from "./web/index.html";
 import { profileDisplayNo, type Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
-import type { RemoteCoordinator } from "./remote.ts";
 import type { AppConfigStore } from "./app-config.ts";
-import type { CloudAuthRuntime } from "./cloud-auth.ts";
-import type { CloudConnectionRuntime } from "./cloud-connection.ts";
-import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
-import type { McpTunnelLifecycle } from "./mcp-tunnel.ts";
-import type { PendingSyncRuntime } from "./pending-sync.ts";
 import type { StatePaths } from "./paths.ts";
 import {
   handleRequest,
-  handleRemoteBrowserControl,
-  handleCloudBrowserControl,
-  handleAutomationHealthSnapshot,
-  isAdsPowerBrowserControl,
   isLoopbackAddress,
   type BrowserLifecycleContext,
 } from "./server.ts";
@@ -32,10 +22,8 @@ import { ScriptLibrary, ScriptSupervisor, prefetchPythonFor } from "./scripts.ts
 import { PythonRuntime } from "./python-runtime.ts";
 import { resolvePlaywrightRuntime } from "./playwright-runtime.ts";
 
-import { exitTimezoneForEdit, handleUserApi, profileWithEdits, type ProfileRoster } from "./adspower-users.ts";
-import { flattenProxyChain } from "./mihomo-config.ts";
-import { proxyDisplaySummary, proxyUrl } from "./proxy.ts";
-import { CloudProfileEditor } from "./cloud-profile-editor.ts";
+import { handleUserApi } from "./adspower-users.ts";
+import { proxyDisplaySummary } from "./proxy.ts";
 import {
   AGENT_CONTROL_MAX_MESSAGE_BYTES,
   AGENT_CONTROL_PATH,
@@ -53,23 +41,15 @@ import {
 export interface DashboardServerOptions {
   launcher: Launcher;
   store: ProfileStore;
-  /** When set, the dashboard routes profiles/open/close/import/move via the hub. */
-  remote?: RemoteCoordinator | null;
   appConfig?: AppConfigStore;
   paths?: StatePaths;
-  defaultCloudUrl?: string;
-  cloudAuth?: CloudAuthRuntime;
-  cloudConnection?: CloudConnectionRuntime;
-  pendingSync?: PendingSyncRuntime;
-  cloudBrowser?: CloudBrowserLifecycle;
-  mcpTunnel?: McpTunnelLifecycle;
   port?: number;
   /** Optional fallback ports to try if the default loopback port is unavailable (e.g. Windows excluded ranges). */
   fallbackPorts?: readonly number[];
   /**
    * Bind address. Loopback only by default — the dashboard and API are
    * unauthenticated and can start/stop browsers, so they must not be reachable
-   * from other hosts. Remote access is Phase B (VPS behind Tailscale + auth).
+   * from other hosts.
    */
   hostname?: string;
   log?: (msg: string) => void;
@@ -103,7 +83,7 @@ function isAllowedLoopbackHostHeader(hostHeader: string | null): boolean {
   return host === "localhost" || host === "127.0.0.1";
 }
 
-/** Reject cross-site / cross-origin browser requests targeting local loopback automation APIs (P1-6 fix). */
+/** Reject cross-site / cross-origin browser requests targeting local loopback automation APIs. */
 function rejectCrossSiteBrowserRequest(req: Request): Response | null {
   const origin = req.headers.get("origin");
   if (origin !== null && origin !== new URL(req.url).origin) {
@@ -129,13 +109,10 @@ function renderProfileCard(store: ProfileStore, id: string): Response {
   const p = store.getProfile(id);
   if (!p) return new Response("unknown profile", { status: 404, headers: { "content-type": "text/plain" } });
   const engine = typeof p === "object" && "engine" in p && p.engine === "firefox" ? "firefox" : "chromium";
-  // Named as in the dashboard.
   const browser = engine === "firefox" ? "AliasMode Firefox" : p.chromiumRuntime ? "AliasMode Chromium" : "CloakBrowser";
   const capabilities = engine === "firefox"
     ? "Native Firefox profile · Playwright, MCP, and Firefox add-ons"
     : "CDP, PDF, and Chrome extensions";
-  // Same number the browser window title and identity bookmark show: the
-  // operator's custom NO. first, the store serial as fallback.
   const no = profileDisplayNo(p.customNo, store.getSerial(id)) ?? "?";
   const proxy = p.proxy ? proxyDisplaySummary(p.proxy) : "none";
   const title = `${p.name || "profile"} · #${no}`;
@@ -152,7 +129,7 @@ function renderProfileCard(store: ProfileStore, id: string): Response {
 <body>
   <div class="hero"><div class="browser">${escapeHtml(browser)}</div><div class="capabilities">${escapeHtml(capabilities)}</div></div>
   <div class="card">
-    <h2>Account</h2>
+    <h2>Profile</h2>
     <div class="row"><span class="k">Name</span><span class="v">${escapeHtml(p.name)}</span></div>
     <div class="row"><span class="k">Profile No / ID</span><span class="v">${escapeHtml(no)} / ${escapeHtml(id)}</span></div>
     <div class="row"><span class="k">Group</span><span class="v">${escapeHtml(p.group) || "—"}</span></div>
@@ -165,109 +142,14 @@ function renderProfileCard(store: ProfileStore, id: string): Response {
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
-function cloudAutomationError(req: Request, opts: DashboardServerOptions): Response | null {
-  if (opts.appConfig?.read().mode !== "cloud" || opts.remote) return null;
-  const pathname = new URL(req.url).pathname;
-  if (
-    opts.cloudBrowser &&
-    (pathname === "/api/v1/status" || pathname === "/status" || isAdsPowerBrowserControl(pathname) ||
-      isCloudProfileRoute(req))
-  ) {
-    return null;
-  }
-  return Response.json(
-    { ok: false, error: "AliasMode Cloud does not expose this local API route" },
-    { status: 503 },
-  );
-}
-
-function automationHealthResponse(
-  req: Request,
-  clientAddress: string | undefined,
-  remote: RemoteCoordinator | null | undefined,
-): Response | Promise<Response> | null {
-  if (new URL(req.url).pathname !== "/api/xactions/health-snapshot") return null;
-  if (!isLoopbackAddress(clientAddress)) {
-    return Response.json({ ok: false, error: "loopback access only" }, { status: 403 });
-  }
-  if (!remote) {
-    return Response.json({ ok: false, error: "remote hub is not configured" }, { status: 503 });
-  }
-  return handleAutomationHealthSnapshot(req, remote);
-}
-
-/** AdsPower list/create/update routes backed by Cloud folders and profiles. */
-function isCloudProfileRoute(req: Request): boolean {
-  const pathname = new URL(req.url).pathname;
-  return (req.method === "GET" && (pathname === "/api/v1/group/list" || pathname === "/api/v1/user/list")) ||
-    (req.method === "POST" && (pathname === "/api/v1/group/create" || pathname === "/api/v1/user/create" ||
-      pathname === "/api/v1/user/update"));
-}
-
 async function handleAutomationRequest(
   req: Request,
   opts: DashboardServerOptions,
   lifecycle: BrowserLifecycleContext,
 ): Promise<Response> {
   const { launcher, store } = opts;
-  if (!opts.remote && opts.cloudBrowser && isCloudProfileRoute(req)) {
-    const cloudBrowser = opts.cloudBrowser;
-    try {
-      const listGroups = async () => {
-        if (!opts.cloudConnection) throw new Error("Cloud connection is unavailable");
-        const { folders } = await opts.cloudConnection.client.listFolders();
-        return folders.filter((folder) => folder.archivedAt === null).map((folder) => folder.name);
-      };
-      const roster: ProfileRoster = {
-        listProfiles: async () => (await cloudBrowser.listRoster()).profiles,
-        listGroups,
-        createGroup: async (name) => {
-          if (!(await listGroups()).includes(name)) await opts.cloudConnection!.client.createFolder(name);
-        },
-        createProfile: (profile) => {
-          if (profile.proxy && flattenProxyChain(profile.proxy).some((hop) => hop.mode === "local-clash")) {
-            throw new Error("Local Clash proxy is only available in Local mode");
-          }
-          return cloudBrowser.create(profile);
-        },
-        // Same paths as the Edit dialog: a profile open on this device is edited
-        // live and its session sync carries the change; a closed one is saved to Cloud.
-        updateProfile: async (id, edits) => {
-          if ("proxy" in edits && edits.proxy && flattenProxyChain(edits.proxy).some((hop) => hop.mode === "local-clash")) {
-            throw new Error("Local Clash proxy is only available in Local mode");
-          }
-          if (cloudBrowser.canEditLive?.(id) === true) {
-            const live = store.getProfile(id);
-            if (!live) throw new Error(`no such profile: ${id}`);
-            const timezone = await exitTimezoneForEdit(live, edits);
-            if (!(await cloudBrowser.commitLiveEdit?.(profileWithEdits(live, edits, timezone)))) {
-              throw new Error("the browser just closed; retry the update");
-            }
-            return;
-          }
-          if (!opts.cloudConnection) throw new Error("Cloud connection is unavailable");
-          const editor = new CloudProfileEditor(opts.cloudConnection.client, store);
-          const { expectedVersion } = await editor.get(id);
-          // The Cloud editor takes the Edit dialog's proxy text and looks up the new proxy's timezone.
-          const { proxy, ...set } = edits;
-          await editor.save(id, expectedVersion, "proxy" in edits ? { ...set, proxy: proxy ? proxyUrl(proxy) : "" } : set);
-        },
-      };
-      const users = await handleUserApi(req, launcher, store, null, undefined, roster);
-      if (users) return users;
-    } catch (error) {
-      return Response.json({ code: -1, msg: error instanceof Error ? error.message : String(error), data: {} });
-    }
-  }
-  const users = await handleUserApi(req, launcher, store, opts.remote);
+  const users = await handleUserApi(req, launcher, store);
   if (users) return users;
-  const pathname = new URL(req.url).pathname;
-  if (opts.remote && isAdsPowerBrowserControl(pathname)) {
-    return handleRemoteBrowserControl(req, opts.remote, launcher, store, lifecycle);
-  }
-  if (opts.cloudBrowser && isAdsPowerBrowserControl(pathname)) {
-    return handleCloudBrowserControl(req, opts.cloudBrowser, launcher, store, lifecycle);
-  }
   return handleRequest(req, launcher, store, lifecycle);
 }
 
@@ -282,19 +164,13 @@ export function serveAutomationApi(opts: Omit<DashboardServerOptions, "hostname"
       port,
       hostname,
       idleTimeout: 240,
-      fetch: async (req, server) => {
+      fetch: async (req) => {
         if (!isAllowedLoopbackHostHeader(req.headers.get("host"))) {
           return Response.json({ ok: false, error: "invalid Host header for loopback server" }, { status: 403 });
         }
         const crossSite = rejectCrossSiteBrowserRequest(req);
         if (crossSite) return crossSite;
-        const health = automationHealthResponse(req, server.requestIP(req)?.address, opts.remote);
-        if (health) return health;
-        return dispatchWithLifecycleAdmission(req, admission, async () => {
-          const cloudError = cloudAutomationError(req, opts);
-          if (cloudError) return cloudError;
-          return handleAutomationRequest(req, opts, lifecycle);
-        });
+        return dispatchWithLifecycleAdmission(req, admission, async () => handleAutomationRequest(req, opts, lifecycle));
       },
     });
     log(`automation API on http://${hostname}:${server.port}`);
@@ -324,7 +200,6 @@ function isPortBindError(error: unknown): boolean {
 
 export function serveDashboard(opts: DashboardServerOptions) {
   const { launcher, store, port = 50400, hostname = "127.0.0.1" } = opts;
-  const runtimeMode = opts.appConfig?.read().mode;
   const log = opts.log ?? ((m) => console.log(`[aliasmode] ${m}`));
   const admission = opts.lifecycleAdmission ?? new LifecycleAdmissionController(opts.lifecycleAdmissionOptions);
   const lifecycle = { admission };
@@ -334,23 +209,26 @@ export function serveDashboard(opts: DashboardServerOptions) {
     store,
     admission,
     paths: opts.paths,
-    appConfig: opts.appConfig,
-    remote: opts.remote,
-    cloudBrowser: opts.cloudBrowser,
-    cloudConnection: opts.cloudConnection,
     log,
   };
   const agentHub = agentNonce ? new AgentControlHub(agentControlDeps) : undefined;
-  const library = agentNonce && opts.paths ? new ScriptLibrary(opts.paths.root, runtimeMode === "cloud", opts.cloudConnection, opts.defaultCloudUrl) : undefined;
+  const library = agentNonce && opts.paths ? new ScriptLibrary(opts.paths.root) : undefined;
   // The desktop app downloads Python for Python scripts; a source checkout uses python3.
   const python = library && resolvePlaywrightRuntime().kind === "packaged"
     ? new PythonRuntime(join(opts.paths!.root, "runtimes"), { log })
     : undefined;
   const scripts = library && agentNonce ? {
-    library, nonce: agentNonce, python,
+    library,
+    nonce: agentNonce,
+    python,
     runner: new ScriptSupervisor({
-      root: opts.paths!.root, library, launcher, store, admission, python,
-      remote: opts.remote, cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, log,
+      root: opts.paths!.root,
+      library,
+      launcher,
+      store,
+      admission,
+      python,
+      log,
     }),
   } : undefined;
   if (library && python) {
@@ -368,8 +246,6 @@ export function serveDashboard(opts: DashboardServerOptions) {
   const startOnPort = (candidatePort: number) => Bun.serve<AgentSocketData>({
     port: candidatePort,
     hostname,
-    // Queue wait plus a complete remote restore can legitimately hold a lifecycle
-    // response for several minutes while the shared transition cap does its job.
     idleTimeout: 240,
     // Development mode watches the app folder for hot reload. On Windows that
     // watcher leaks kernel memory on every database write until the host stalls.
@@ -421,35 +297,17 @@ export function serveDashboard(opts: DashboardServerOptions) {
         }
         return undefined;
       }
-      // The automation client publishes through this local coordinator without entering the
-      // browser lifecycle admission queue. Even if the dashboard is deliberately
-      // bound beyond loopback, this ingestion route remains local-only.
-      const health = automationHealthResponse(req, server.requestIP(req)?.address, opts.remote);
-      if (health) return health;
-      if (opts.cloudBrowser && req.method === "POST" && reqUrl.pathname === "/ui/api/profiles/update-file") {
-        // A large batch must retain its result connection until all Cloud writes finish.
-        server.timeout(req, 0);
-      }
 
       return dispatchWithLifecycleAdmission(req, admission, async () => {
-        const ui = await handleUiRequest(req, launcher, store, opts.remote, {
+        const ui = await handleUiRequest(req, launcher, store, {
           appConfig: opts.appConfig,
           paths: opts.paths,
-          defaultCloudUrl: opts.defaultCloudUrl,
-          cloudAuth: opts.cloudAuth,
-          cloudConnection: opts.cloudConnection,
-          pendingSync: opts.pendingSync,
-          cloudBrowser: opts.cloudBrowser,
-          mcpTunnel: opts.mcpTunnel,
           health: opts.health,
           scripts,
-          runtimeMode,
         });
         if (ui) return ui;
-        const cloudError = cloudAutomationError(req, opts);
-        if (cloudError) return cloudError;
         // Per-profile identity "card" (AdsPower-style landing page). Opened as a tab and
-        // pointed to by the bookmark, so an operator can always see which account a window is.
+        // pointed to by the bookmark, so an operator can always see which profile a window is.
         if (reqUrl.pathname === "/card") return renderProfileCard(store, reqUrl.searchParams.get("id") ?? "");
         const crossSite = rejectCrossSiteBrowserRequest(req);
         if (crossSite) return crossSite;

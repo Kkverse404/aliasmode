@@ -160,10 +160,6 @@ jobs:
           sleep 5
           screencapture -x "$RUNNER_TEMP/evidence/dashboard.png"
 
-          # A click on an outside link must open the default browser. The offer host is turned off
-          # on this runner, so Safari keeps the full address and NobleProxy counts no visit.
-          echo "127.0.0.1 nobleproxy.com" | sudo tee -a /etc/hosts >/dev/null
-          sudo dscacheutil -flushcache
           ui() {
             DESKTOP_PID="$(jq -er .desktopPid "$data/agent-runtime.json")" ACTION="$1" WANTED="$2" osascript -l JavaScript -e '
               ObjC.import("stdlib");
@@ -179,39 +175,10 @@ jobs:
               action + " " + wanted;
             '
           }
-          browser_shows() {
-            local shown=""
-            for attempt in $(seq 1 45); do
-              if pgrep -x Safari >/dev/null; then
-                shown="$(osascript -l JavaScript -e '
-                  Application("System Events").applicationProcesses.byName("Safari").windows[0].toolbars[0].entireContents()
-                    .filter((element) => Automation.getDisplayString(element).includes("textFields"))
-                    .map((field) => field.value()).join("\n");
-                ' 2>/dev/null || true)"
-                [[ "$shown" == *"$1"* ]] && return 0
-              fi
-              sleep 1
-            done
-            echo "the default browser did not show $1 (it showed: ${shown:-nothing})"
-            return 1
-          }
-          close_browser() {
-            pkill -x Safari
-            for attempt in $(seq 1 20); do pgrep -x Safari >/dev/null || return 0; sleep 1; done
-            return 1
-          }
-          ui click 'uiElements.byName("Buy proxies from NobleProxy'
-          browser_shows "https://nobleproxy.com/t/aliasmode?src=sidebar-cart"
-          screencapture -x "$RUNNER_TEMP/evidence/link-sidebar.png"
-          close_browser
           ui click 'buttons.byName("New Profile")'
           sleep 2
           # A new Chrome profile uses Chromium 155 on Apple Silicon and CloakBrowser on Intel, and the help text must say so.
           ui find 'buttons.byName("Chrome: ${{ matrix.chrome }}")'
-          ui click 'uiElements.byName("Buy static residential proxies from NobleProxy'
-          browser_shows "https://nobleproxy.com/t/aliasmode?src=profile-dialog"
-          screencapture -x "$RUNNER_TEMP/evidence/link-new-profile.png"
-          close_browser
           ui click 'buttons.byName("Cancel")'
 
           created="$("$helper" profiles create --name ci-firefox --temporary --engine firefox)"
@@ -410,176 +377,4 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/release/v${{ steps.release.outputs.version }}/
           if-no-files-found: error
-
-  update:
-    name: macOS ${{ matrix.arch }} in-app update with a test key
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: aarch64, runner: macos-15, feed: latest-macos.json, target: darwin-aarch64 }
-          - { arch: x64, runner: macos-15-intel, feed: latest-macos-x64.json, target: darwin-x86_64 }
-    env:
-      ARCH: ${{ matrix.arch }}
-      FEED: ${{ matrix.feed }}
-      UPDATE_TARGET: ${{ matrix.target }}
-      BUNDLE: src-tauri/target/release/bundle
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.21
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.89
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: bun install --frozen-lockfile
-      - name: Build the current version with a throwaway update key
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/update"
-          mkdir -p "$work"
-          bunx tauri signer generate --ci -p "" -w "$work/update.key" > /dev/null
-          jq -n --arg pubkey "$(cat "$work/update.key.pub")" '{plugins: {updater: {pubkey: $pubkey}}}' > "$work/test-key.json"
-          bun run desktop:prepare:macos
-          bunx tauri build --bundles app --config "$work/test-key.json"
-          ditto "$BUNDLE/macos/AliasMode.app" /Applications/AliasMode.app
-      - name: Build and sign the successor version
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/update"
-          current="$(jq -er .version src-tauri/tauri.conf.json)"
-          if [[ "$current" == *-* ]]; then
-            successor="$current.acceptance.1"
-          else
-            successor="${current%.*}.$((${current##*.} + 1))-acceptance.1"
-          fi
-          for file in package.json version.ts src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock; do
-            test "$(grep -oF "$current" "$file" | wc -l | tr -d ' ')" = 1
-            CURRENT="$current" SUCCESSOR="$successor" perl -pi -e 's/\Q$ENV{CURRENT}\E/$ENV{SUCCESSOR}/' "$file"
-          done
-          bun run desktop:prepare:macos
-          bunx tauri build --bundles app --config "$work/test-key.json"
-          archive="AliasMode_${successor}_${ARCH}.app.tar.gz"
-          tar -czf "$work/$archive" -C "$BUNDLE/macos" AliasMode.app
-          TAURI_SIGNING_PRIVATE_KEY="$(cat "$work/update.key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" bunx tauri signer sign "$work/$archive" > /dev/null
-          url="https://github.com/aliasmode/aliasmode/releases/download/v$successor/$archive"
-          jq -n --arg version "$successor" --arg url "$url" --arg signature "$(cat "$work/$archive.sig")" --arg target "$UPDATE_TARGET" \
-            '{version: $version, platforms: {($target): {url: $url, signature: $signature}}}' > "$work/$FEED"
-          {
-            echo "CURRENT=$current"
-            echo "SUCCESSOR=$successor"
-            echo "ARCHIVE=$archive"
-          } >> "$GITHUB_ENV"
-      - name: Serve the successor as a GitHub release on this machine
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/update"
-          cd "$work"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=AliasMode update test CA" -keyout ca.key -out ca.pem
-          openssl req -newkey rsa:2048 -nodes -subj "/CN=github.com" -keyout leaf.key -out leaf.csr
-          printf 'subjectAltName=DNS:github.com,DNS:api.github.com\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' > leaf.ext
-          openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out leaf.pem
-          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem
-          jq -n --arg version "$SUCCESSOR" --arg archive "$ARCHIVE" --arg work "$work" --arg feed "$FEED" '{
-            candidateVersion: $version,
-            manifestName: $feed,
-            installerName: $archive,
-            manifestUrl: "https://github.com/aliasmode/aliasmode/releases/download/v\($version)/\($feed)",
-            installerUrl: "https://github.com/aliasmode/aliasmode/releases/download/v\($version)/\($archive)",
-            manifestPath: "\($work)/\($feed)",
-            installerPath: "\($work)/\($archive)",
-            certificatePath: "\($work)/leaf.pem",
-            privateKeyPath: "\($work)/leaf.key",
-            statePath: "\($work)/fixture-state.json"
-          }' > fixture.json
-          sudo cp /etc/hosts "$work/hosts.backup"
-          echo "127.0.0.1 github.com api.github.com" | sudo tee -a /etc/hosts > /dev/null
-          sudo dscacheutil -flushcache
-          sudo killall -HUP mDNSResponder || true
-          sudo -b "$(command -v node)" "$GITHUB_WORKSPACE/scripts/windows-updater-https-fixture.mjs" "$work/fixture.json"
-          for attempt in $(seq 1 30); do [[ -f fixture-state.json ]] && break; sleep 1; done
-          curl --fail --silent --show-error --cacert ca.pem "https://api.github.com/repos/aliasmode/aliasmode/releases?per_page=10" | jq -e --arg tag "v$SUCCESSOR" '.[0].tag_name == $tag'
-      - name: Update through the dashboard and verify the relaunched app
-        timeout-minutes: 15
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/update"
-          mkdir -p "$RUNNER_TEMP/update-evidence"
-          app="/Applications/AliasMode.app"
-          helper="$app/Contents/MacOS/aliasmode-mcp"
-          data="$HOME/Library/Application Support/com.aliasmode.desktop"
-          mkdir -p "$data"
-          printf '{"version":1,"mode":"local","localAnalytics":false}\n' > "$data/config.json"
-          open -n "$app"
-          for attempt in $(seq 1 120); do [[ -f "$data/agent-runtime.json" ]] && break; sleep 1; done
-          test "$(jq -er .appVersion "$data/agent-runtime.json")" = "$CURRENT"
-          old_pid="$(jq -er .desktopPid "$data/agent-runtime.json")"
-          # A Chromium profile would start its browser download from github.com, which the fixture rejects.
-          kept="$("$helper" profiles create --name keep-me --engine firefox | jq -er 'select(.ok) | .result.id')"
-          # The dashboard checks for updates by itself; wait until it has read the release feed.
-          for attempt in $(seq 1 60); do
-            [[ "$(sudo jq -r '.counts.manifest' "$work/fixture-state.json")" -ge 1 ]] && break
-            sleep 1
-          done
-          sleep 3
-          screencapture -x "$RUNNER_TEMP/update-evidence/before-update.png"
-          # One query returns every element with its path, so the button is found without a slow walk.
-          OLD_PID="$old_pid" osascript -l JavaScript -e '
-            ObjC.import("stdlib");
-            const events = Application("System Events");
-            const app = events.applicationProcesses.whose({ unixId: Number($.getenv("OLD_PID")) })[0];
-            app.frontmost = true;
-            const elements = app.windows[0].entireContents();
-            const button = elements.find((element) => Automation.getDisplayString(element).includes("buttons.byName(\"Update now\")"));
-            if (!button) throw new Error("the Update now button was not found among " + elements.length + " elements");
-            button.click();
-            "clicked Update now";
-          '
-          sleep 5
-          screencapture -x "$RUNNER_TEMP/update-evidence/after-click.png"
-          for attempt in $(seq 1 240); do
-            version="$(jq -r '.appVersion // empty' "$data/agent-runtime.json" 2>/dev/null || true)"
-            [[ "$version" == "$SUCCESSOR" ]] && break
-            sleep 1
-          done
-          sleep 5
-          screencapture -x "$RUNNER_TEMP/update-evidence/after-update.png"
-          cp "$data/update-attempt.json" "$RUNNER_TEMP/update-evidence/" || true
-          test "$(jq -er .appVersion "$data/agent-runtime.json")" = "$SUCCESSOR"
-          ! kill -0 "$old_pid" 2>/dev/null
-          jq -e --arg from "$CURRENT" --arg to "$SUCCESSOR" '.state == "succeeded" and .sourceVersion == $from and .expectedVersion == $to' "$data/update-attempt.json"
-          # The swapped bundle must keep a valid signature seal, and the profile data must survive.
-          codesign --verify --deep --strict "$app"
-          "$helper" profiles list | grep -q "\"$kept\""
-          sudo jq -e '.counts.installer >= 1 and .counts.rejected == 0' "$work/fixture-state.json"
-      - name: Restore name resolution
-        if: always()
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          work="$RUNNER_TEMP/update"
-          [[ -f "$work/hosts.backup" ]] && sudo cp "$work/hosts.backup" /etc/hosts
-          sudo dscacheutil -flushcache || true
-          screencapture -x "$RUNNER_TEMP/update-evidence/final.png" || true
-          cp "$HOME/Library/Application Support/com.aliasmode.desktop/update-attempt.json" "$RUNNER_TEMP/update-evidence/" 2>/dev/null || true
-          cp "$HOME/Library/Application Support/com.aliasmode.desktop/logs/"*.log "$RUNNER_TEMP/update-evidence/" 2>/dev/null || true
-          sudo cp "$work/fixture-state.json" "$RUNNER_TEMP/update-evidence/" 2>/dev/null || true
-          sudo chmod -R a+r "$RUNNER_TEMP/update-evidence" 2>/dev/null || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: aliasmode-macos-update-evidence-${{ matrix.arch }}
-          path: ${{ runner.temp }}/update-evidence
-          if-no-files-found: warn
 

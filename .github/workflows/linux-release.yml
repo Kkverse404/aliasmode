@@ -66,40 +66,13 @@ jobs:
           ls -la
           test "$(ls | sort | tr '\n' ' ')" = "AliasMode_${VERSION}_x86_64-linux.tar.gz SHA256SUMS-linux.txt "
           sha256sum --check --strict SHA256SUMS-linux.txt
-      - name: Sign the update archive and write the Linux update feed
-        shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          archive="assets/AliasMode_${VERSION}_x86_64-linux.tar.gz"
-          bunx tauri signer sign "$archive" > /dev/null
-          unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-          pubkey="$(jq -er .plugins.updater.pubkey src-tauri/tauri.conf.json)"
-          check=(cargo run --quiet --locked --manifest-path scripts/updater-signature-check/Cargo.toml --)
-          "${check[@]}" "$archive" "$archive.sig" "$pubkey"
-          # A changed archive must fail the same check.
-          cp "$archive" corrupt.tar.gz
-          printf 'x' | dd of=corrupt.tar.gz bs=1 seek=4096 conv=notrunc status=none
-          if "${check[@]}" corrupt.tar.gz "$archive.sig" "$pubkey"; then
-            echo "a changed archive passed the signature check"
-            exit 1
-          fi
-          rm corrupt.tar.gz
-          jq -n --arg version "$VERSION" --arg signature "$(cat "$archive.sig")" \
-            --arg url "https://github.com/$GH_REPO/releases/download/$TAG/AliasMode_${VERSION}_x86_64-linux.tar.gz" \
-            '{version: $version, platforms: {"linux-x86_64": {url: $url, signature: $signature}}}' > assets/latest-linux.json
       - name: Upload the Linux assets
         shell: bash
         run: |
           set -euo pipefail
           gh release upload "$TAG" \
             "assets/AliasMode_${VERSION}_x86_64-linux.tar.gz" \
-            "assets/AliasMode_${VERSION}_x86_64-linux.tar.gz.sig" \
             "assets/SHA256SUMS-linux.txt"
-          # The feed goes last: an installed app must never read it before the archive exists.
-          gh release upload "$TAG" "assets/latest-linux.json"
       - name: Verify the public downloads
         shell: bash
         run: |
@@ -111,6 +84,3 @@ jobs:
           done
           cmp SHA256SUMS-linux.txt ../assets/SHA256SUMS-linux.txt
           sha256sum --check --strict SHA256SUMS-linux.txt
-          for name in "AliasMode_${VERSION}_x86_64-linux.tar.gz.sig" latest-linux.json; do
-            curl --fail --silent --show-error --location --retry 3 "https://github.com/$GH_REPO/releases/download/$TAG/$name" | cmp - "../assets/$name"
-          done

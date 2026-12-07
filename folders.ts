@@ -25,18 +25,6 @@ export function folderTree<T extends FolderInfo>(folders: readonly T[]): Array<T
   return result;
 }
 
-export function folderGrantPermission(
-  folders: readonly FolderInfo[],
-  grants: readonly { folderName: string; permission: "view" | "edit" }[],
-  name: string,
-  includeSelf = true,
-): "view" | "edit" | "" {
-  const ancestors = folderTree(folders).find((folder) => folder.name === name)?.ancestors ?? [];
-  const names = new Set(includeSelf ? [...ancestors, name] : ancestors);
-  const matching = grants.filter((grant) => names.has(grant.folderName));
-  return matching.some((grant) => grant.permission === "edit") ? "edit" : matching.length ? "view" : "";
-}
-
 export function folderScope(folders: readonly FolderInfo[], name: string): Set<string> {
   return new Set(folderTree(folders)
     .filter((folder) => folder.name === name || folder.ancestors.includes(name))

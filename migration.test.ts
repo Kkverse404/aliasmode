@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { migrateLegacyState, type MigrationOptions } from "./migration.ts";
 import { statePaths } from "./paths.ts";
 import { ProfileStore } from "./store.ts";
+import { AppConfigStore } from "./app-config.ts";
 
 function roots() {
   const parent = mkdtempSync(join(tmpdir(), "aliasmode-migration-"));
@@ -91,7 +92,6 @@ test("migration preserves all database values and session-bearing Chromium bytes
   addBrowserState(join(source, "profiles"), "legacy1");
   mkdirSync(join(source, "extensions", "ext1"), { recursive: true });
   writeFileSync(join(source, "extensions", "ext1", "manifest.json"), Buffer.from([123, 125, 10]));
-  writeFileSync(join(source, ".operator-id"), "legacy-device\n");
   const before = treeHash(source);
 
   expect(await migrateLegacyState(source, destination, stopped)).toEqual({ status: "migrated", profileCount: 1 });
@@ -109,8 +109,6 @@ test("migration preserves all database values and session-bearing Chromium bytes
   expect(migrated.query("SELECT * FROM groups").get()).toEqual({ name: "Imported", future_group_value: "unknown-group-value" });
   expect(migrated.query("SELECT * FROM extensions").get()).toEqual({ id: "ext1", name: "Extension", load_dir: join(destination.extensions, "ext1"), future_extension_value: "unknown-extension-value" });
   migrated.close();
-  expect(readFileSync(destination.operatorId, "utf8")).toBe("legacy-device\n");
-  expect(JSON.parse(readFileSync(destination.config, "utf8")).mode).toBe("local");
   await expect(migrateLegacyState(source, destination, stopped)).rejects.toThrow("already contains imported local profile data");
 });
 
@@ -157,7 +155,7 @@ test("unknown browser data directories are rejected without changing source", as
   expect(existsSync(destination.root)).toBe(false);
 });
 
-test("initialized-empty local destination is accepted and harmless files are preserved", async () => {
+test("initialized-empty local destination preserves harmless files and local settings", async () => {
   const { source, destination } = roots();
   sourceDb(source).close();
   addBrowserState(join(source, "profiles"), "legacy1");
@@ -168,10 +166,10 @@ test("initialized-empty local destination is accepted and harmless files are pre
   mkdirSync(destination.inbox, { recursive: true });
   mkdirSync(destination.reports, { recursive: true });
   mkdirSync(join(destination.root, "logs"), { recursive: true });
-  const pendingSyncKey = Buffer.alloc(32, 7).toString("base64");
-  const stalePendingSyncKey = `${destination.pendingSyncKey}.123.00000000-0000-4000-8000-000000000000.tmp`;
-  writeFileSync(destination.pendingSyncKey, `${pendingSyncKey}\n`, { mode: 0o600 });
-  writeFileSync(stalePendingSyncKey, `${pendingSyncKey}\n`, { mode: 0o600 });
+  writeFileSync(join(destination.root, "shell.json"), '{"theme":"dark"}\n');
+  writeFileSync(join(destination.root, "network-settings.json"), '{"timeout":30}\n');
+  writeFileSync(join(destination.root, "shell.json.backup.tmp"), "temporary shell state");
+  writeFileSync(join(destination.root, "network-settings.json.backup.tmp"), "temporary network state");
   writeFileSync(join(destination.inbox, "keep.txt"), "keep");
   writeFileSync(join(destination.reports, "keep.txt"), "keep");
   writeFileSync(join(destination.root, "logs", "keep.log"), "keep");
@@ -181,12 +179,14 @@ test("initialized-empty local destination is accepted and harmless files are pre
   expect(readFileSync(join(destination.inbox, "keep.txt"), "utf8")).toBe("keep");
   expect(readFileSync(join(destination.reports, "keep.txt"), "utf8")).toBe("keep");
   expect(readFileSync(join(destination.root, "logs", "keep.log"), "utf8")).toBe("keep");
-  expect(readFileSync(destination.pendingSyncKey, "utf8").trim()).toBe(pendingSyncKey);
-  expect(existsSync(stalePendingSyncKey)).toBe(false);
+  expect(readFileSync(join(destination.root, "shell.json"), "utf8")).toBe('{"theme":"dark"}\n');
+  expect(readFileSync(join(destination.root, "network-settings.json"), "utf8")).toBe('{"timeout":30}\n');
+  expect(existsSync(join(destination.root, "shell.json.backup.tmp"))).toBe(false);
+  expect(existsSync(join(destination.root, "network-settings.json.backup.tmp"))).toBe(false);
   expect(readFileSync(destination.config, "utf8")).toContain('"mode":"local"');
 });
 
-test("a Cloud-mode destination without Cloud state imports as Local", async () => {
+test("a legacy Cloud config is safely read as Local after migration", async () => {
   const { source, destination } = roots();
   sourceDb(source).close();
   addBrowserState(join(source, "profiles"), "legacy1");
@@ -194,14 +194,18 @@ test("a Cloud-mode destination without Cloud state imports as Local", async () =
   writeFileSync(destination.config, '{"version":1,"mode":"cloud","cloudUrl":"https://cloud.aliasmode.com","localAnalytics":false}');
 
   expect(await migrateLegacyState(source, destination, stopped)).toEqual({ status: "migrated", profileCount: 1 });
-  expect(JSON.parse(readFileSync(destination.config, "utf8"))).toEqual({ version: 1, mode: "local", localAnalytics: false });
+  const migrated = new ProfileStore(destination.database);
+  expect(migrated.listProfiles()).toHaveLength(1);
+  migrated.close();
+  expect(new AppConfigStore(destination.config).read().mode).toBe("local");
+  expect(JSON.parse(readFileSync(destination.config, "utf8"))).toMatchObject({ version: 1, mode: "cloud" });
 });
 
 test("nonempty, Cloud cache, pending-sync, launch, remote, live, and inconclusive states reject", async () => {
   const cases: Array<[string, (source: string, destination: ReturnType<typeof statePaths>) => void, Pick<MigrationOptions, "scanProcesses"> | undefined, string]> = [
     ["profiles", (_s, d) => { mkdirSync(join(d.profiles, "old"), { recursive: true }); writeFileSync(join(d.profiles, "old", "Cookies"), "x"); }, stopped, "destination"],
-    ["cloud cache", (_s, d) => { mkdirSync(join(d.root, "cloud-cache"), { recursive: true }); writeFileSync(d.cloudDatabase, "state"); }, stopped, "Cloud"],
-    ["pending", (_s, d) => { mkdirSync(d.root); writeFileSync(d.pendingSync, "state"); }, stopped, "pending"],
+    ["cloud cache", (_s, d) => { mkdirSync(join(d.root, "cloud-cache"), { recursive: true }); writeFileSync(join(d.root, "cloud-cache", "profiles.sqlite"), "state"); }, stopped, "Cloud"],
+    ["pending", (_s, d) => { mkdirSync(d.root); writeFileSync(join(d.root, "pending-sync.sqlite"), "state"); }, stopped, "pending"],
     ["launch", (s) => { const db = new Database(join(s, "profiles.sqlite")); db.query("INSERT INTO launches VALUES (?,?)").run("legacy1", 1); db.close(); }, stopped, "launch"],
     ["remote", (s) => { const db = new Database(join(s, "hub.sqlite")); db.exec("CREATE TABLE sessions (profile_id TEXT); INSERT INTO sessions VALUES ('legacy1')"); db.close(); }, stopped, "remote"],
     ["live", () => {}, { scanProcesses: async () => ({ records: [{ pid: 10, executablePath: "C:/Cloakpit/cloakbrowser.exe", commandLine: '--user-data-dir="C:/Cloakpit/profiles/legacy1"' }], incomplete: false }) }, "running"],

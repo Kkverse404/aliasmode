@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { clearIpRiskCache, lookupIpRisk, scoreIpRiskSignals } from "./ip-risk.ts";
 import { checkProxy } from "./proxy-check.ts";
-import { formatPoolPickerOption, sortCheckRows, sortNodesForPicker, sortPoolNodes } from "./web/proxies.tsx";
-import type { ProxyPoolNodeView } from "./web/api.ts";
-import type { ProxyCheckView } from "./proxy-tools-types.ts";
 
 afterEach(() => {
   clearIpRiskCache();
@@ -219,87 +216,5 @@ describe("IP risk scoring & lookup", () => {
       riskLevel: "medium",
       ipType: "datacenter",
     });
-  });
-});
-
-function makeNode(partial: Partial<ProxyPoolNodeView> & { id: string; name: string }): ProxyPoolNodeView {
-  return {
-    id: partial.id,
-    name: partial.name,
-    subscriptionId: "",
-    type: partial.type ?? "vless",
-    host: "1.1.1.1",
-    port: "443",
-    summary: "vless://1.1.1.1:443",
-    hasChain: false,
-    tags: [],
-    lastStatus: partial.lastStatus ?? "",
-    lastReason: partial.lastReason ?? "",
-    lastIp: partial.lastIp ?? "",
-    lastCountry: partial.lastCountry ?? "",
-    lastCity: partial.lastCity ?? "",
-    lastIsp: partial.lastIsp ?? "",
-    lastIpType: partial.lastIpType ?? "",
-    lastRiskScore: partial.lastRiskScore ?? null,
-    lastRiskLevel: partial.lastRiskLevel ?? "",
-    lastRiskFlags: partial.lastRiskFlags ?? [],
-    lastLatencyMs: partial.lastLatencyMs ?? null,
-    lastCheckedAt: 0,
-    createdAt: 0,
-  };
-}
-
-describe("Node pool & proxy check sorting", () => {
-  test("sorts pool nodes by latency and risk with unchecked/null always at the bottom", () => {
-    const nodes: ProxyPoolNodeView[] = [
-      makeNode({ id: "untested", name: "Untested" }),
-      makeNode({ id: "fast-high", name: "Fast High", lastStatus: "working", lastLatencyMs: 80, lastRiskScore: 85, lastRiskLevel: "high", lastCountry: "HK" }),
-      makeNode({ id: "slow-clean", name: "Slow Clean", lastStatus: "working", lastLatencyMs: 260, lastRiskScore: 0, lastRiskLevel: "low", lastCountry: "US" }),
-      makeNode({ id: "mid-clean", name: "Mid Clean", lastStatus: "working", lastLatencyMs: 140, lastRiskScore: 0, lastRiskLevel: "low", lastCountry: "JP" }),
-      makeNode({ id: "dead", name: "Dead", lastStatus: "failed", lastLatencyMs: null, lastRiskScore: null }),
-    ];
-
-    expect(sortPoolNodes(nodes, "latency", "asc").map((n) => n.id)).toEqual([
-      "fast-high", "mid-clean", "slow-clean", "dead", "untested",
-    ]);
-    expect(sortPoolNodes(nodes, "latency", "desc").map((n) => n.id)).toEqual([
-      "slow-clean", "mid-clean", "fast-high", "dead", "untested",
-    ]);
-    // Risk asc tie-breaks by lower latency first!
-    expect(sortPoolNodes(nodes, "risk", "asc").map((n) => n.id)).toEqual([
-      "mid-clean", "slow-clean", "fast-high", "dead", "untested",
-    ]);
-    expect(sortPoolNodes(nodes, "risk", "desc").map((n) => n.id)).toEqual([
-      "fast-high", "mid-clean", "slow-clean", "dead", "untested",
-    ]);
-    // Status asc puts working first, failed next, unchecked at bottom
-    expect(sortPoolNodes(nodes, "status", "asc").map((n) => n.id)).toEqual([
-      "fast-high", "mid-clean", "slow-clean", "dead", "untested",
-    ]);
-  });
-
-  test("sorts bulk check rows by risk and latency with missing values last", () => {
-    const rows: ProxyCheckView[] = [
-      { key: "a", proxy: "http://a:80", profiles: [], status: "failed", checkedAt: 1 },
-      { key: "b", proxy: "http://b:80", profiles: [], status: "working", ip: "1.1.1.1", country: "US", latencyMs: 220, riskScore: 10, riskLevel: "low", checkedAt: 1 },
-      { key: "c", proxy: "http://c:80", profiles: [], status: "working", ip: "2.2.2.2", country: "SG", latencyMs: 90, riskScore: 60, riskLevel: "medium", checkedAt: 1 },
-    ];
-    expect(sortCheckRows(rows, "latency", "asc").map((r) => r.key)).toEqual(["c", "b", "a"]);
-    expect(sortCheckRows(rows, "risk", "asc").map((r) => r.key)).toEqual(["b", "c", "a"]);
-  });
-
-  test("ranks picker nodes by working + low risk + low latency and formats option labels cleanly", () => {
-    const nodes: ProxyPoolNodeView[] = [
-      makeNode({ id: "dead", name: "Dead-01", lastStatus: "failed" }),
-      makeNode({ id: "unchecked", name: "New-01", lastStatus: "" }),
-      makeNode({ id: "high-fast", name: "SG-01", lastStatus: "working", lastCountry: "SG", lastLatencyMs: 50, lastRiskScore: 80, lastRiskLevel: "high" }),
-      makeNode({ id: "clean-slow", name: "US-01", lastStatus: "working", lastCountry: "US", lastLatencyMs: 200, lastRiskScore: 0, lastRiskLevel: "low" }),
-      makeNode({ id: "clean-fast", name: "HK-01", lastStatus: "working", lastCountry: "HK", lastLatencyMs: 68, lastRiskScore: 0, lastRiskLevel: "low" }),
-    ];
-    const sorted = sortNodesForPicker(nodes);
-    expect(sorted.map((n) => n.id)).toEqual(["clean-fast", "clean-slow", "high-fast", "unchecked", "dead"]);
-    const t = (k: string) => (k === "Low risk" ? "低风险" : k === "Dead" ? "失效" : k);
-    expect(formatPoolPickerOption(sorted[0]!, t)).toBe("[VLESS] HK-01 · HK · 68ms · 低风险 0");
-    expect(formatPoolPickerOption(sorted[4]!, t)).toBe("[VLESS] Dead-01 · 失效");
   });
 });

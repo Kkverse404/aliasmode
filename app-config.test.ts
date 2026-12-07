@@ -1,56 +1,37 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AppConfigStore, legacyHubUrl, parseAppConfig } from "./app-config.ts";
+import { AppConfigStore, parseAppConfig } from "./app-config.ts";
 
 describe("AliasMode app config", () => {
-  test("fresh installs remain unconfigured with Local analytics disabled", () => {
+  test("fresh installs use local mode with analytics disabled", () => {
     const root = mkdtempSync(join(tmpdir(), "aliasmode-config-"));
     expect(new AppConfigStore(join(root, "config.json")).read()).toEqual({
       version: 1,
-      mode: "unconfigured",
+      mode: "local",
       localAnalytics: false,
     });
   });
 
-  test("Cloud mode requires HTTPS except for loopback development", () => {
-    expect(() => parseAppConfig({ version: 1, mode: "cloud", cloudUrl: "http://example.com", localAnalytics: false }))
-      .toThrow("Cloud URL must use HTTPS");
-    expect(parseAppConfig({ version: 1, mode: "cloud", cloudUrl: "http://127.0.0.1:54321", localAnalytics: false }).cloudUrl)
-      .toBe("http://127.0.0.1:54321");
+  test.each(["unconfigured", "cloud"] as const)("legacy %s config upgrades to local", (mode) => {
+    expect(parseAppConfig({ version: 1, mode, localAnalytics: true, cloudUrl: "https://legacy.invalid" }))
+      .toEqual({ version: 1, mode: "local", localAnalytics: true });
   });
 
-  test("writes normalized config atomically", () => {
+  test("unknown modes and versions are rejected", () => {
+    expect(() => parseAppConfig({ version: 1, mode: "remote" })).toThrow("invalid AliasMode mode");
+    expect(() => parseAppConfig({ version: 2, mode: "local" })).toThrow("unsupported AliasMode config version");
+  });
+
+  test("writes normalized local config atomically", () => {
     const root = mkdtempSync(join(tmpdir(), "aliasmode-config-"));
     const path = join(root, "config.json");
+    writeFileSync(path, JSON.stringify({ version: 1, mode: "cloud", localAnalytics: false, cloudUrl: "https://old.invalid" }));
     const store = new AppConfigStore(path);
-    expect(store.setMode("cloud", "https://cloud.aliasmode.test/")).toEqual({
-      version: 1,
-      mode: "cloud",
-      cloudUrl: "https://cloud.aliasmode.test",
-      localAnalytics: false,
-    });
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(store.read());
-  });
-
-  test("switching to Local removes the Cloud endpoint", () => {
-    const root = mkdtempSync(join(tmpdir(), "aliasmode-config-"));
-    const store = new AppConfigStore(join(root, "config.json"));
-    store.setMode("cloud", "https://cloud.aliasmode.test");
+    expect(store.read()).toEqual({ version: 1, mode: "local", localAnalytics: false });
     expect(store.setMode("local")).toEqual({ version: 1, mode: "local", localAnalytics: false });
-  });
-
-  test("legacy HUB_URL never handles an explicit Local or Cloud selection", () => {
-    const env = { HUB_URL: "https://legacy-hub.example" };
-    expect(legacyHubUrl({ version: 1, mode: "unconfigured", localAnalytics: false }, env))
-      .toBe("https://legacy-hub.example");
-    expect(legacyHubUrl({ version: 1, mode: "local", localAnalytics: false }, env)).toBeUndefined();
-    expect(legacyHubUrl({
-      version: 1,
-      mode: "cloud",
-      cloudUrl: "https://cloud.aliasmode.test",
-      localAnalytics: false,
-    }, env)).toBeUndefined();
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(store.read());
+    expect(readFileSync(path, "utf8")).not.toContain("cloudUrl");
   });
 });

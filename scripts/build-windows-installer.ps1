@@ -24,7 +24,7 @@ if (Test-Path -LiteralPath $sourcePath) { Remove-Item -LiteralPath $sourcePath -
 
 $tauriArguments = @("tauri", "build", "--bundles", "nsis", "--no-sign")
 if ($flavorName -eq "slim") {
-  $tauriArguments += @("--config", "src-tauri/tauri.updater.conf.json")
+  $tauriArguments += @("--config", "src-tauri/tauri.slim.conf.json")
 }
 
 Push-Location $repoRoot

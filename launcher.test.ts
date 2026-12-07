@@ -5,8 +5,6 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { ProfileStore } from "./store.ts";
 import { AutofillBridge } from "./autofill-bridge.ts";
-import { CloudBrowserCoordinator } from "./cloud-browser.ts";
-import { PendingSyncQueue } from "./pending-sync.ts";
 import type { ExitLocation } from "./geoip.ts";
 import { autofillExtensionDir } from "./autofill-extension.ts";
 import {
@@ -355,7 +353,7 @@ test("autofill is retired after a post-spawn session restore failure", async () 
 });
 
 for (const proxied of [false, true]) {
-  test(`Cloud login preserves a pre-autofill survivor without restarting it (proxied=${proxied})`, async () => {
+  test(`reattaching preserves a pre-autofill survivor without restarting it (proxied=${proxied})`, async () => {
     const store = seeded();
     if (!proxied) makeDirect(store);
     const f = fleet();
@@ -366,31 +364,15 @@ for (const proxied of [false, true]) {
     const next = newLauncher(store, f, spawned, killed, undefined, { autofill });
     const root = testDataRoot(store);
     mkdirSync(root, { recursive: true });
-    const queue = new PendingSyncQueue(join(root, "pending.sqlite"), new Uint8Array(32).fill(7));
     const id = "k1d0cd11";
     try {
       await prior.start(id, [], { sessionBaseVersion: 7 });
       (prior as any).closeRelay(id);
       const original = store.getLaunch(id)!;
       const profile = store.getProfile(id)!;
-      queue.recordOpen({ accountId: "test-account", profileId: id, registrationId: "test-registration", expectedVersion: 7 });
-      queue.updateOpen(id, "test-account", "running", { debugPort: original.debugPort, startedAt: original.startedAt });
       autofill.listen();
-      const coordinator = new CloudBrowserCoordinator({
-        cloud: {} as any,
-        launcher: next,
-        store,
-        queue: () => queue,
-        accountId: () => "test-account",
-        deviceId: () => "test-device",
-        readSession: async () => { throw new Error("healthy survivor must not be captured"); },
-        applySession: async () => { throw new Error("healthy survivor must not be restored"); },
-        heartbeatMs: 0,
-        storageCheckpoints: false,
-      });
 
       await next.reconcileOrphans();
-      await coordinator.resumeAfterAuthentication();
       await next.verifyRunningIdentity(id);
       await next.start(id);
 
@@ -401,8 +383,6 @@ for (const proxied of [false, true]) {
         personaDigest: original.personaDigest, sessionBaseVersion: 7,
       });
       expect(store.getProfile(id)).toEqual(profile);
-      expect(queue.getOpen(id, "test-account")?.registrationId).toBe("test-registration");
-      expect(queue.list("test-account")).toEqual([]);
       const manifest = join(autofillExtensionDir(next.userDataDir(id)), "manifest.json");
       expect(existsSync(manifest)).toBe(false);
       expect(await next.stop(id)).toBe(true);
@@ -414,14 +394,13 @@ for (const proxied of [false, true]) {
       await next.stop(id);
       (prior as any).closeRelay(id);
       autofill.close();
-      queue.close();
       store.close();
       rmSync(root, { recursive: true, force: true });
     }
   });
 }
 
-test("a proxied survivor logs its relay restoration once, not at every Cloud checkpoint check", async () => {
+test("a proxied survivor logs its relay restoration once, not at every identity check", async () => {
   const store = seeded();
   const f = fleet();
   const prior = newLauncher(store, f, []);
@@ -543,7 +522,7 @@ test("a Local Telegram restore lands on Web K unless the session holds a Web A l
   }
 });
 
-test("failed Local restore stays pending for retry and Cloud/remote can disable it", async () => {
+test("failed Local restore stays pending for retry and restoreLocalSession: false skips it", async () => {
   const store = seeded();
   makeDirect(store);
   const id = "k1d0cd11";
@@ -808,8 +787,8 @@ for (const hostPlatform of ["darwin", "linux"] as const) {
   });
 }
 
-for (const caller of ["Local", "Cloud"] as const) {
-  test(`${caller} open of a native session ${caller === "Cloud" ? "waits for a delayed restored tab" : "reads the tabs once"} and opens no platform home`, async () => {
+for (const caller of ["default", "autoNavigateOff"] as const) {
+  test(`${caller} open of a native session ${caller === "autoNavigateOff" ? "waits for a delayed restored tab" : "reads the tabs once"} and opens no platform home`, async () => {
     const store = seeded();
     const profile = store.getProfile("k1d0cd11")!;
     store.upsertProfile({ ...profile, platform: "x.com" });
@@ -835,10 +814,10 @@ for (const caller of ["Local", "Cloud"] as const) {
       navigate: async (_ws, urls) => { navigated.push(urls); },
     });
 
-    // Only Cloud, which navigates by itself, uses the late restored tab.
-    const launched = await launcher.start("k1d0cd11", [], caller === "Cloud" ? { autoNavigate: false } : {});
+    // Only autoNavigate: false, which leaves navigation to the caller, waits for a late restored tab.
+    const launched = await launcher.start("k1d0cd11", [], caller === "autoNavigateOff" ? { autoNavigate: false } : {});
 
-    if (caller === "Cloud") {
+    if (caller === "autoNavigateOff") {
       expect(targetReads).toBeGreaterThanOrEqual(22);
       expect(launched.nativeSessionRestored).toBe(true);
     } else {
@@ -990,7 +969,7 @@ test("Windows Local keeps a copy of unreadable cookies and does not open the pro
   }
 });
 
-test("Cloud opens leave unreadable Windows cookies to the Cloud copy", async () => {
+test("opens with restoreLocalSession: false and restoreLastSession: false skip the Windows cookie key check", async () => {
   const store = seeded();
   const spawnedArgs: string[][] = [];
   let checks = 0;
@@ -4792,6 +4771,7 @@ test("start() labels the window with '<name> · #<serial> — '", async () => {
   const launcher = new Launcher({
     store,
     binaryPath: "/fake/cloak",
+    hostPlatform: "win32",
     dataRoot: testDataRoot(store),
     portProbe: () => true,
     spawn: (bin, args) => { spawnedArgs.push(args); return f.spawn(bin, args); },
@@ -5559,7 +5539,7 @@ test("Chromium 155 names its window with a launch switch instead of a page title
   expect(mac.scripted).toEqual([]);
 });
 
-test("a Cloud launch of Chromium 155 keeps the browser after its last window; other launches do not", async () => {
+test("a launch of Chromium 155 with keepAliveWithoutWindows keeps the browser after its last window; other launches do not", async () => {
   const launch = async (hostPlatform: NodeJS.Platform, engine: "aliasmode" | "cloakbrowser", keepAliveWithoutWindows?: boolean) => {
     const store = new ProfileStore(":memory:");
     const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
@@ -5947,7 +5927,9 @@ test("the Windows app opens a CloakBrowser profile with the downloaded build and
 
 test("prefetch downloads each runtime and font pack that saved profiles need, and removes unpinned runtimes first", async () => {
   const store = new ProfileStore(":memory:");
-  const root = join(tmpdir(), `aliasmode-prefetch-${crypto.randomUUID()}`);
+  const rawRoot = join(tmpdir(), `aliasmode-prefetch-${crypto.randomUUID()}`);
+  mkdirSync(rawRoot, { recursive: true });
+  const root = realpathSync(rawRoot);
   mkdirSync(join(root, "cloakbrowser-145.0.7632.109.2"), { recursive: true });
   mkdirSync(join(root, "chromium-155.0.8059.31-aliasmode.1"));
   const cloak = buildNewProfile({ chromiumRuntime: "cloakbrowser" }, () => false);

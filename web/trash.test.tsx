@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
-import type { TrashProfileView } from "../proxy-tools-types.ts";
+import type { TrashProfileView } from "../trash.ts";
 import { I18nProvider } from "./i18n.tsx";
-import { filterTrash, TrashPage } from "./trash.tsx";
-import { proxyResultPage } from "./proxies.tsx";
+import { filterTrash, proxyResultPage, TrashPage } from "./trash.tsx";
 import { folderScope } from "../folders.ts";
 
 const profiles: TrashProfileView[] = Array.from({ length: 8000 }, (_, i) => ({

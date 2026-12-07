@@ -13,36 +13,35 @@ const tables = {
 // Keys are the English source strings, so en-US only carries the keys whose
 // value differs from the key. Every translated key must still exist in the UI
 // source, or the translation is dead.
-test("every zh-CN key is an English string used in the web source and ru-RU covers all Mihomo keys", async () => {
+test("every zh-CN and ru-RU key is an English string used in the web source and covers core Mihomo/local-network keys", async () => {
   const sources = await Promise.all(
-    ["app.tsx", "proxies.tsx", "local-network.tsx", "scripts.tsx", "trash.tsx", "support.tsx", "payment.tsx"]
+    ["app.tsx", "local-network.tsx", "scripts.tsx", "trash.tsx", "proxy-input.ts", "theme.ts", "i18n.tsx"]
       .map((file) => Bun.file(new URL(`./${file}`, import.meta.url)).text()),
   );
   const source = sources.join("\n").replaceAll("\r\n", "\n");
-  const stale = Object.keys(tables["zh-CN"]).filter((key) => !key.startsWith("language.") && !source.includes(key));
-  expect(stale).toEqual([]);
-  for (const requiredMihomoKey of [
-    "Mihomo kernel",
-    "Install Mihomo",
-    "Manage Mihomo nodes & chains",
-    "Supports HTTP, SOCKS5, and Mihomo protocols (VLESS, VMess, Trojan, SS, Hysteria 2, TUIC, WireGuard, AnyTLS) as well as chained proxies.",
+  const staleZh = Object.keys(tables["zh-CN"]).filter((key) => !key.startsWith("language.") && !source.includes(key));
+  expect(staleZh).toEqual([]);
+  const staleRu = Object.keys(tables["ru-RU"]).filter((key) => !key.startsWith("language.") && !source.includes(key));
+  expect(staleRu).toEqual([]);
+  for (const requiredKey of [
     "Profiles support 3 modes: Direct (bypasses system proxy), Local Clash (uses the address below), and Proxy Node (independent Mihomo / chained node bypassing Clash TUN).",
     "Route single-hop HTTP/SOCKS5 proxy nodes via Mihomo (recommended for Clash TUN bypass)",
     "Clash / Mihomo TUN bypass rules",
     "Routes traffic through your local Clash / Mihomo proxy at {url}. Even if Clash TUN has DIRECT rules for Chrome, 127.0.0.1 still enters Clash.",
     "Independent proxy routed via Mihomo (bypasses Clash TUN when DIRECT rule is set).",
-    "Delete subscription \"{name}\" ({count} nodes, {affected} affected profiles)?",
-    "This will remove the saved proxy configuration from this profile. Continue?",
-    "Verified",
-    "Unverified",
-    "External",
-    "Installed",
-    "Not installed",
-    "Unsupported",
+    "Local network settings saved.",
+    "Local Clash & TUN routing",
+    "Local Clash proxy address",
+    "Save network settings",
+    "Auto-detect local Clash port",
+    "Clash YAML rules",
+    "Clash Verge JS override",
+    "Copy YAML rules",
+    "Copy Clash Verge JS script",
   ]) {
-    expect(source).toContain(requiredMihomoKey);
-    expect(tables["zh-CN"][requiredMihomoKey]).toBeTruthy();
-    expect(tables["ru-RU"][requiredMihomoKey]).toBeTruthy();
+    expect(source).toContain(requiredKey);
+    expect(tables["zh-CN"][requiredKey]).toBeTruthy();
+    expect(tables["ru-RU"][requiredKey]).toBeTruthy();
   }
   const staleSingBox = Object.keys(tables["ru-RU"]).filter((key) => /sing-?box/i.test(key));
   expect(staleSingBox).toEqual([]);

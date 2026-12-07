@@ -14,15 +14,6 @@ class FakeRuntime {
     if (method === "profiles.list") return { profiles: [] };
     if (method === "profiles.create") return { id: "created-profile", temporary: params.temporary === true };
     if (method === "profiles.update") return { profileId: params.profileId, updated: true };
-    if (method === "profiles.replaceProxies") {
-      return {
-        ok: true,
-        dryRun: params.dryRun !== false,
-        counts: { received: 1, matched: 1, ready: 1, updated: 0, unchanged: 0, missing: 0, skipped: 0 },
-        results: [{ index: 0, status: "ready", profileId: "profile-1", currentVersion: 4 }],
-        missingUsernames: [],
-      };
-    }
     if (method === "browser.open") {
       const ownedByConnection = params.profileId !== "existing";
       return {
@@ -149,20 +140,19 @@ test("MCP lifecycle tools include directory annotations", async () => {
     expect(typeof tool.annotations?.openWorldHint).toBe("boolean");
   }
   expect(tools.find((tool) => tool.name === "aliasmode_profiles_list")?.annotations).toMatchObject({
-    readOnlyHint: false,
+    readOnlyHint: true,
     destructiveHint: false,
     openWorldHint: false,
   });
   expect(tools.find((tool) => tool.name === "aliasmode_profile_delete")?.annotations?.destructiveHint).toBe(true);
-  expect(tools.find((tool) => tool.name === "aliasmode_profiles_replace_proxies")?.annotations?.destructiveHint).toBe(true);
   expect(tools.find((tool) => tool.name === "aliasmode_browser_open")?.annotations).toMatchObject({
     destructiveHint: true,
     openWorldHint: true,
   });
   expect(tools.find((tool) => tool.name === "aliasmode_browser_select")?.annotations?.destructiveHint).toBe(true);
   expect(tools.find((tool) => tool.name === "aliasmode_browser_status")?.annotations).toMatchObject({
-    readOnlyHint: false,
-    destructiveHint: true,
+    readOnlyHint: true,
+    destructiveHint: false,
   });
   expect(tools.find((tool) => tool.name === "aliasmode_browser_close")?.annotations?.destructiveHint).toBe(true);
   expect(tools.find((tool) => tool.name === "browser_close")?.annotations?.destructiveHint).toBe(true);
@@ -204,7 +194,7 @@ test("MCP profile creation forwards the selected browser engine", async () => {
   await host.close();
 });
 
-test("MCP profile update forwards versioned edits without returning credentials", async () => {
+test("MCP profile update forwards local edits without returning credentials", async () => {
   const runtime = new FakeRuntime();
   const host = await createAliasModeMcp({ discovered: { client: runtime }, playwright: new FakePlaywright() });
   const client = new Client({ name: "test", version: "1" }, { capabilities: {} });
@@ -216,69 +206,21 @@ test("MCP profile update forwards versioned edits without returning credentials"
   expect(tool?.inputSchema).toMatchObject({
     required: ["profileId"], additionalProperties: false,
     properties: {
-      expectedVersion: { type: "integer", minimum: 0 },
       proxyFrom: { type: "string" },
+      proxyMode: { type: "string", enum: ["direct", "local-clash", "node"] },
+      proxyUri: { type: "string", minLength: 1 },
+      preProxyMode: { type: "string", enum: ["none", "local-clash", "node"] },
+      preProxyUri: { type: "string", minLength: 1 },
       set: { type: "object", additionalProperties: false, properties: { password: { type: "string" }, extensions: { type: "array" } } },
     },
   });
-  const args = { profileId: "profile1", expectedVersion: 7, set: { username: "matched-user", password: "private-password", twofa: "private-totp" } };
+  const args = { profileId: "profile1", proxyMode: "node", proxyUri: "vless://11111111-1111-4111-8111-111111111111@node.example.com:443?security=tls", set: { username: "matched-user", password: "private-password", twofa: "private-totp" } };
   const result = await client.callTool({ name: "aliasmode_profile_update", arguments: args });
   expect(result.isError).not.toBe(true);
   expect(runtime.calls.at(-1)).toEqual({ method: "profiles.update", params: args });
   expect(result.structuredContent).toEqual({ profileId: "profile1", updated: true });
   expect(JSON.stringify(result)).not.toContain("private-password");
   expect(JSON.stringify(result)).not.toContain("private-totp");
-
-  await client.close();
-  await host.close();
-});
-
-test("MCP host exposes strict proxy replacement input and forwards safe results", async () => {
-  const runtime = new FakeRuntime();
-  const host = await createAliasModeMcp({
-    discovered: { client: runtime },
-    playwright: new FakePlaywright(),
-  });
-  const client = new Client({ name: "test", version: "1" }, { capabilities: {} });
-  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([host.server.connect(serverTransport), client.connect(clientTransport)]);
-
-  const listed = await client.listTools();
-  const tool = listed.tools.find((candidate) => candidate.name === "aliasmode_profiles_replace_proxies");
-  expect(tool?.inputSchema).toMatchObject({
-    type: "object",
-    properties: {
-      dryRun: { type: "boolean", default: true },
-      replacements: { type: "array", minItems: 1 },
-      csv: { type: "string", minLength: 1 },
-    },
-    additionalProperties: false,
-  });
-  expect((tool?.inputSchema as { oneOf?: unknown[] }).oneOf).toHaveLength(2);
-
-  const replacement = {
-    username: "exact-user",
-    proxy: { type: "socks5", host: "proxy.test", port: "1080", user: "proxy-user", pass: "private-pass" },
-  };
-  const structured = await client.callTool({
-    name: "aliasmode_profiles_replace_proxies",
-    arguments: { dryRun: true, replacements: [replacement] },
-  });
-  expect(structured.isError).not.toBe(true);
-  expect(runtime.calls.at(-1)).toEqual({
-    method: "profiles.replaceProxies",
-    params: { dryRun: true, replacements: [replacement] },
-  });
-  expect(JSON.stringify(structured)).not.toContain("private-pass");
-  expect(structured.structuredContent).toMatchObject({
-    dryRun: true,
-    counts: { ready: 1 },
-    results: [{ index: 0, status: "ready", profileId: "profile-1", currentVersion: 4 }],
-  });
-
-  const csv = "username,type,host,port,user,pass\nexact-user,http,proxy.test,8080,user,private-csv-pass";
-  await client.callTool({ name: "aliasmode_profiles_replace_proxies", arguments: { csv } });
-  expect(runtime.calls.at(-1)).toEqual({ method: "profiles.replaceProxies", params: { csv } });
 
   await client.close();
   await host.close();
@@ -460,15 +402,6 @@ test("all MCP tool schemas avoid empty enum strings for strict LLM clients", asy
     walk(tool.inputSchema, `${tool.name}.inputSchema`);
   }
   expect(violations).toEqual([]);
-
-  const poolList = tools.find((tool) => tool.name === "aliasmode_proxy_pool_list");
-  expect((poolList?.inputSchema as any)?.properties?.status?.enum).toEqual([
-    "working",
-    "unstable",
-    "failed",
-    "unavailable",
-    "unchecked",
-  ]);
 
   await client.close();
   await host.close();

@@ -52,12 +52,6 @@ async fn active_browser_count(origin: &str) -> Result<usize, String> {
         .count())
 }
 
-#[derive(Clone, Copy)]
-enum CleanupAction {
-    Exit,
-    Restart,
-}
-
 pub(crate) async fn graceful_sidecar_cleanup(sidecar: &SidecarSupervisor) -> Result<(), String> {
     sidecar.request_shutdown()?;
     sidecar.wait_for_shutdown().await
@@ -91,31 +85,14 @@ fn exit_after_cleanup_failure_message(
         .show(move |_| app.exit(1));
 }
 
-fn finish_after_cleanup(
-    app: AppHandle,
-    window: WebviewWindow,
-    sidecar: SidecarSupervisor,
-    action: CleanupAction,
-) {
+fn finish_after_cleanup(app: AppHandle, window: WebviewWindow, sidecar: SidecarSupervisor) {
     let _ = window.hide();
     tauri::async_runtime::spawn(async move {
         match graceful_sidecar_cleanup(&sidecar).await {
-            Ok(()) => match action {
-                CleanupAction::Exit => app.exit(0),
-                CleanupAction::Restart => app.request_restart(),
-            },
+            Ok(()) => app.exit(0),
             Err(error) => exit_after_cleanup_failure(app, &sidecar, error),
         }
     });
-}
-
-#[tauri::command]
-pub fn restart_after_mode_change(
-    app: AppHandle,
-    window: WebviewWindow,
-    sidecar: tauri::State<'_, SidecarSupervisor>,
-) {
-    finish_after_cleanup(app, window, sidecar.inner().clone(), CleanupAction::Restart);
 }
 
 fn ask_to_close(
@@ -140,7 +117,7 @@ fn ask_to_close(
         .buttons(MessageDialogButtons::YesNo)
         .show(move |confirmed| {
             if confirmed {
-                finish_after_cleanup(app, window, sidecar, CleanupAction::Exit);
+                finish_after_cleanup(app, window, sidecar);
             } else {
                 state.in_progress.store(false, Ordering::Release);
             }
@@ -168,7 +145,7 @@ pub fn install_close_handler(
             tauri::async_runtime::spawn(async move {
                 let active = active_browser_count(&origin).await;
                 if matches!(active, Ok(0)) {
-                    finish_after_cleanup(app, window, sidecar, CleanupAction::Exit);
+                    finish_after_cleanup(app, window, sidecar);
                 } else {
                     ask_to_close(app, window, sidecar, state, active);
                 }

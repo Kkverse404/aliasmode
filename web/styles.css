@@ -1610,6 +1610,7 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 /* The tooltip is ink-on-surface; inverted it would be invisible. */
 :root[data-theme="dark"] .tip::after { background: var(--surface-active); color: var(--ink); }
 :root[data-theme="dark"] .tip::before { border-bottom-color: var(--surface-active); }
+:root[data-theme="dark"] .browser-info::before { border-top-color: var(--surface-active); }
 :root[data-theme="dark"] .sidebar.collapsed .navitem[data-tip]::after,
 :root[data-theme="dark"] .sidebar.collapsed .newrow .btn[data-tip]::after {
   background: var(--surface-active); color: var(--ink);

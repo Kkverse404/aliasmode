@@ -162,12 +162,13 @@ test("MCP catalogs list the expected tools", () => {
   expect(released.aliasModeTools.map((tool: any) => tool.name)).toEqual(BETA42_ALIASMODE_TOOLS);
   expect(current.status).toBe("source");
   expect(current.playwrightToolAvailability).toBe("listed-before-selection");
-  expect(current.aliasModeTools.length).toBe(18);
-  expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_profiles_replace_proxies");
-  expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_profile_update");
-  expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_mihomo_status");
-  expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_proxy_subscriptions_add");
-  expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_proxy_pool_assign");
+  expect(current.aliasModeTools.length).toBe(10);
+  const currentNames = current.aliasModeTools.map((tool: any) => tool.name);
+  expect(currentNames).toContain("aliasmode_profile_update");
+  expect(currentNames).toContain("aliasmode_mihomo_status");
+  expect(currentNames).not.toContain("aliasmode_profiles_replace_proxies");
+  expect(currentNames).not.toContain("aliasmode_proxy_subscriptions_add");
+  expect(currentNames).not.toContain("aliasmode_proxy_pool_assign");
   for (const catalog of [current, released]) {
     const names = [...catalog.aliasModeTools, ...catalog.playwrightTools].map((tool: any) => tool.name);
     expect(new Set(names).size).toBe(names.length);

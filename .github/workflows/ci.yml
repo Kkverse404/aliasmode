@@ -713,7 +713,7 @@ jobs:
           compression-level: 0
 
   windows_slim:
-    name: Windows slim updater package
+    name: Windows slim installer package
     needs: [windows_cache, windows_prepare]
     if: needs.windows_cache.outputs.cache_hit == 'false'
     runs-on: windows-latest
@@ -752,7 +752,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "prepared-input manifest verification failed" }
           & tar.exe -xf ".\artifacts\windows-prepared\windows-prepared.zip" -C ".\src-tauri"
           if ($LASTEXITCODE -ne 0) { throw "prepared-input extraction failed" }
-      - name: Build slim updater installer with zlib (--config src-tauri/tauri.updater.conf.json)
+      - name: Build slim installer with zlib (--config src-tauri/tauri.slim.conf.json)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1043,7 +1043,7 @@ jobs:
           $fullSize = (Get-Item -LiteralPath $fullInstaller).Length
           $slimSize = (Get-Item -LiteralPath $slimInstaller).Length
           $sizeDelta = $fullSize - $slimSize
-          if ($sizeDelta -lt 100MB) { throw "full installer must exceed updater installer by at least 100 MiB" }
+          if ($sizeDelta -lt 100MB) { throw "full installer must exceed slim installer by at least 100 MiB" }
           [ordered]@{
             full = [ordered]@{ name = $fullName; bytes = $fullSize }
             slim = [ordered]@{ name = $slimName; bytes = $slimSize }

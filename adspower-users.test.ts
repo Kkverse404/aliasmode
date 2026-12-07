@@ -97,13 +97,8 @@ test("user/list filters by group_id; '0' means ungrouped", async () => {
   expect(ungrouped.data.list.length).toBe(0);
 });
 
-test.each([false, true])("user/create maps AdsPower payload → profile (Cloud: %s)", async (cloud) => {
+test("user/create maps the AdsPower payload into a local profile", async () => {
   const { store, launcher } = setup();
-  let cloudProfile: any;
-  const roster = cloud ? {
-    listProfiles: async () => [],
-    createProfile: async (profile: any) => { cloudProfile = profile; return { id: profile.id }; },
-  } : null;
   const res = await handleUserApi(
     post("/api/v1/user/create", {
       name: "newacct",
@@ -125,20 +120,14 @@ test.each([false, true])("user/create maps AdsPower payload → profile (Cloud: 
     }),
     launcher,
     store,
-    null,
     geoip,
-    roster,
   );
   const body = await res!.json();
   expect(body.code).toBe(0);
   const id = body.data.id as string;
   expect(typeof id).toBe("string");
 
-  const p = cloud ? cloudProfile : store.getProfile(id)!;
-  if (cloud) {
-    expect(store.getProfile(id)).toBeNull();
-    expect(store.count()).toBe(1);
-  }
+  const p = store.getProfile(id)!;
   expect(p.name).toBe("newacct");
   expect(p.group).toBe(""); // "0" → ungrouped
   expect(p.platform).toBe("x.com");
@@ -178,7 +167,7 @@ async function onHost(platform: "win32" | "darwin" | "linux", run: () => Promise
 test.each(["win32", "darwin", "linux"] as const)("user/create on %s defaults to Chromium 155, and an explicit browser request wins", async (platform) => {
   const { store, launcher } = setup();
   const create = async (body: object) => {
-    const response = await (await handleUserApi(post("/api/v1/user/create", { name: "n", ...body }), launcher, store, null, geoip))!.json();
+    const response = await (await handleUserApi(post("/api/v1/user/create", { name: "n", ...body }), launcher, store, geoip))!.json();
     expect(response.code).toBe(0);
     return store.getProfile(response.data.id)!;
   };
@@ -262,33 +251,12 @@ test("user/update leaves omitted credentials unchanged", async () => {
   });
 });
 
-test("user/update sends only supplied fields to a Cloud roster", async () => {
-  const { store, launcher } = setup();
-  const updates: unknown[] = [];
-  const roster = {
-    listProfiles: async () => [],
-    updateProfile: async (id: string, edits: unknown) => { updates.push({ id, edits }); },
-  };
-  const body = await (await handleUserApi(
-    post("/api/v1/user/update", { user_id: "k1d0cd11", name: "renamed", username: "renamed", fakey: "SEED" }),
-    launcher,
-    store,
-    null,
-    undefined,
-    roster,
-  ))!.json();
-
-  expect(body.code).toBe(0);
-  expect(updates).toEqual([{ id: "k1d0cd11", edits: { name: "renamed", username: "renamed", twofa: "SEED" } }]);
-  expect(store.getProfile("k1d0cd11")!.name).toBe("acct");
-});
-
 test("user/update changes only the proxy and gives it the new exit timezone", async () => {
   const { store, launcher } = setup();
   const body = await (await handleUserApi(post("/api/v1/user/update", {
     user_id: "k1d0cd11",
     user_proxy_config: { proxy_type: "socks5", proxy_host: "5.6.7.8", proxy_port: 1080, proxy_user: "nu", proxy_password: "np" },
-  }), launcher, store, null, geoip))!.json();
+  }), launcher, store, geoip))!.json();
 
   expect(body.code).toBe(0);
   expect(store.getProfile("k1d0cd11")).toMatchObject({
@@ -303,7 +271,7 @@ test("user/update removes the proxy with proxy_soft no_proxy", async () => {
   const body = await (await handleUserApi(post("/api/v1/user/update", {
     user_id: "k1d0cd11",
     user_proxy_config: { proxy_soft: "no_proxy" },
-  }), launcher, store, null, geoip))!.json();
+  }), launcher, store, geoip))!.json();
 
   expect(body.code).toBe(0);
   expect(store.getProfile("k1d0cd11")!.proxy).toBeNull();
@@ -318,7 +286,7 @@ test("user/update keeps a typed timezone when the proxy changes", async () => {
   const body = await (await handleUserApi(post("/api/v1/user/update", {
     user_id: "k1d0cd11",
     user_proxy_config: { proxy_host: "5.6.7.8", proxy_port: "8080" },
-  }), launcher, store, null, counting))!.json();
+  }), launcher, store, counting))!.json();
 
   expect(body.code).toBe(0);
   expect(lookups).toBe(0);
@@ -334,31 +302,11 @@ test("user/update rejects a bad proxy and an empty update without changing the p
     [{ user_id, user_proxy_config: { proxy_type: "ftp", proxy_host: "5.6.7.8", proxy_port: "21" } }, "unsupported proxy type"],
     [{ user_id }, "nothing to update"],
   ] as const) {
-    const body = await (await handleUserApi(post("/api/v1/user/update", payload), launcher, store, null, geoip))!.json();
+    const body = await (await handleUserApi(post("/api/v1/user/update", payload), launcher, store, geoip))!.json();
     expect(body.code).toBe(-1);
     expect(body.msg).toContain(msg);
   }
   expect(store.getProfile(user_id)).toMatchObject({ name: "acct", proxy: { host: "1.2.3.4", port: "8080" } });
-});
-
-test("user/update sends a proxy-only edit to a Cloud roster", async () => {
-  const { store, launcher } = setup();
-  const updates: unknown[] = [];
-  const roster = {
-    listProfiles: async () => [],
-    updateProfile: async (id: string, edits: unknown) => { updates.push({ id, edits }); },
-  };
-  const body = await (await handleUserApi(
-    post("/api/v1/user/update", { user_id: "k1d0cd11", user_proxy_config: { proxy_host: "5.6.7.8", proxy_port: "8080" } }),
-    launcher,
-    store,
-    null,
-    undefined,
-    roster,
-  ))!.json();
-
-  expect(body.code).toBe(0);
-  expect(updates).toEqual([{ id: "k1d0cd11", edits: { proxy: { type: "http", host: "5.6.7.8", port: "8080", user: "", pass: "" } } }]);
 });
 
 test("user/update on an unknown id fails AdsPower-style", async () => {
@@ -446,166 +394,6 @@ test("unowned routes return null so web.ts falls through to browser control", as
   expect(await handleUserApi(get("/api/v1/status"), launcher, store)).toBeNull();
 });
 
-// --- remote (HUB_URL) mode: management routes through the hub coordinator ---
-function fakeRemote() {
-  const roster = [
-    {
-      id: "rp1", name: "alice", group: "teamA", proxy: null, timezone: "", cookieCount: 0,
-      seeded: false, screen: "1920x1080", lockedBy: null, hasSession: false,
-      username: "old_handle", password: "old-password", email: "old@example.com",
-      emailPassword: "old-mail-password", twofa: "OLDSEED",
-    },
-    { id: "rp2", name: "bob", group: "", proxy: null, timezone: "", cookieCount: 0, seeded: false, screen: "1920x1080", lockedBy: null, hasSession: false },
-  ];
-  const calls = {
-    created: [] as any[],
-    deleted: [] as string[][],
-    renamed: [] as Array<[string, string]>,
-    saved: [] as any[],
-  };
-  const remote = {
-    calls,
-    listProfiles: async () => roster,
-    createProfile: async (input: any) => { calls.created.push(input); return { id: "newremote1" }; },
-    renameProfile: async (id: string, name: string) => {
-      calls.renamed.push([id, name]);
-      const profile = roster.find((p) => p.id === id);
-      if (!profile) throw new Error(`no such profile: ${id}`);
-      profile.name = name;
-    },
-    getProfile: async (id: string) => {
-      const profile = roster.find((p) => p.id === id);
-      if (!profile) throw new Error(`no such profile: ${id}`);
-      return { ...profile };
-    },
-    saveProfile: async (profile: any) => {
-      calls.saved.push(profile);
-      const current = roster.find((p) => p.id === profile.id);
-      if (!current) throw new Error(`no such profile: ${profile.id}`);
-      Object.assign(current, profile);
-    },
-    deleteProfiles: async (ids: string[]) => { calls.deleted.push(ids); return { deleted: ids.length, locked: [] as string[] }; },
-    move: async () => 0,
-  } as any;
-  return { remote, roster, calls };
-}
-
-test("remote mode: group/list + user/list come from the hub roster", async () => {
-  const { store, launcher } = setup();
-  const { remote } = fakeRemote();
-  const gl = await (await handleUserApi(get("/api/v1/group/list"), launcher, store, remote))!.json();
-  expect(gl.data.list).toEqual([{ group_id: "teamA", group_name: "teamA" }]); // only non-empty labels
-  const ul = await (await handleUserApi(get("/api/v1/user/list"), launcher, store, remote))!.json();
-  expect(ul.data.list.map((r: any) => r.user_id)).toEqual(["rp1", "rp2"]);
-  const inA = await (await handleUserApi(get("/api/v1/user/list?group_id=teamA"), launcher, store, remote))!.json();
-  expect(inA.data.list.map((r: any) => r.user_id)).toEqual(["rp1"]);
-});
-
-test("remote mode: create + delete route through the hub coordinator", async () => {
-  const { store, launcher } = setup();
-  const { remote, calls } = fakeRemote();
-  const cr = await (await handleUserApi(
-    post("/api/v1/user/create", {
-      name: "carol", group_id: "teamA", domain_name: "x.com",
-      username: "carol-user", password: "x-password",
-      email: "carol@example.com", email_password: "mail-password", fakey: "TOTPSEED",
-      user_proxy_config: { proxy_host: "1.1.1.1", proxy_port: "9000", proxy_user: "u", proxy_password: "p" },
-    }),
-    launcher, store, remote,
-  ))!.json();
-  expect(cr.code).toBe(0);
-  expect(cr.data.id).toBe("newremote1");            // id from the hub, not the local store
-  expect(calls.created[0].group).toBe("teamA");
-  expect(calls.created[0].proxy.host).toBe("1.1.1.1");
-  expect(calls.created[0]).toMatchObject({
-    platform: "x.com", username: "carol-user", password: "x-password",
-    email: "carol@example.com", emailPassword: "mail-password", twofa: "TOTPSEED",
-  });
-  expect(store.getProfile("newremote1")).toBeNull(); // NOT written to the local cache
-
-  const dl = await (await handleUserApi(post("/api/v1/user/delete", { user_ids: ["rp1", "rp2"] }), launcher, store, remote))!.json();
-  expect(dl.data.deleted).toBe(2);
-  expect(calls.deleted[0]).toEqual(["rp1", "rp2"]);
-});
-
-test("remote mode: group/create is a no-op pass and update saves the full profile", async () => {
-  const { store, launcher } = setup();
-  const { remote, roster, calls } = fakeRemote();
-  const gc = await (await handleUserApi(post("/api/v1/group/create", { group_name: "teamB" }), launcher, store, remote))!.json();
-  expect(gc.data.group_id).toBe("teamB");
-  const up = await (await handleUserApi(post("/api/v1/user/update", {
-    user_id: "rp1",
-    name: "x",
-    username: "new_handle",
-    password: "new-password",
-    email: "new@example.com",
-    email_password: "new-mail-password",
-    fakey: "NEWSEED",
-  }), launcher, store, remote))!.json();
-  expect(up.code).toBe(0);
-  expect(calls.saved).toHaveLength(1);
-  expect(calls.saved[0]).toMatchObject({
-    id: "rp1",
-    name: "x",
-    username: "new_handle",
-    password: "new-password",
-    email: "new@example.com",
-    emailPassword: "new-mail-password",
-    twofa: "NEWSEED",
-  });
-  expect(roster[0]).toMatchObject(calls.saved[0]);
-});
-
-test("remote mode: name-only update keeps the lock-safe rename path", async () => {
-  const { store, launcher } = setup();
-  const { remote, roster, calls } = fakeRemote();
-
-  const body = await (await handleUserApi(
-    post("/api/v1/user/update", { user_id: "rp1", name: "renamed" }),
-    launcher,
-    store,
-    remote,
-  ))!.json();
-
-  expect(body.code).toBe(0);
-  expect(calls.renamed).toEqual([["rp1", "renamed"]]);
-  expect(calls.saved).toEqual([]);
-  expect(roster[0]!.name).toBe("renamed");
-});
-
-test("remote mode: proxy updates are refused", async () => {
-  const { store, launcher } = setup();
-  const { remote, calls } = fakeRemote();
-  const body = await (await handleUserApi(
-    post("/api/v1/user/update", { user_id: "rp1", user_proxy_config: { proxy_host: "5.6.7.8", proxy_port: "8080" } }),
-    launcher,
-    store,
-    remote,
-  ))!.json();
-
-  expect(body).toMatchObject({ code: -1, msg: "proxy updates are unavailable in legacy Remote mode" });
-  expect(calls.saved).toEqual([]);
-});
-
-test("remote mode: update reports missing profiles and rejects invalid names locally", async () => {
-  const { store, launcher } = setup();
-  const { remote, calls } = fakeRemote();
-
-  const missing = await (await handleUserApi(
-    post("/api/v1/user/update", { user_id: "missing", name: "x" }), launcher, store, remote,
-  ))!.json();
-  expect(missing.code).toBe(-1);
-  expect(missing.msg).toContain("no such profile: missing");
-
-  const invalid = await (await handleUserApi(
-    post("/api/v1/user/update", { user_id: "rp1", name: "   " }), launcher, store, remote,
-  ))!.json();
-  expect(invalid.code).toBe(-1);
-  expect(invalid.msg).toBe("name must be a non-empty string");
-  expect(calls.renamed).toEqual([["missing", "x"]]);
-  expect(calls.saved).toEqual([]);
-});
-
 // --- the fingerprint verdict on user/list (aliasmode has no import route) ---
 
 test("user/list reports the fingerprint verdict", async () => {
@@ -615,7 +403,7 @@ test("user/list reports the fingerprint verdict", async () => {
     { canvas: "a3f19c8e", capturedAt: "2026-08-29T11:04:22Z" },
     { verdict: "match", differences: [] },
   );
-  const r = await handleUserApi(get("/api/v1/user/list"), launcher, store, null, geoip);
+  const r = await handleUserApi(get("/api/v1/user/list"), launcher, store);
   const row = (await r!.json()).data.list.find((x: any) => x.user_id === "k1d0cd11");
   expect(row.fp_verdict).toBe("match");
   expect(row.fp_captured_at).toBe("2026-08-29T11:04:22Z");
@@ -623,7 +411,7 @@ test("user/list reports the fingerprint verdict", async () => {
 
 test("user/list reports an empty verdict for a profile with no expectation", async () => {
   const { store, launcher } = setup();
-  const r = await handleUserApi(get("/api/v1/user/list"), launcher, store, null, geoip);
+  const r = await handleUserApi(get("/api/v1/user/list"), launcher, store);
   const row = (await r!.json()).data.list.find((x: any) => x.user_id === "k1d0cd11");
   expect(row.fp_verdict).toBe("");
   expect(row.fp_captured_at).toBe("");

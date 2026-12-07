@@ -80,11 +80,12 @@ function validateDestination(destination: StatePaths): void {
   if (databaseHasRows(destination.database) || hasContent(destination.profiles) || hasContent(destination.extensions)) {
     throw new Error("AliasMode destination already contains local profile data");
   }
-  if (databaseHasRows(destination.pendingSync, "AliasMode pending synchronization database")) {
+  const pendingSync = join(destination.root, "pending-sync.sqlite");
+  if (databaseHasRows(pendingSync, "AliasMode pending synchronization database")) {
     throw new Error("AliasMode destination contains pending Cloud synchronization state");
   }
   const cloudRoot = join(destination.root, "cloud-cache");
-  if (databaseHasRows(destination.cloudDatabase, "AliasMode Cloud cache database") || hasContent(destination.cloudProfiles)) {
+  if (databaseHasRows(join(cloudRoot, "profiles.sqlite"), "AliasMode Cloud cache database") || hasContent(join(cloudRoot, "profiles"))) {
     throw new Error("AliasMode destination contains Cloud cache state");
   }
   if (existsSync(cloudRoot)) {
@@ -99,10 +100,12 @@ function validateDestination(destination: StatePaths): void {
   const allowed = new Set([
     "profiles.sqlite", "profiles.sqlite-wal", "profiles.sqlite-shm", "profiles", "extensions",
     "pending-sync.sqlite", "pending-sync.sqlite-wal", "pending-sync.sqlite-shm", "pending-sync.key", "cloud-cache",
-    "browser", "config.json", ".operator-id", "logs", "inbox", "reports",
+    "browser", "config.json", "shell.json", "network-settings.json", ".operator-id", "logs", "inbox", "reports",
   ]);
   const allowedName = (name: string) => allowed.has(name)
-    || (name.startsWith("pending-sync.key.") && name.endsWith(".tmp"));
+    || (name.startsWith("pending-sync.key.") && name.endsWith(".tmp"))
+    || (name.startsWith("shell.json.") && name.endsWith(".tmp"))
+    || (name.startsWith("network-settings.json.") && name.endsWith(".tmp"));
   if (readdirSync(destination.root).some((name) => !allowedName(name) && hasContent(join(destination.root, name)))) {
     throw new Error("AliasMode destination contains unsupported existing state");
   }
@@ -286,7 +289,13 @@ function copyPreservedDestination(destination: StatePaths, staging: StatePaths):
     const source = join(destination.root, name);
     if (existsSync(source)) cpSync(source, join(staging.root, name), { recursive: true, errorOnExist: true });
   }
-  for (const path of [destination.config, destination.operatorId, destination.pendingSyncKey]) {
+  for (const path of [
+    destination.config,
+    join(destination.root, "shell.json"),
+    join(destination.root, "network-settings.json"),
+    join(destination.root, ".operator-id"),
+    join(destination.root, "pending-sync.key"),
+  ]) {
     if (existsSync(path)) cpSync(path, join(staging.root, basename(path)), { errorOnExist: true });
   }
 }
@@ -387,7 +396,7 @@ export async function migrateLegacyState(
     for (const [id, path] of selected.selected) cpSync(path, join(staging.profiles, id), { recursive: true, errorOnExist: true });
     if (existsSync(sourceExtensions)) cpSync(sourceExtensions, staging.extensions, { recursive: true, errorOnExist: true });
     const sourceOperator = join(source, ".operator-id");
-    if (existsSync(sourceOperator)) cpSync(sourceOperator, staging.operatorId, { force: true });
+    if (existsSync(sourceOperator)) cpSync(sourceOperator, join(staging.root, ".operator-id"), { force: true });
     const requiredLocalStates = [...selected.selected.keys()].map((id) => join(staging.profiles, id, "Local State"));
     dpapiKeys(requiredLocalStates);
     await (options.validateDpapi ?? validateWindowsDpapi)(requiredLocalStates);

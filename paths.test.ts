@@ -18,23 +18,13 @@ describe("state paths", () => {
     expect(resolveStateRoot([], {}, "/tmp/base")).toBe(resolve("/tmp/base"));
   });
 
-  test("Local and Cloud profile data use separate stores", () => {
+  test("profile data uses the local store and configured paths", () => {
     const paths = statePaths("/tmp/aliasmode-state");
-    expect(paths.pendingSyncKey).toBe(resolve("/tmp/aliasmode-state", "pending-sync.key"));
-    const local = profileDataPaths(paths, false);
-    const cloud = profileDataPaths(paths, true);
-    expect(local).toEqual({ database: paths.database, profiles: paths.profiles });
-    expect(cloud).toEqual({ database: paths.cloudDatabase, profiles: paths.cloudProfiles });
-    expect(cloud.database).not.toBe(local.database);
-    expect(cloud.profiles).not.toBe(local.profiles);
-
-    const explicitLocal = profileDataPaths(paths, false, "/tmp/custom.sqlite", "/tmp/custom-profiles");
-    const explicitCloud = profileDataPaths(paths, true, "/tmp/custom.sqlite", "/tmp/custom-profiles");
-    expect(explicitLocal).toEqual({ database: resolve("/tmp/custom.sqlite"), profiles: resolve("/tmp/custom-profiles") });
-    expect(explicitCloud).toEqual({
-      database: `${resolve("/tmp/custom.sqlite")}.cloud-cache`,
-      profiles: resolve("/tmp/custom-profiles", "cloud-cache"),
-    });
+    expect(profileDataPaths(paths)).toEqual({ database: paths.database, profiles: paths.profiles });
+    expect(profileDataPaths(paths, "/tmp/custom.sqlite", "/tmp/custom-profiles"))
+      .toEqual({ database: resolve("/tmp/custom.sqlite"), profiles: resolve("/tmp/custom-profiles") });
+    expect(Object.keys(paths)).not.toContain("pendingSync");
+    expect(Object.keys(paths)).not.toContain("cloudDatabase");
   });
 
   test("CLI uses the isolated runtime database even with --db", () => {

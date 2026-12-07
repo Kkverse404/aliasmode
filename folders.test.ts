@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { folderGrantPermission, folderScope, folderTree } from "./folders.ts";
+import { folderScope, folderTree } from "./folders.ts";
 
 const folders = [
   { name: "Facebook/Fitness", parentName: "Facebook", label: "Fitness" },
@@ -22,16 +22,4 @@ test("parent scope contains exactly its descendants, not literal prefix names", 
   expect([...folderScope(folders, "Facebook")]).toEqual(["Facebook", "Facebook/Fitness", "Facebook/Fitness/Gym"]);
   expect([...folderScope(folders, "Facebook/Fitness")]).toEqual(["Facebook/Fitness", "Facebook/Fitness/Gym"]);
   expect([...folderScope(folders, "Missing")]).toEqual([]);
-});
-
-test("folder access shows the strongest explicit ancestor grant and can exclude self", () => {
-  const grants = [
-    { folderName: "Facebook", permission: "view" as const },
-    { folderName: "Facebook/Fitness", permission: "edit" as const },
-  ];
-  expect(folderGrantPermission(folders, grants, "Facebook/Fitness/Gym")).toBe("edit");
-  expect(folderGrantPermission(folders, grants, "Facebook/Fitness", false)).toBe("view");
-  expect(folderGrantPermission(folders, grants, "Facebook", false)).toBe("");
-  expect(folderGrantPermission(folders, grants, "Facebook/Literal")).toBe("");
-  expect(folderGrantPermission(folders, grants, "TikTok/Fitness")).toBe("");
 });

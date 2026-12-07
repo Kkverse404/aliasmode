@@ -19,12 +19,12 @@ test("the macOS installer, build and release workflows agree on the release file
   expect(build).toContain("AliasMode_${version}_${ARCH}.app.tar.gz");
   expect(build).toContain("SHA256SUMS-macos.txt");
   expect(release).toContain("SHA256SUMS-macos.txt");
-  for (const [arch, feed, target] of [["aarch64", "latest-macos.json", "darwin-aarch64"], ["x64", "latest-macos-x64.json", "darwin-x86_64"]]) {
+  for (const arch of ["aarch64", "x64"]) {
     expect(release).toContain(`AliasMode_\${VERSION}_${arch}.app.tar.gz`);
-    expect(release).toContain(`assets/${feed}`);
-    expect(release).toContain(`{version: $version, platforms: {"${target}": {url: $url, signature: $signature}}}`);
+    expect(release).toContain(`AliasMode_\${VERSION}_${arch}.dmg`);
   }
-  // The Windows update feed accepts exactly one platform, so macOS files must never enter it.
   expect(release).not.toContain("latest-v2.json");
+  expect(release).not.toContain("latest-macos");
+  expect(release).not.toContain("plugins.updater");
   expect(release).not.toContain("--clobber");
 });

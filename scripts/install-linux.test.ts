@@ -16,10 +16,9 @@ test("the Linux installer, build and release workflows agree on the release file
   expect(build).toContain("SHA256SUMS-linux.txt");
   expect(release).toContain("AliasMode_${VERSION}_x86_64-linux.tar.gz");
   expect(release).toContain("SHA256SUMS-linux.txt");
-  expect(release).toContain("assets/latest-linux.json");
-  expect(release).toContain('{version: $version, platforms: {"linux-x86_64": {url: $url, signature: $signature}}}');
-  // The Windows update feed accepts exactly one platform, so Linux files must never enter it.
   expect(release).not.toContain("latest-v2.json");
+  expect(release).not.toContain("latest-linux.json");
+  expect(release).not.toContain("plugins.updater");
   expect(release).not.toContain("--clobber");
 });
 

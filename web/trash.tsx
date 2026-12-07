@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "./i18n.tsx";
 import { folderScope, type FolderInfo } from "../folders.ts";
-import type { TrashMutationResult, TrashProfileView } from "../proxy-tools-types.ts";
-import { proxyResultPage } from "./proxies.tsx";
+import type { TrashMutationResult, TrashProfileView } from "../trash.ts";
+
+const PAGE_SIZE = 50;
+
+export function proxyResultPage<T>(items: T[], page: number): { page: number; pages: number; items: T[] } {
+  const pages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  const clamped = Math.max(0, Math.min(page, pages - 1));
+  return { page: clamped, pages, items: items.slice(clamped * PAGE_SIZE, (clamped + 1) * PAGE_SIZE) };
+}
 
 export function filterTrash(profiles: TrashProfileView[], groups: string[] | null, search: string): TrashProfileView[] {
   const query = search.trim().toLowerCase();
@@ -81,7 +88,7 @@ export function TrashPage({ active, onChanged, folderTree = [] }: { active: bool
       setSelected(new Set(failed.map((row) => row.id)));
       if (failed.length) { setSearch(""); setPage(0); }
       setNotice(t(action === "restore" ? "{count} profiles restored to their original folders." : "{count} profiles permanently deleted.", { count: (targets.length - failed.length).toLocaleString() }));
-      if (failed.length) setError(t(action === "restore" ? "{count} profiles could not be restored. They remain selected. Check folder permissions and close open profiles before retrying." : "{count} profiles could not be deleted. They remain selected. Check folder permissions and close open profiles before retrying.", { count: failed.length.toLocaleString() }));
+      if (failed.length) setError(t(action === "restore" ? "{count} profiles could not be restored. They remain selected. Close open profiles before retrying." : "{count} profiles could not be deleted. They remain selected. Close open profiles before retrying.", { count: failed.length.toLocaleString() }));
       await load(current.signal);
       await onChanged();
     } catch {
@@ -127,7 +134,6 @@ export function TrashPage({ active, onChanged, folderTree = [] }: { active: bool
             {folders.length ? t("Restore all {count} profiles", { count: folderProfiles.length.toLocaleString() }) : t("Restore selected folders")}
           </button>
           <p className="tools-hint">{folders.length ? (folders.length === 1 ? t("Includes every profile in 1 selected folder, even outside the search results.") : t("Includes every profile in {count} selected folders, even outside the search results.", { count: folders.length })) : t("Select one or more folders above.")}</p>
-          {folderProfiles.some((profile) => !profile.canRestore) && <p className="tools-hint">{t("You need edit access to all selected folders.")}</p>}
         </div>
       </aside>
       <section className="tools-panel trash-results" aria-label={t("Deleted profiles")}>
@@ -145,7 +151,6 @@ export function TrashPage({ active, onChanged, folderTree = [] }: { active: bool
             <button className="btn primary" disabled={!!busy || restoreDenied} onClick={() => void mutate("restore")}>{busy === "restore" ? t("Restoring…") : t("Restore {count} profiles", { count: chosen.length.toLocaleString() })}</button>
             <button className="btn ghost trash-purge" disabled={!!busy || purgeDenied} onClick={() => void mutate("purge")}>{t("Delete permanently")}</button>
           </div>
-          {(restoreDenied || purgeDenied) && <p className="tools-hint">{restoreDenied ? t("Restore requires edit access to every selected folder. ") : ""}{purgeDenied ? t("Only the workspace owner can permanently delete profiles.") : ""}</p>}
         </div>}
         {filtered.length > 0 ? <>
           <div className="proxy-table-wrap"><table className="profile-table proxy-table trash-table"><thead><tr>

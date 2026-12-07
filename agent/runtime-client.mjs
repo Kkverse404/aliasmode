@@ -11,7 +11,7 @@ export const AGENT_PROTOCOL = "aliasmode-agent-v1";
 export const AGENT_PATH = "/api/agent/v1/connect";
 const VERSION = process.env.ALIASMODE_APP_VERSION || "0.1.0-beta.32";
 const STARTUP_WAIT_MS = 180_000;
-// Replies can be much larger than requests, e.g. a profile list for a large Cloud workspace.
+// Replies can be much larger than requests, e.g. a large profile list.
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const execFileAsync = promisify(execFile);
 // Windows and Linux report a tick count. macOS reports the `ps -o lstart=` date.
@@ -23,7 +23,7 @@ function validNonce(value) {
 
 export function validateRuntimeDescriptor(value, expectedVersion = VERSION) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("runtime descriptor is invalid");
-  const ready = new Set(["local", "cloud_authenticated", "sign_in_required"]);
+  const ready = new Set(["local"]);
   if (
     value.protocol !== RUNTIME_PROTOCOL ||
     value.appVersion !== expectedVersion ||

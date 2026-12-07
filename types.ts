@@ -82,45 +82,6 @@ export interface ProxySpec {
   preProxy?: ProxySpec;
 }
 
-export interface ProxySubscriptionUserInfo {
-  upload?: number;
-  download?: number;
-  total?: number;
-  expire?: number;
-}
-
-export interface ProxySubscription {
-  id: string;
-  name: string;
-  url: string;
-  nodeCount: number;
-  lastUpdatedAt: number;
-  lastError: string;
-  userInfo?: ProxySubscriptionUserInfo;
-  createdAt: number;
-}
-
-export interface ProxyPoolNode {
-  id: string;
-  name: string;
-  subscriptionId: string;
-  proxy: ProxySpec;
-  tags: string[];
-  lastStatus: "" | "working" | "unstable" | "failed" | "unavailable";
-  lastReason?: string;
-  lastIp: string;
-  lastCountry: string;
-  lastCity?: string;
-  lastIsp?: string;
-  lastIpType?: "" | "residential" | "mobile" | "datacenter" | "vpn" | "proxy" | "tor" | "unknown";
-  lastRiskScore?: number | null;
-  lastRiskLevel?: "" | "low" | "medium" | "high";
-  lastRiskFlags?: string[];
-  lastLatencyMs: number | null;
-  lastCheckedAt: number;
-  createdAt: number;
-}
-
 /**
  * A fully-resolved profile. Every field that affects the browser identity
  * (proxy, fingerprintSeed, ua, screen) is fixed once at import time and read

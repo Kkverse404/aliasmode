@@ -1,40 +1,34 @@
-# AliasMode（增强二开版）
+# AliasMode（纯本地精简增强版）
 
-> **二开声明**：本项目基于开源指纹浏览器项目 [aliasmode/aliasmode](https://github.com/aliasmode/aliasmode)（`v0.1.0-beta.75`，Apache-2.0 协议）进行二次开发。完整保留上游的多引擎指纹浏览器（AliasMode Chromium / AliasMode Firefox / CloakBrowser）、Playwright 脚本自动化、Local API（兼容 AdsPower）与 MCP 能力，并围绕**自托管同步**与**多协议代理池**做了系统性增强。
+> **二开声明**：本项目基于开源指纹浏览器项目 [aliasmode/aliasmode](https://github.com/aliasmode/aliasmode)（`v0.1.0-beta.75`，Apache-2.0 协议）进行二次开发。完整保留上游的多引擎指纹浏览器（AliasMode Chromium / AliasMode Firefox / CloakBrowser）、Playwright 本地脚本自动化、Local API（兼容 AdsPower）与核心本地 MCP 能力；移除了官方账号/云端登录、付费/赞助、WebDAV 同步、内置 AI 助手、自动更新及代理池/机场订阅，专注打造轻量化纯本地指纹浏览器。
 
 [![GitHub Releases](https://img.shields.io/github/v/release/Kkverse404/aliasmode?label=Release)](https://github.com/Kkverse404/aliasmode/releases)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 ---
 
-## 本二开版主要新增功能
+## 本二开版主要特性
 
-### 1. Mihomo（Clash Meta）代理池与机场订阅管理
-- **多协议原生支持**：内置 `Mihomo`（Clash Meta）运行时管理（首次使用按需下载并校验压缩包与可执行文件双 SHA-256，或复用本机 Mihomo / 界面一键安装），支持 **VLESS**（Reality / WS / gRPC / HTTPUpgrade）、**VMess**、**Trojan**、**Shadowsocks**（含 SS-2022）、**Hysteria 2**、**TUIC**、**WireGuard**（强制 `remote-dns-resolve` 防域名泄漏）、**AnyTLS**、**Snell**、**SSR** 以及传统 **HTTP / HTTPS / SOCKS5** 代理。
-- **多种导入与订阅方式**：支持直接粘贴单条/批量分享链接、Base64 订阅、Clash / Mihomo YAML（无损保留安全白名单内的 Mihomo 扩展字段，兼容 `wireguard` 与小写 `ws-opts.headers.host`）和 sing-box JSON；支持添加/刷新远程订阅链接（可选「经由本地 Clash 拉取订阅」，内置防 SSRF 与 10 MB 流式上限），刷新时按节点身份自动保留既有测活数据与节点 ID，不丢失前置代理绑定。
-- **高效流式批量测活与管理**：
-  - 单节点仅启动 1 个独立隔离目录（`0700`）的 `Mihomo` 进程复用完成测速与出口 IP 探测，就绪后立即删除磁盘上的临时明文配置，流式实时回传进度条、支持随时取消并记录具体失败原因（超时 / 认证失败 / DNS 失败 / 不可达等）。
-  - 支持跨页全选筛选结果、一键删除失效节点、复制节点链接、批量分配到文件夹（自动跳过失效节点）；环境创建/编辑时的节点选择器按「可用 + 低风险 + 低延迟」智能排序并展示国家、延迟与风险分。
-- **TUN 环境 DNS 抗死锁与防泄漏**：`Mihomo` 内置纯 IP DoH 解析（`proxy-server-nameserver`: AliDNS `223.5.5.5` / DNSPod `1.12.12.12`，`respect-rules: true`），解决 Clash TUN 虚拟 DNS（`198.18.0.2`）或局域网禁用 UDP/53 导致的域名解析超时问题，同时防止目标站点域名经本地直连泄漏。
+### 1. 纯本地架构（开箱即用）
+- **零账号与零云端依赖**：启动桌面端直接进入本地模式，无需注册或登录任何账号，所有浏览器环境、指纹配置、Cookies、分组与本地脚本均保存在本机数据目录。
+- **精简界面**：移除官方云登录、付费/赞助入口、WebDAV 同步、内置 AI 助手、自动更新及代理池/机场订阅侧栏，界面聚焦于环境管理、本地脚本、扩展与网络外观设置。
 
-### 2. 真实延迟测速 & 出口 IP 风险评估
-- **真实 RTT 延迟测速**：将延迟测试与出口 IP 查询解耦，优先通过全球 Anycast HTTP 204 端点（`gstatic.com` / `cp.cloudflare.com`）测量真实往返延迟，避免跨洋接口或 429 限流导致延迟虚高。
-- **出口 IP 风险画像与多列排序**：查询出口 IP、国家/地区、城市、ISP、IP 类型（住宅 / 机房 / 代理 / VPN / Tor）及风险评分，内置并发请求合并去重与 30 分钟缓存；节点池批量测活支持按需开关「同时检测 IP 风险」，并支持按状态、国家、延迟、风险分、协议等字段排序筛选。
-
-### 3. 三模式网络路由与 Clash / Mihomo TUN 放行规则
+### 2. 单环境三模式网络路由与 Mihomo 代理内核
 - **每环境独立三模式路由**：
   1. **本地直连**：绕过系统代理与 Clash TUN，直出本机网络。
   2. **本地 Clash**：走本机代理端口（如 `127.0.0.1:7897`），支持一键自动探测常见 Clash / v2rayN 本地端口。
-  3. **代理节点**：为环境绑定独立节点或链式前置代理（支持「本地 Clash → 落地节点」或「节点 → 节点」），通过独立 `Mihomo` 进程（`dialer-proxy` 链式 + 物理网卡 `interface-name` TUN 绕过）出网，不与系统代理或宿主机 Clash 切换冲突。
-- **Clash / Mihomo TUN 放行规则生成器**：根据当前安装路径自动生成基于 `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,...)),DIRECT` 的精准规则（只放行 TUN 流量，不误杀 `127.0.0.1` 本地 Clash 流量），同时提供 **Clash YAML 规则** 与 **Clash Verge JS 覆写脚本（`String.raw`）** 两种一键复制格式。
+  3. **代理节点（支持链式前置代理）**：为单个环境直接配置多协议代理 URI（**VLESS** / **VMess** / **Trojan** / **Shadowsocks** / **Hysteria 2** / **TUIC** / **WireGuard** / **AnyTLS** / **Snell** / **SSR** / **HTTP** / **HTTPS** / **SOCKS5**）及可选链式前置代理（本地 Clash → 落地节点，或前置节点 → 落地节点），按需通过独立隔离的 `Mihomo`（Clash Meta）进程（`dialer-proxy` 链式 + 物理网卡 `interface-name` TUN 绕过）出网，不干扰宿主机系统代理。
+- **单环境代理检测与 IP 风险评估**：在环境新建/编辑页支持一键检测出口 IP、国家/地区、城市、ISP、Anycast HTTP 204 真实延迟与 IP 风险分。
+- **TUN 环境 DNS 抗死锁 & 放行规则生成器**：`Mihomo` 内置纯 IP DoH 解析（`proxy-server-nameserver`，`respect-rules: true`）避免 Clash TUN Fake-IP DNS 死锁；并在 **「设置 → 网络与外观」** 提供基于安装路径自动生成的 **Clash YAML 规则** 与 **Clash Verge JS 覆写脚本（`String.raw`）** 一键复制。
 
-### 4. 端到端加密（E2EE）WebDAV 手动同步
-- **取代官方云登录**：首次启动桌面端直接进入本地模式，无需注册或连接官方 AliasMode Cloud。
-- **客户端 AES-256-GCM 加密**：使用自定义同步口令在本地加密后再上传至你自己的 WebDAV 服务器（NAS / VPS / 支持 WebDAV 的网盘），服务端仅存储密文。
-- **可控的手动同步工作流**：
-  - 同步范围涵盖浏览器环境配置、分组、标签、便携登录会话（Cookies & localStorage，上传前自动采集已打开浏览器的最新会话，拉取时自动跳过运行中环境防止覆盖）以及代理池与订阅。
-  - 支持**检查差异**、**智能双向同步**、**全量上传（本地 → WebDAV）**、**全量下载（WebDAV → 本地）**及逐条冲突裁决（保留本地 / 使用远端 / 跳过）。
-  - 设置页内置 VPS 一键部署 WebDAV 服务端参考命令（Docker / Caddy）。
+### 3. 外观主题切换（浅色 / 深色 / 跟随系统）
+- 在 **「设置 → 网络与外观」** 支持切换 **跟随系统（System）**、**浅色（Light）**、**深色（Dark）** 主题，偏好持久化到 `shell.json`、首屏无闪烁预渲染，并同步原生窗口标题栏主题。
+
+### 4. 精简 10 项本地 MCP 服务
+- 内置本地 stdio MCP 服务（`aliasmode-mcp`），提供 **10 项核心本地工具**，方便对接 Claude Code、Codex 等外部 AI Agent 操作浏览器：
+  - 环境管理：`aliasmode_profiles_list`、`aliasmode_profile_create`、`aliasmode_profile_update`、`aliasmode_profile_delete`（支持单环境 `proxyMode`、`proxyUri`、`preProxyMode`、`preProxyUri`、`proxyFrom`）
+  - 浏览器控制：`aliasmode_browser_open`、`aliasmode_browser_select`、`aliasmode_browser_status`、`aliasmode_browser_close`、`browser_close`
+  - 代理运行时状态：`aliasmode_mihomo_status`
 
 ---
 
@@ -62,20 +56,18 @@ curl -fsSL https://raw.githubusercontent.com/Kkverse404/aliasmode/main/scripts/i
 
 > **使用提示**
 > - **macOS 首次打开**：由于未经过 Apple 商业公证，如系统提示「已损坏」或无法验证开发者，请在终端执行 `xattr -dr com.apple.quarantine /Applications/AliasMode.app`，或在 **系统设置 → 隐私与安全性** 中点击「仍要打开」。
-> - **Clash TUN 模式**：若同时开启 Clash Verge / Mihomo TUN，建议在应用内 **「设置 → WebDAV 同步与网络」** 复制生成的 TUN 放行规则并应用，确保「本地直连」「代理节点」与「本地 Clash」三种模式均可正常工作。
-> - **Mihomo 核心**：首次对代理池节点测活或启动节点环境时会复用本机 Mihomo 或按需下载匹配当前系统的官方 `Mihomo`（`v1.19.34`）二进制（双 SHA-256 校验），也可在 **「代理 → 节点池与订阅」** 中手动点击安装。
+> - **Clash TUN 模式**：若同时开启 Clash Verge / Mihomo TUN，建议在应用内 **「设置 → 网络与外观」** 复制生成的 TUN 放行规则并应用，确保「本地直连」「代理节点」与「本地 Clash」三种模式均可正常工作。
+> - **Mihomo 核心**：首次启动代理节点环境或检测单环境代理节点时，会自动复用本机 Mihomo 或按需下载匹配当前系统的官方 `Mihomo`（`v1.19.34`）二进制（双 SHA-256 校验）。
 
 ---
 
 ## 保留的原项目核心能力
 
-本二开版完整保留了上游 AliasMode 的原有基础功能：
 - **多浏览器内核**：支持 [AliasMode Chromium](https://github.com/aliasmode/aliasmode-chromium)、[AliasMode Firefox](https://github.com/aliasmode/aliasmode-firefox)（基于 Camoufox 的 C++ 指纹隔离内核）及 CloakBrowser，首次使用时自动下载并校验 SHA-256。
-- **环境与指纹管理**：分组、标签、自定义编号、Cookies 导入、2FA（TOTP）、回收站恢复以及批量导入（AdsPower / GoLogin / Multilogin / Dolphin Anty / HideMyAcc 等）。
-- **自动化与 AI Agent 集成**：
-  - 内置 JavaScript / Python Playwright 脚本批量执行能力。
-  - 兼容 AdsPower 的本地循环接口 Local API（仅监听 `127.0.0.1`）。
-  - 内置本地 stdio MCP 服务（`aliasmode-mcp`），支持对接 Claude Code、Codex 等 AI Agent 自动操作浏览器，并新增 8 项脱敏代理池 / 订阅 / Mihomo 内核工具（`aliasmode_mihomo_status`、`aliasmode_proxy_subscriptions_{list,add,refresh,delete}`、`aliasmode_proxy_pool_{list,check,assign}`）及环境 `proxyMode` / `proxyNodeId` / `preProxyNodeId` / `proxyUri` 绑定能力（全程不回传订阅链接与凭据）。
+- **环境与指纹管理**：分组、标签、自定义编号、Cookies 导入、2FA（TOTP）、扩展管理、回收站恢复以及批量导入（AdsPower / GoLogin / Multilogin / Dolphin Anty / HideMyAcc 等）。
+- **自动化与 Local API**：
+  - 内置 JavaScript / Python Playwright 本地脚本批量执行能力。
+  - 兼容 AdsPower 的本地回环接口 Local API（仅监听 `127.0.0.1`）。
 
 ---
 
@@ -91,6 +83,7 @@ bun install
 bun test
 bun run typecheck
 bun run i18n:locales:check
+bun run docs:public:check
 
 # 源码模式启动本地服务与 Web 控制台（默认 http://127.0.0.1:50400）
 bun cli.ts start
@@ -118,5 +111,5 @@ bun run desktop:build:linux
 
 - 上游主项目：[aliasmode/aliasmode](https://github.com/aliasmode/aliasmode)（由 [Xreacher](https://xreacher.com/) 团队构建维护）
 - 开源浏览器内核：[aliasmode/aliasmode-firefox](https://github.com/aliasmode/aliasmode-firefox)（MPL-2.0）、[aliasmode/aliasmode-chromium](https://github.com/aliasmode/aliasmode-chromium)
-- 第三方代理核心：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)（`v1.19.34`，[GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html)）——**不随本仓库或安装包打包分发**，仅在用户主动安装或启用节点代理时按需下载并校验双 SHA-256 后独立进程运行（详见 [`NOTICE`](NOTICE)）。
+- 第三方代理核心：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)（`v1.19.34`，[GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html)）——**不随本仓库或安装包打包分发**，仅在用户主动启用代理节点时按需下载并校验双 SHA-256 后独立进程运行（详见 [`NOTICE`](NOTICE)）。
 - 本仓库继续遵循 **[Apache-2.0](LICENSE)** 开源协议发布。

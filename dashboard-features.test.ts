@@ -7,8 +7,7 @@ import { parseUpdateFile, serializeCsv, serializeAdsTxt, serializeXlsxRows, rows
 import { FP_BLOCK_KEYS } from "./fingerprint-attestation.ts";
 import { deriveFingerprintFlags, deterministicSeed } from "./fingerprint.ts";
 import { writeXlsx, readXlsx } from "./xlsx.ts";
-import { handleUiRequest, type UiRuntimeOptions } from "./ui.ts";
-import { encodePortableProfile } from "./portable-profile.ts";
+import { handleUiRequest } from "./ui.ts";
 import type { Launcher } from "./launcher.ts";
 
 const NEWLINE = String.fromCharCode(10);
@@ -393,31 +392,35 @@ test("export does not combine partial observations with an older expectation", (
   expect(restored.fpExpected).toEqual({ canvas: "new-canvas" });
 });
 
-test("Cloud exports retain local fingerprint evidence without using cached profile fields", async () => {
+test("local exports retain fingerprint evidence across txt and xlsx", async () => {
   const store = new ProfileStore(":memory:");
   const ua = "Mozilla/5.0 (Windows NT 10.0) Chrome/146.0.0.0";
   const expected = { ua, platform: "Win32", canvas: "imported-canvas" };
-  const authoritative = profile({ name: "Cloud name", platformOs: "windows", fingerprintSeed: 123456 });
-  const options = {
-    cloudBrowser: {},
-    cloudConnection: { client: { async getProfile() { return { payload: encodePortableProfile(authoritative) }; } } },
-  } as unknown as UiRuntimeOptions;
+  const launcher = { captureLocalSession: async () => false } as unknown as Launcher;
   try {
     for (const observed of [undefined, { ...expected, canvas: "local-canvas" }]) {
-      store.upsertProfile(profile({ name: "Stale local name", fpExpected: expected, fpObserved: observed }));
+      const saved = profile({
+        name: "Exported profile",
+        platformOs: "windows",
+        locale: "en-US",
+        fingerprintSeed: 123456,
+        fpExpected: expected,
+        fpObserved: observed,
+      });
+      store.upsertProfile(saved);
       for (const format of ["txt", "xlsx"]) {
         const response = await handleUiRequest(new Request("http://localhost/ui/api/profiles/export", {
-          method: "POST", body: JSON.stringify({ ids: [authoritative.id], format }),
-        }), {} as Launcher, store, null, options);
+          method: "POST", body: JSON.stringify({ ids: [saved.id], format }),
+        }), launcher, store);
         expect(response!.status).toBe(200);
         const restored = format === "txt"
           ? parseExport(await response!.text()).profiles[0]!
           : recordToProfile((await readXlsx(new Uint8Array(await response!.arrayBuffer())))[0]!)!.profile;
-        expect(restored.name).toBe(authoritative.name);
-        expect(restored.fingerprintSeed).toBe(authoritative.fingerprintSeed);
+        expect(restored.name).toBe(saved.name);
+        expect(restored.fingerprintSeed).toBe(saved.fingerprintSeed);
         expect(restored.ua).toBe(ua);
         expect(restored.fpExpected).toEqual(observed ?? expected);
-        expect(deriveFingerprintFlags(restored)).toEqual(deriveFingerprintFlags(authoritative));
+        expect(deriveFingerprintFlags(restored)).toEqual(deriveFingerprintFlags(saved));
       }
     }
   } finally {
