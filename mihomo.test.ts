@@ -3701,6 +3701,63 @@ proxies:
     } finally {
       emptyGzSrv.close();
     }
+
+    // R15 follow-up polish: P2-1 non-bool tls on http/socks5 fail-closed, P2-2 ui.ts local-clash strips old preProxy, P3-1 vmess lowercase alterid in synthesized URI
+    const nonBoolStd = parseSubscriptionContent(`proxies:
+  - name: HttpBadTlsInt
+    type: http
+    server: 93.184.216.34
+    port: 443
+    tls: 1
+  - name: SocksBadTlsStr
+    type: socks5
+    server: 93.184.216.34
+    port: 1080
+    tls: "yes"
+  - name: VmessLowerAlterId
+    type: vmess
+    server: 93.184.216.34
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    alterid: 16
+`);
+    expect(nonBoolStd.nodes).toHaveLength(1);
+    expect(nonBoolStd.skipped).toBe(2);
+    const vmAidParsed = parseMihomoUri(nonBoolStd.nodes[0]!.proxy.uri!);
+    expect(vmAidParsed.type === "vmess" && vmAidParsed.alterId).toBe(16);
+
+    const p22Dir = mkdtempSync(join(tmpdir(), "aliasmode-r15-p22-"));
+    const p22Store = new ProfileStore(join(p22Dir, "profiles.sqlite"));
+    try {
+      const chainedProf = buildNewProfile({
+        name: "R15Chained",
+        proxy: normalizeProxySpec({
+          type: "socks5",
+          host: "203.0.113.10",
+          port: "1080",
+          user: "",
+          pass: "",
+          preProxy: parseProxySpec("vless", SAMPLES.vlessReality)!,
+        })!,
+      }, (id) => !!p22Store.getProfile(id));
+      p22Store.upsertProfile(chainedProf);
+      const res = await handleUiRequest(
+        new Request(`http://127.0.0.1:41999/ui/api/profiles/${chainedProf.id}/update`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:41999" },
+          body: JSON.stringify({ set: { proxy: "local-clash://" } }),
+        }),
+        { reconcileOrphans: async () => [], certifiedActive: async () => false } as any,
+        p22Store,
+      );
+      expect(res?.status).toBe(200);
+      const afterLocalClash = p22Store.getProfile(chainedProf.id)!;
+      expect(afterLocalClash.proxy?.mode).toBe("local-clash");
+      expect(afterLocalClash.proxy?.preProxy).toBeUndefined();
+    } finally {
+      p22Store.close();
+      rmSync(p22Dir, { recursive: true, force: true });
+    }
   });
 
   test.skipIf(!resolveMihomoBinary())("Round 9/10 real Mihomo IPv6 [::1] dial, IPv6 ULA [fd00:ec2::254] REJECT & empty YAML key -t check", async () => {

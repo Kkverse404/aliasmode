@@ -740,8 +740,8 @@ function applyEdits(p: Profile, set: Record<string, unknown>): boolean {
             nextProxy = normalizeProxySpec(rest);
           }
         }
-      } else if (nextProxy && !nextProxy.preProxy && p.proxy?.preProxy && typeof set.proxy !== "object") {
-        // Preserve existing preProxy when only updating the primary proxy text without passing preProxy.
+      } else if (nextProxy && nextProxy.mode !== "local-clash" && !nextProxy.preProxy && p.proxy?.preProxy && typeof set.proxy !== "object") {
+        // Preserve existing preProxy when only updating the primary proxy text without passing preProxy (never attach preProxy to local-clash; R15 P2-2 fix).
         nextProxy = normalizeProxySpec({ ...nextProxy, preProxy: p.proxy.preProxy });
       }
     }

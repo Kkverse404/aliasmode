@@ -252,7 +252,7 @@ export function clashProxyToSpec(entry: Record<string, any>): ParsedPoolNode | n
       if (name) proxy.label = name;
       const hasAdvancedStdOpts = Boolean(
         effectiveType === "https"
-        || entry.tls === true
+        || (entry.tls !== undefined && entry.tls !== false && entry.tls !== null)
         || entry.sni
         || entry.servername
         || entry["skip-cert-verify"]
@@ -350,7 +350,7 @@ export function clashProxyToSpec(entry: Record<string, any>): ParsedPoolNode | n
         add: server,
         port: Number(port),
         id: uuid,
-        aid: Number(entry.alterId ?? 0) || 0,
+        aid: Number(entry.alterId ?? entry.alterid ?? 0) || 0,
         scy: String(entry.cipher ?? "auto"),
         net,
         type: "none",
