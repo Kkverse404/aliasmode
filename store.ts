@@ -1247,23 +1247,6 @@ export class ProfileStore {
     return deleted;
   }
 
-  /** Atomically replace the proxy subscriptions and node pool (used by WebDAV pull/sync). */
-  replaceProxyPool(subscriptions: ProxySubscription[], nodes: ProxyPoolNode[]): void {
-    this.transaction(() => {
-      this.db.exec(`DELETE FROM proxy_nodes; DELETE FROM proxy_subscriptions;`);
-      for (const sub of subscriptions) {
-        this.upsertProxySubscription(sub);
-      }
-      for (const node of nodes) {
-        this.upsertProxyNode(node);
-      }
-      this.db.exec(`
-        UPDATE proxy_subscriptions
-        SET node_count = (SELECT COUNT(*) FROM proxy_nodes WHERE proxy_nodes.subscription_id = proxy_subscriptions.id)
-      `);
-    })();
-  }
-
   updateProxyNodeCheck(
     id: string,
     status: ProxyPoolNode["lastStatus"],

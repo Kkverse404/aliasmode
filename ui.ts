@@ -20,7 +20,6 @@ import type {
   CloudBrowserCloseResult,
   CloudBrowserLifecycle,
 } from "./cloud-browser.ts";
-import type { StoreEventType } from "./contracts/cloud-v1.ts";
 import type { McpTunnelLifecycle } from "./mcp-tunnel.ts";
 import { normalizeCloudDiagnostics } from "./cloud-diagnostics.ts";
 import { CloudApiError, CloudRequestError } from "./cloud-client.ts";
@@ -73,28 +72,14 @@ import {
   redactLocalNetworkSettings,
   writeLocalNetworkSettings,
 } from "./local-network.ts";
-import {
-  buildVpsWebDavDeployGuide,
-  executeWebDavSync,
-  previewWebDavSync,
-  readWebDavConfig,
-  saveWebDavConfig,
-  testWebDavConnection,
-  toPublicWebDavConfig,
-  type SyncConflictChoice,
-  type WebDavSyncConfigPatch,
-  type WebDavSyncMode,
-} from "./webdav-sync.ts";
 import { convertMobilePersonaToDesktop, editedProfileHardware, isMobileUserAgent } from "./fingerprint.ts";
 import { setFirefoxScreen, syncFirefoxTimezone } from "./firefox-config.ts";
 import { join, resolve, dirname } from "node:path";
 import { readdirSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { validAgentAuthorization } from "./agent-control.ts";
 import { ScriptError, prefetchPythonFor, type ScriptLibrary, type ScriptSupervisor } from "./scripts.ts";
-import { AgentError, type AgentRunner } from "./agent-runner.ts";
 import type { PythonRuntime } from "./python-runtime.ts";
 import { runtimeDownloads } from "./runtime-download.ts";
-import { loadServices } from "./services-directory.ts";
 
 /** Readiness metadata supplied by the desktop parent process. */
 export interface UiHealthMetadata {
@@ -383,9 +368,7 @@ function cloudRestoreFailure(error: unknown, stage: CloudRestoreStage): CloudRes
   };
 }
 
-const STORE_EVENT_TYPES = new Set<unknown>(["entry_click", "store_view", "pay_click"] satisfies StoreEventType[]);
-
-/** A store placement slug such as `sidebar-cart`, or null. */
+/** A placement slug such as `sidebar`, or null. */
 function storeSrc(value: unknown): string | null {
   return typeof value === "string" && /^[a-z0-9-]{1,64}$/.test(value) ? value : null;
 }
@@ -507,31 +490,57 @@ function noStoreJson(body: unknown, status = 200): Response {
 // Persist to <state-root>/shell.json instead. The value is a BCP47 language
 // tag validated by pattern only, so adding a locale never needs backend changes.
 const SHELL_LANGUAGE_PATTERN = /^[a-z]{2,3}(-[A-Za-z]{2,8})?$/;
+export type ShellTheme = "system" | "light" | "dark";
 
-function shellLanguagePath(paths?: StatePaths): string | null {
+function isShellTheme(value: unknown): value is ShellTheme {
+  return value === "system" || value === "light" || value === "dark";
+}
+
+function shellPrefsPath(paths?: StatePaths): string | null {
   if (!paths?.root) return null;
   return join(paths.root, "shell.json");
 }
 
+function readShellPrefs(paths?: StatePaths): { language?: string; theme?: ShellTheme } {
+  try {
+    const file = shellPrefsPath(paths);
+    if (!file) return {};
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { language?: unknown; theme?: unknown };
+    return {
+      ...(typeof raw.language === "string" && SHELL_LANGUAGE_PATTERN.test(raw.language) ? { language: raw.language } : {}),
+      ...(isShellTheme(raw.theme) ? { theme: raw.theme } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeShellPrefs(paths: StatePaths | undefined, patch: { language?: string; theme?: ShellTheme }): void {
+  const file = shellPrefsPath(paths);
+  if (!file) throw new Error("Shell preference storage is unavailable");
+  const next = { ...readShellPrefs(paths), ...patch };
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(next)}\n`, "utf8");
+}
+
 /** The saved shell language, or null when the user never chose one (the UI then follows the system language). */
 export function readShellLanguage(paths?: StatePaths): string | null {
-  try {
-    const file = shellLanguagePath(paths);
-    if (!file) return null;
-    const raw = JSON.parse(readFileSync(file, "utf8")) as { language?: unknown };
-    if (typeof raw.language === "string" && SHELL_LANGUAGE_PATTERN.test(raw.language)) return raw.language;
-  } catch {
-    // Missing or corrupt file: nothing chosen yet.
-  }
-  return null;
+  return readShellPrefs(paths).language ?? null;
 }
 
 export function writeShellLanguage(paths: StatePaths | undefined, language: string): void {
   if (!SHELL_LANGUAGE_PATTERN.test(language)) throw new Error(`Invalid language tag: ${language}`);
-  const file = shellLanguagePath(paths);
-  if (!file) throw new Error("Shell language storage is unavailable");
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify({ language })}\n`, "utf8");
+  writeShellPrefs(paths, { language });
+}
+
+/** The saved shell theme ("system" | "light" | "dark"), or null when unset. */
+export function readShellTheme(paths?: StatePaths): ShellTheme | null {
+  return readShellPrefs(paths).theme ?? null;
+}
+
+export function writeShellTheme(paths: StatePaths | undefined, theme: ShellTheme): void {
+  if (!isShellTheme(theme)) throw new Error(`Invalid theme: ${String(theme)}`);
+  writeShellPrefs(paths, { theme });
 }
 
 function proxyCheckView(result: ProxyCheckResult): ProxyCheckResult {
@@ -773,8 +782,6 @@ function legalAcceptanceIsCurrent(legal: {
 
 export interface UiRuntimeOptions {
   scripts?: { library: ScriptLibrary; runner: ScriptSupervisor; nonce: string; python?: PythonRuntime };
-  /** The in-app AI agent; desktop only, authorized like scripts. */
-  agent?: AgentRunner;
   appConfig?: AppConfigStore;
   paths?: StatePaths;
   defaultCloudUrl?: string;
@@ -787,7 +794,6 @@ export interface UiRuntimeOptions {
   timezoneFetch?: FetchLike;
   proxyCheck?: (proxy: ProxySpec) => Promise<ProxyCheckResult>;
   extensionFetch?: ExtensionFetch;
-  servicesFetch?: typeof fetch;
   /** Sets cookies in an open browser. Defaults to Playwright's addCookies. */
   setCookies?: (ws: string, cookies: CookieRecord[]) => Promise<void>;
   /** Mode whose runtimes were wired when this process started. */
@@ -903,66 +909,9 @@ export async function handleUiRequest(
     }
   }
 
-  if (pathname === "/ui/api/agent" || pathname.startsWith("/ui/api/agent/")) {
-    const agent = options.agent;
-    if (!agent) return noStoreJson({ ok: false, error: "The agent is unavailable" }, 503);
-    // The desktop window holds the script capability; a source checkout has none and relies on loopback and same-origin.
-    if (options.scripts && !validAgentAuthorization(req.headers.get("authorization"), options.scripts.nonce)) {
-      return noStoreJson({ ok: false, error: "Agent authorization failed" }, 401);
-    }
-    const origin = req.headers.get("origin");
-    if (origin && origin !== new URL(req.url).origin) return noStoreJson({ ok: false, error: "Cross-origin requests are forbidden" }, 403);
-    if (req.method !== "GET") {
-      const rejected = rejectUntrustedJsonMutation(req);
-      if (rejected) return rejected;
-    }
-    try {
-      if (pathname === "/ui/api/agent" && req.method === "GET") {
-        return noStoreJson({ ok: true, settings: agent.settingsView(), conversations: agent.list() });
-      }
-      if (pathname === "/ui/api/agent/usage" && req.method === "GET") {
-        const cloud = options.cloudBrowser ? options.cloudConnection?.client : undefined;
-        if (!cloud) return noStoreJson({ ok: true, usage: null });
-        try {
-          return noStoreJson({ ok: true, usage: await cloud.aiUsage() });
-        } catch (error) {
-          // An older Cloud has no AI route yet.
-          if (error instanceof CloudApiError && error.status === 404) return noStoreJson({ ok: true, usage: null });
-          throw error;
-        }
-      }
-      if (pathname === "/ui/api/agent/settings" && req.method === "POST") {
-        return noStoreJson({ ok: true, settings: agent.saveSettings(await req.json()) });
-      }
-      if (pathname === "/ui/api/agent/conversations" && req.method === "POST") {
-        return noStoreJson({ ok: true, conversation: agent.start((await req.json())?.prompt) });
-      }
-      const match = pathname.match(/^\/ui\/api\/agent\/conversations\/([^/]+)(?:\/(messages|resume|stop))?$/);
-      if (match) {
-        const id = decodeURIComponent(match[1]!);
-        const action = match[2];
-        if (!action && req.method === "GET") return noStoreJson({ ok: true, conversation: agent.get(id) });
-        if (!action && req.method === "DELETE") {
-          await agent.remove(id);
-          return noStoreJson({ ok: true });
-        }
-        if (action === "messages" && req.method === "POST") {
-          return noStoreJson({ ok: true, conversation: agent.send(id, (await req.json())?.prompt) });
-        }
-        if (action === "resume" && req.method === "POST") return noStoreJson({ ok: true, conversation: agent.resume(id) });
-        if (action === "stop" && req.method === "POST") return noStoreJson({ ok: true, conversation: await agent.stop(id) });
-      }
-      return noStoreJson({ ok: false, error: "Unknown agent operation" }, 404);
-    } catch (error) {
-      const status = error instanceof AgentError || error instanceof CloudApiError ? error.status
-        : error instanceof CloudRequestError ? 502 : error instanceof SyntaxError || error instanceof URIError ? 400 : 500;
-      return noStoreJson({ ok: false, error: error instanceof SyntaxError ? "Invalid JSON request" : msg(error) }, status);
-    }
-  }
-
-  // Dependency-free readiness probe for the Windows updater. Unlike the
+  // Dependency-free readiness probe for the desktop shell. Unlike the
   // profile roster it does not touch CDP, the process scanner, SQLite rows, or
-  // the remote hub, so an upstream outage cannot masquerade as a failed update.
+  // the remote hub.
   if (pathname === "/ui/api/health" && req.method === "GET") {
     const logDir = options.paths ? join(options.paths.root, "logs") : undefined;
     return Response.json(options.health
@@ -1018,19 +967,23 @@ export async function handleUiRequest(
     return noStoreJson({ ok: true, language });
   }
 
-  // The Services page asks for its list only when it opens.
-  if (pathname === "/ui/api/services" && req.method === "GET") {
-    return noStoreJson(await loadServices(options.servicesFetch));
+  if (pathname === "/ui/api/shell-theme" && req.method === "GET") {
+    return noStoreJson({ theme: readShellTheme(options.paths) });
   }
 
-  if (pathname === "/ui/api/services/visibility" && req.method === "POST") {
+  if (pathname === "/ui/api/shell-theme" && req.method === "POST") {
     const rejected = rejectUntrustedJsonMutation(req);
     if (rejected) return rejected;
-    if (!options.appConfig) return noStoreJson({ ok: false, error: "app configuration is unavailable" }, 503);
-    const body = (await req.json().catch(() => ({}))) as { hidden?: unknown };
-    if (typeof body.hidden !== "boolean") return noStoreJson({ ok: false, error: "hidden must be true or false" }, 400);
-    const config = options.appConfig.write({ ...options.appConfig.read(), servicesHidden: body.hidden });
-    return noStoreJson({ ok: true, hidden: config.servicesHidden === true });
+    const body = (await req.json().catch(() => ({}))) as { theme?: unknown };
+    if (!isShellTheme(body.theme)) {
+      return noStoreJson({ ok: false, error: "theme must be system, light, or dark" }, 400);
+    }
+    try {
+      writeShellTheme(options.paths, body.theme);
+    } catch {
+      return noStoreJson({ ok: false, error: "Could not save theme preference" }, 500);
+    }
+    return noStoreJson({ ok: true, theme: body.theme });
   }
 
   const isCloudModeRuntime = Boolean(options.cloudBrowser || options.appConfig?.read().mode === "cloud");
@@ -1091,80 +1044,6 @@ export async function handleUiRequest(
     }
     const detected = await detectLocalClashProxies();
     return noStoreJson({ ok: true, detected });
-  }
-
-  // Self-hosted E2EE WebDAV sync (replaces official AliasMode Cloud login).
-  if (pathname.startsWith("/ui/api/webdav")) {
-    const stateRoot = options.paths?.root ?? APPLICATION_ROOT;
-    const captureLiveSession = (profileId: string) => launcher.captureLocalSession(profileId);
-    try {
-      if (pathname === "/ui/api/webdav" && req.method === "GET") {
-        const config = readWebDavConfig(stateRoot);
-        return noStoreJson({
-          ok: true,
-          config: toPublicWebDavConfig(config),
-          deployGuide: buildVpsWebDavDeployGuide(),
-        });
-      }
-      if (pathname === "/ui/api/webdav" && req.method === "POST") {
-        const rejected = rejectUntrustedJsonMutation(req);
-        if (rejected) return rejected;
-        const patch = (await req.json().catch(() => ({}))) as WebDavSyncConfigPatch;
-        const saved = saveWebDavConfig(stateRoot, patch);
-        return noStoreJson({
-          ok: true,
-          config: toPublicWebDavConfig(saved),
-          deployGuide: buildVpsWebDavDeployGuide(),
-        });
-      }
-      if (pathname === "/ui/api/webdav/test" && req.method === "POST") {
-        const rejected = rejectUntrustedJsonMutation(req);
-        if (rejected) return rejected;
-        const body = (await req.json().catch(() => ({}))) as WebDavSyncConfigPatch;
-        const saved = readWebDavConfig(stateRoot);
-        const merged = {
-          ...saved,
-          ...(body.url !== undefined ? { url: String(body.url).trim() } : {}),
-          ...(body.username !== undefined ? { username: String(body.username).trim() } : {}),
-          ...(body.password !== undefined && body.password !== "" ? { password: String(body.password) } : {}),
-          ...(body.passphrase !== undefined && body.passphrase !== "" ? { passphrase: String(body.passphrase) } : {}),
-          ...(body.deviceName !== undefined && body.deviceName.trim() ? { deviceName: body.deviceName.trim() } : {}),
-        };
-        const result = await testWebDavConnection(merged);
-        return noStoreJson(result);
-      }
-      if (pathname === "/ui/api/webdav/preview" && req.method === "POST") {
-        const rejected = rejectUntrustedJsonMutation(req);
-        if (rejected) return rejected;
-        const body = (await req.json().catch(() => ({}))) as { captureLive?: boolean };
-        const preview = await previewWebDavSync(stateRoot, store, { captureLiveSession }, {
-          captureLive: body?.captureLive !== false,
-        });
-        return noStoreJson(preview);
-      }
-      if (pathname === "/ui/api/webdav/sync" && req.method === "POST") {
-        const rejected = rejectUntrustedJsonMutation(req);
-        if (rejected) return rejected;
-        const body = (await req.json().catch(() => ({}))) as {
-          mode?: unknown;
-          resolutions?: Record<string, SyncConflictChoice>;
-          proxyPoolResolution?: SyncConflictChoice;
-        };
-        const mode: WebDavSyncMode = body.mode === "push" || body.mode === "pull" ? body.mode : "merge";
-        const result = await executeWebDavSync(stateRoot, store, {
-          mode,
-          resolutions: body.resolutions,
-          proxyPoolResolution: body.proxyPoolResolution,
-        }, { captureLiveSession });
-        return noStoreJson({
-          ...result,
-          config: toPublicWebDavConfig(readWebDavConfig(stateRoot)),
-        });
-      }
-      return noStoreJson({ ok: false, error: "Unknown WebDAV endpoint" }, 404);
-    } catch (error) {
-      return noStoreJson({ ok: false, error: msg(error) }, 400);
-    }
   }
 
   if (pathname === "/ui/api/cloud-events" && req.method === "GET") {
@@ -1261,7 +1140,6 @@ export async function handleUiRequest(
       pathname === "/ui/api/cloud-auth/forget";
     const finishAccountExit = exitsAccount ? options.cloudAuth.beginExit() : undefined;
     const resumeScripts = exitsAccount ? options.scripts?.runner.pause() : undefined;
-    const resumeAgent = exitsAccount ? options.agent?.pause() : undefined;
     const authTransition = exitsAccount ? undefined : await options.cloudAuth.acquireTransition();
     const transitionCurrent = () => !authTransition || options.cloudAuth!.isTransitionCurrent(authTransition);
     try {
@@ -1279,7 +1157,6 @@ export async function handleUiRequest(
         code?: unknown;
       };
       if (exitsAccount) await options.scripts?.runner.stop();
-      if (exitsAccount) await options.agent?.stopAll();
       if (pathname === "/ui/api/cloud-auth/signup") {
         if (typeof body.email !== "string" || typeof body.password !== "string") {
           return Response.json({ ok: false, error: "email and password are required" }, { status: 400 });
@@ -1528,7 +1405,6 @@ export async function handleUiRequest(
       authTransition?.release();
       finishAccountExit?.();
       resumeScripts?.();
-      resumeAgent?.();
     }
   }
 
@@ -1624,67 +1500,20 @@ export async function handleUiRequest(
     }
   }
 
-  if (pathname === "/ui/api/cloud-store" && (req.method === "GET" || req.method === "POST")) {
+  if (pathname === "/ui/api/cloud-store" && req.method === "POST") {
     if (!options.cloudConnection) return noStoreJson({ ok: false, error: "AliasMode Cloud connection is unavailable" }, 503);
     const cloud = options.cloudConnection.client;
     try {
-      if (req.method === "GET") {
-        // Cloud bodies pass through unchanged. The catalog comes from NobleProxy and can be down
-        // (503 partner_unavailable); the wallet and the owned proxies still show without it.
-        const catalog = cloud.getProxyCatalog().then(
-          (value) => ({ catalog: value }),
-          () => ({ catalog: null }),
-        );
-        const [wallet, proxies] = await Promise.all([cloud.getWallet(), cloud.listPurchasedProxies()]);
-        return noStoreJson({ ok: true, available: true, wallet, proxies, ...await catalog });
-      }
       const rejected = rejectUntrustedJsonMutation(req);
       if (rejected) return rejected;
       const body = await req.json() as Record<string, unknown>;
-      const text = (value: unknown) => typeof value === "string" && value ? value : null;
-      const count = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : null;
-      if (body.action === "deposit") {
-        const amountCents = count(body.amountCents);
-        if (!amountCents || (body.method !== "card" && body.method !== "crypto")) return noStoreJson({ ok: false, error: "Enter an amount and a payment method" }, 400);
-        return noStoreJson(await cloud.createDeposit({ amountCents, method: body.method }));
-      }
       if (body.action === "deposit-status") {
-        const depositId = text(body.depositId);
+        const depositId = typeof body.depositId === "string" && body.depositId ? body.depositId : null;
         if (!depositId) return noStoreJson({ ok: false, error: "depositId is required" }, 400);
         return noStoreJson(await cloud.getDeposit(depositId));
       }
-      if (body.action === "purchase") {
-        const type = text(body.type), country = text(body.country), quantity = count(body.quantity), idempotencyKey = text(body.idempotencyKey);
-        if (!type || !country || !quantity || !idempotencyKey) return noStoreJson({ ok: false, error: "Choose a proxy type, country and quantity" }, 400);
-        const src = storeSrc(body.src);
-        try {
-          return noStoreJson(await cloud.purchaseProxies({ type, country, quantity, idempotencyKey, ...(src ? { src } : {}) }));
-        } catch (error) {
-          // A Cloud without `src` rejects the field before it charges anything: buy again without it, same key.
-          if (!src || !(error instanceof CloudApiError && error.code === "validation_failed")) throw error;
-          return noStoreJson(await cloud.purchaseProxies({ type, country, quantity, idempotencyKey }));
-        }
-      }
-      if (body.action === "store-events") {
-        // Only the type, the placement slug and the time go to Cloud.
-        const events = (Array.isArray(body.events) ? body.events : []).flatMap((event: any) => {
-          const src = storeSrc(event?.src);
-          return STORE_EVENT_TYPES.has(event?.type) && src && Number.isSafeInteger(event?.at) && event.at > 0
-            ? [{ type: event.type, src, at: event.at }] : [];
-        });
-        if (!events.length) return noStoreJson({ ok: false, error: "events are required" }, 400);
-        return noStoreJson(await cloud.postStoreEvents({ events }));
-      }
-      if (body.action === "auto-renew") {
-        const orderId = text(body.orderId);
-        if (!orderId || typeof body.enabled !== "boolean") return noStoreJson({ ok: false, error: "orderId and enabled are required" }, 400);
-        return noStoreJson(await cloud.setProxyAutoRenew(orderId, body.enabled));
-      }
-      if (body.action === "nobleproxy-handoff") return noStoreJson(await cloud.createNobleProxyHandoff());
       return noStoreJson({ ok: false, error: "unknown Cloud store action" }, 400);
     } catch (error) {
-      // An older Cloud has no wallet or store yet: the app keeps the outside offer link.
-      if (req.method === "GET" && error instanceof CloudApiError && error.status === 404) return noStoreJson({ ok: true, available: false });
       const status = error instanceof CloudApiError
         ? error.status
         : error instanceof CloudRequestError ? 502 : 400;

@@ -375,7 +375,7 @@ button:disabled { cursor: default; }
 .platform-pill .glyph.pm-etsy { background: #f16521; }
 .platform-pill .glyph.pm-other { background: var(--faint); }
 
-.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #cbd5e1; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); }
 .dot.on { background: var(--success); box-shadow: 0 0 0 3px var(--success-soft); }
 
 /* Tooltip on hover for icon-only controls. */
@@ -544,7 +544,7 @@ a.navitem { box-sizing: border-box; text-decoration: none; cursor: pointer; }
 .navitem:hover:not(:disabled) .icon { color: var(--ink-soft); }
 .navitem.active {
   background: var(--accent-soft); color: var(--accent-ink); font-weight: 650;
-  box-shadow: inset 0 0 0 1px rgba(51, 102, 230, .12);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 .navitem.active .icon { color: var(--accent); }
 .navitem:disabled { opacity: .5; }
@@ -554,18 +554,6 @@ a.navitem { box-sizing: border-box; text-decoration: none; cursor: pointer; }
   font-size: 11px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums;
 }
 .navitem.active .cnt { color: var(--accent-ink); background: var(--raised); }
-/* Buy-proxies cart beside the Proxies item. A sibling of the button, since a
-   link cannot nest inside one. */
-.navrow { position: relative; }
-.navbuy {
-  position: absolute; top: 50%; right: 6px; transform: translateY(-50%);
-  display: grid; place-items: center; width: 26px; height: 26px;
-  color: var(--accent); border-radius: var(--r-sm);
-  transition: background .12s ease, color .12s ease;
-}
-.navbuy:hover { color: var(--on-fill); background: var(--accent-fill); }
-.navbuy:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.sidebar.collapsed .navbuy { display: none; }
 
 .sidesection { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 2px; margin-top: 16px; padding: 0 2px; }
 /* Keep two folder rows usable; navigation gives up height first. */
@@ -591,7 +579,7 @@ a.navitem { box-sizing: border-box; text-decoration: none; cursor: pointer; }
 }
 .folder .icon { color: var(--faint); }
 .folder:hover { background: var(--surface-hover); color: var(--ink); }
-.folder.active { background: var(--accent-soft); color: var(--accent-ink); font-weight: 650; box-shadow: inset 0 0 0 1px rgba(51, 102, 230, .12); }
+.folder.active { background: var(--accent-soft); color: var(--accent-ink); font-weight: 650; box-shadow: inset 0 0 0 1px var(--accent-line); }
 .folder.active .icon { color: var(--accent); }
 .folder .fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder .cnt {
@@ -800,20 +788,6 @@ button.newgroup:disabled { color: var(--faint); border-color: var(--line); backg
 .sect-title { margin: 0; color: var(--ink); font-size: 15px; font-weight: 650; letter-spacing: -0.02em; }
 .settingspage .sect-title + * { margin-top: -2px; }
 
-.identity-card {
-  display: flex; align-items: center; gap: 14px; padding: 14px;
-  background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-lg);
-}
-.identity-avatar {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 46px; height: 46px; flex: 0 0 auto; border-radius: 50%;
-  color: var(--on-accent); background: linear-gradient(150deg, var(--accent), var(--accent-2));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .3), 0 1px 3px rgba(51, 102, 230, .26);
-}
-.identity-lines { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
-.identity-lines b { color: var(--ink); font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.identity-lines > span { color: var(--muted); font-size: 12.5px; }
-
 .pagefoot {
   display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
   padding: 12px 20px; border-top: 1px solid var(--line-soft); background: var(--surface-sunken);
@@ -997,29 +971,15 @@ td.col-tags .chip + .chip { margin-left: 4px; }
   width: 24px; height: 24px; flex: 0 0 auto; padding: 0;
   color: currentColor; background: none; border: 0; border-radius: var(--r-xs);
 }
-.update-result-dismiss:hover { background: rgba(var(--shadow-rgb), .07); }
-.update-last-result {
-  display: flex; flex-direction: column; gap: 3px; padding: 10px 12px;
-  border: 1px solid; border-radius: var(--r-md); font-size: 12px; line-height: 1.55;
-}
-.update-last-result.success { color: var(--success-ink); background: var(--success-soft); border-color: var(--success-line); }
-.update-last-result.warning { color: var(--warn-ink); background: var(--warn-soft); border-color: var(--warn-line); }
-.update-last-result.error { color: var(--danger-ink); background: var(--danger-soft); border-color: var(--danger-line); }
+.update-result-dismiss:hover { background: var(--surface-hover); }
 
-/* Update banner details: the highlights disclosure and native install progress
-   ported from main's old-dashboard implementation, restyled to tokens. */
 .update-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 5px; }
 .update-copy > span { min-width: 0; }
-.update-highlights { color: var(--accent-ink); font-size: 12px; }
-.update-highlights summary { width: max-content; max-width: 100%; cursor: pointer; font-weight: 600; }
-.update-highlights ul { margin: 5px 0 0; padding-left: 18px; }
-.update-highlights li + li { margin-top: 2px; }
 .update-progress { width: min(360px, 100%); display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 12px; }
 .update-progress progress { width: 100%; height: 8px; accent-color: var(--accent); }
-.update-settings .update-progress { width: 100%; }
 .filterbar .update-progress { width: 220px; margin-left: auto; }
 
-/* Proxy checker and conditional NobleProxy offer in both profile dialogs. */
+/* Proxy checker in both profile dialogs. */
 .proxy-check-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .proxy-check-btn { min-width: 118px; }
 .proxy-check-result {
@@ -1031,31 +991,6 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .proxy-check-result.unstable { color: var(--warn-ink); background: var(--warn-soft); border-color: var(--warn-line); }
 .proxy-check-result.failed { color: var(--danger-ink); background: var(--danger-soft); border-color: var(--danger-line); }
 .proxy-check-result.unavailable { color: var(--muted); background: var(--surface-sunken); border-color: var(--line); }
-.proxy-referral {
-  display: flex; align-items: center; gap: 11px;
-  padding: 10px 12px; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
-  border-radius: var(--r-md); text-decoration: none;
-  transition: background .12s ease, border-color .12s ease;
-}
-.proxy-referral:hover { background: var(--accent-soft); border-color: var(--accent-line); }
-.proxy-referral:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.proxy-referral-icon {
-  display: grid; place-items: center; flex: 0 0 32px; height: 32px;
-  color: var(--accent); background: var(--accent-soft); border-radius: var(--r-sm);
-}
-.proxy-referral:hover .proxy-referral-icon { background: var(--raised); }
-.proxy-referral-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
-.proxy-referral-text strong { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12.5px; font-weight: 650; }
-.proxy-referral-text small { color: var(--muted); font-size: 11.5px; line-height: 1.45; }
-.proxy-referral-tag {
-  padding: 1px 7px; color: var(--accent-ink); background: var(--accent-soft); border: 1px solid var(--accent-line);
-  border-radius: var(--r-pill); font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap;
-}
-.proxy-referral-go { color: var(--muted); font-size: 14px; }
-/* Offer shown above the profile list after an import, with a dismiss button. */
-.import-offer { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; padding: 0 14px 12px; }
-.import-offer .proxy-referral { flex: 1; min-width: 0; }
-.proxy-referral:hover .proxy-referral-go { color: var(--accent); }
 
 /* Remote MCP settings card (Cloud mode). Fields/buttons reuse .fld and .btn;
    only the status pill and connect guide need their own rules. */
@@ -1107,7 +1042,7 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .modal {
   width: 100%; max-width: 560px; max-height: calc(100vh - 48px);
   display: flex; flex-direction: column; overflow: hidden;
-  background: var(--surface); border-radius: var(--r-xl); box-shadow: var(--sh-modal);
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-xl); box-shadow: var(--sh-modal);
   animation: modal-in .16s cubic-bezier(.2, .8, .3, 1);
 }
 @keyframes modal-in { from { opacity: 0; transform: translateY(10px) scale(.985); } to { opacity: 1; transform: none; } }
@@ -1206,9 +1141,6 @@ td.col-tags .chip + .chip { margin-left: 4px; }
   font-size: 12px; line-height: 1.6;
 }
 .hint code { padding: 1px 5px; border-radius: var(--r-xs); background: var(--surface-active); font: 11.5px var(--mono); }
-.outreach-offer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.outreach-offer a { color: var(--accent); }
-.outreach-offer button { margin-left: auto; }
 
 .modal-err, .modal-ok {
   display: flex; align-items: flex-start; gap: 8px;
@@ -1364,9 +1296,9 @@ td.col-tags .chip + .chip { margin-left: 4px; }
   color: var(--warn-ink); background: var(--warn-soft); border: 1px solid var(--warn-line); border-radius: var(--r-lg);
   font-size: 12.5px; line-height: 1.6;
 }
-.persona-warning strong { display: flex; align-items: center; gap: 7px; color: #92400e; font-size: 13px; }
+.persona-warning strong { display: flex; align-items: center; gap: 7px; color: var(--warn-ink); font-size: 13px; }
 .persona-convert { align-self: flex-start; color: var(--on-accent); background: var(--warn); border-color: var(--warn); }
-.persona-convert:hover:not(:disabled) { background: #b45309; border-color: #b45309; color: var(--on-accent); }
+.persona-convert:hover:not(:disabled) { filter: brightness(0.92); color: var(--on-accent); }
 
 /* Settings modal ----------------------------------------------------------- */
 
@@ -1399,7 +1331,6 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .settings-row > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink); font-size: 12.5px; font-weight: 600; }
 .settings-row small { display: block; color: var(--faint); font-size: 10.5px; font-weight: 400; }
 .settings-row .select { height: 28px; font-size: 12px; }
-.update-actions { display: flex; gap: 8px; }
 .team-code { display: flex; gap: 6px; }
 .team-code .input, .team-code .select { height: 32px; }
 .team-code .input { flex: 1; min-width: 0; }
@@ -1704,8 +1635,8 @@ td.col-tags .chip + .chip { margin-left: 4px; }
   font-size: 10.5px; font-weight: 600; letter-spacing: .2px; vertical-align: middle;
   cursor: help;
 }
-.fpbadge.ok { background: var(--green-soft); color: var(--green); border: 1px solid #cbe9d5; }
-.fpbadge.warn { background: #fdf3e2; color: var(--amber); border: 1px solid #f0dcb8; }
+.fpbadge.ok { background: var(--success-soft); color: var(--success-ink); border: 1px solid var(--success-line); }
+.fpbadge.warn { background: var(--warn-soft); color: var(--warn-ink); border: 1px solid var(--warn-line); }
 .hint-note { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line-soft); color: var(--muted); }
 
 /* Local scripts -------------------------------------------------------------- */

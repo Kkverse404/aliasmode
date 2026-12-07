@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "./i18n.tsx";
 import { folderScope, type FolderInfo } from "../folders.ts";
-import { ProxyProviderOffer } from "./proxy-offer.tsx";
 import {
   addProxySubscription,
   assignProxyPoolNodes,
@@ -349,15 +348,11 @@ function AffectedProfiles({ profiles }: { profiles: ProxyCheckView["profiles"] }
   </details>;
 }
 
-export function ProxiesPage({ groups, folders = [], onChanged, active, profilesWithoutProxy = 0, store }: {
+export function ProxiesPage({ groups, folders = [], onChanged, active }: {
   groups: string[];
   folders?: FolderInfo[];
   onChanged: () => Promise<void>;
   active: boolean;
-  /** Profiles with no proxy, or 0 when the count is unknown (Cloud mode). */
-  profilesWithoutProxy?: number;
-  /** The Cloud page with the in-app shop. It gets the proxy tools and shows them in its Tools tab. */
-  store?: (tools: ReactNode) => ReactNode;
 }) {
   const { t } = useTranslation();
   const [all, setAll] = useState(true);
@@ -1272,13 +1267,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
   </>;
 
   return <div className="workspace proxy-page" hidden={!active}>
-    {store ? store(tools) : <>
-      <div className="tools-intro"><div><span className="tools-eyebrow">{t("PROXY TOOLS")}</span><h2>{t("Keep your profiles connected.")}</h2><p>{t("Check saved connections or replace proxies across entire folders.")}</p></div></div>
-      {/* Local mode: one NobleProxy card, worded for what the page shows right now. */}
-      {profilesWithoutProxy > 0
-        ? <ProxyProviderOffer placement="proxies-no-proxy" missing={profilesWithoutProxy} />
-        : <ProxyProviderOffer placement={hasFailedChecks ? "proxies-check-failed" : "proxies-check"} replacement={hasFailedChecks} />}
-      {tools}
-    </>}
+    <div className="tools-intro"><div><span className="tools-eyebrow">{t("PROXY TOOLS")}</span><h2>{t("Keep your profiles connected.")}</h2><p>{t("Check saved connections or replace proxies across entire folders.")}</p></div></div>
+    {tools}
   </div>;
 }

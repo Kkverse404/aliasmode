@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { localeTimezoneMismatch } from "./profile-locale.ts";
 
 const app = readFileSync(join(import.meta.dir, "web", "app.tsx"), "utf8").replaceAll("\r\n", "\n");
-const proxyOffer = readFileSync(join(import.meta.dir, "web", "proxy-offer.tsx"), "utf8");
+const indexHtml = readFileSync(join(import.meta.dir, "web", "index.html"), "utf8").replaceAll("\r\n", "\n");
 const styles = readFileSync(join(import.meta.dir, "web", "styles.css"), "utf8").replaceAll("\r\n", "\n");
+const proxiesCss = readFileSync(join(import.meta.dir, "web", "proxies.css"), "utf8").replaceAll("\r\n", "\n");
 const logo = readFileSync(join(import.meta.dir, "web", "alias-loop.svg"), "utf8").replaceAll("\r\n", "\n");
 const notice = readFileSync(join(import.meta.dir, "NOTICE"), "utf8");
 
@@ -29,14 +30,14 @@ test("dashboard renders the approved Alias Loop logo and it survives dark mode",
   }
 });
 
-test("dashboard exposes WebDAV Sync & Network settings and preserves mode switch confirmation", () => {
+test("dashboard exposes Network & Appearance settings and preserves mode switch confirmation", () => {
   expect(app).toContain('aria-label={t("Open Account and Settings")}');
   expect(app).toContain("<ModeSwitchConfirmation");
   expect(app).toContain("Cloud profiles will not appear until you switch back");
   expect(app).toContain("does not upload them to Cloud automatically");
   expect(app).toContain("Accept and continue to Cloud");
   expect(app).not.toContain(">Stay Local</button>");
-  expect(app).toContain("<WebDavSyncPanel");
+  expect(app).not.toContain("<WebDavSyncPanel");
   expect(app).toContain("<LocalNetworkPanel");
   expect(app).toContain('invoke("restart_after_mode_change")');
 });
@@ -45,48 +46,36 @@ test("dashboard offers HTTPS proxies in both profile forms", () => {
   expect(app.match(/<option value="https">https<\/option>/g)).toHaveLength(2);
 });
 
-test("dashboard shows curated desktop update notes and live progress", () => {
-  expect(app).toContain('import { Channel } from "@tauri-apps/api/core"');
-  expect(app).toContain('type DesktopUpdateStatus =');
-  expect(app).toContain('invoke("check_for_updates")');
-  expect(app).toContain('invoke("update_now", { onProgress })');
-  expect(app).toContain('message.phase === "ready"');
-  expect(app).toContain('{ ...status, version: message.version, highlights: message.highlights }');
-  expect(app).not.toContain('invoke("check_for_updates",');
-  expect(app).toContain("desktopUpdateCheckStarted.current = true");
-  expect(app).toContain("AliasMode checks for updates when it starts.");
-  expect(app).toContain('className="update-highlights"');
-  expect(app).toContain('<summary>What’s new in {version}</summary>');
-  expect(app).toContain('<progress max={100} value={percent ?? undefined}');
-  expect(app).toContain("Preparing update…");
-  expect(app).toContain("Downloading update…");
-  expect(app).toContain("Verifying update…");
-  expect(app).toContain("Saving and closing browsers…");
-  expect(app).toContain("Installing and restarting…");
-  expect(app).toContain('{desktopUpdateErr && <span className="modal-err" role="alert">{t(desktopUpdateErr)}</span>}');
-  expect(app).toContain('progress.phase === "reconnecting"');
-  expect(app).toContain("Connection lost. Reconnecting…");
-  expect(app).toContain('t("{downloaded} of {total} MB"');
-  expect(app).toContain('disabled={desktopUpdateChecking || desktopUpdateInstalling}');
-  expect(app).toContain('className="update-banner"');
-  expect(styles).toContain(".update-banner");
-  expect(styles).toContain(".update-highlights");
-  expect(styles).toContain(".update-progress progress");
-  expect(styles).toContain("accent-color: var(--accent)");
+test("dashboard removes in-app AI agent, proxy store/services promos, WebDAV sync, and desktop update checks", () => {
+  expect(app).not.toContain("AgentHost");
+  expect(app).not.toContain('setView("agent")');
+  expect(app).not.toContain("Ask agent");
+  expect(app).not.toContain("ProxyProviderOffer");
+  expect(app).not.toContain("StorePage");
+  expect(app).not.toContain("ServicesPage");
+  expect(app).not.toContain('className="navbuy"');
+  expect(app).not.toContain("nobleproxy.com");
+  expect(app).not.toContain("xreacher.com");
+  expect(app).not.toContain("WebDavSyncPanel");
+  expect(app).not.toContain('setView("sync")');
+  expect(app).not.toContain('invoke("check_for_updates")');
+  expect(app).not.toContain('invoke("update_now"');
+  expect(app).not.toContain('invoke("last_update_result")');
+  expect(app).not.toContain("Check for updates");
 });
 
-test("dashboard shows the durable result in its banner and Updates panel", () => {
-  expect(app).toContain('parseDesktopUpdateResult');
-  expect(app).toContain('invoke("last_update_result")');
-  expect(app).toContain('setDesktopUpdateResult(parseDesktopUpdateResult(value))');
-  expect(app).toContain('className={`update-banner update-result ${desktopUpdateResultSummary.tone}`}');
-  expect(app).toContain('aria-label={t("Dismiss last update result")}');
-  expect(app).toContain('className={`update-last-result ${desktopUpdateResultSummary.tone}`}');
-  expect(app).toContain('{desktopUpdateResultSummary.title}');
-  expect(app).toContain('{desktopUpdateResultSummary.detail}');
-  expect(styles).toContain('.update-banner.update-result.success');
-  expect(styles).toContain('.update-last-result.warning');
-  expect(styles).toContain('.update-last-result.error');
+test("dashboard applies pre-paint theme, server theme persistence, native window theme, and dark-safe tokens", () => {
+  expect(indexHtml).toContain("aliasmode\\.shell\\.theme");
+  expect(indexHtml).toContain("document.documentElement.dataset.theme");
+  expect(app).toContain("fetchShellTheme()");
+  expect(app).toContain("saveShellTheme(choice)");
+  expect(app).toContain('desktopInvoke()?.("set_window_theme", { theme })');
+  expect(styles).toContain('.fpbadge.ok { background: var(--success-soft); color: var(--success-ink); border: 1px solid var(--success-line); }');
+  expect(styles).toContain('.fpbadge.warn { background: var(--warn-soft); color: var(--warn-ink); border: 1px solid var(--warn-line); }');
+  expect(styles).toContain('.persona-warning strong { display: flex; align-items: center; gap: 7px; color: var(--warn-ink);');
+  expect(styles).toContain('background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-xl);');
+  expect(proxiesCss).toContain(".proxy-page input:not([type=checkbox]):not([type=file]),");
+  expect(proxiesCss).toContain(".pool-sub-row .tools-folder-tag { background: var(--surface); border-color: var(--line); }");
 });
 
 test("dashboard warns about low disk space without blocking anything", () => {
@@ -116,14 +105,14 @@ test("dashboard contains long roster labels inside the window", () => {
   expect(styles).toContain("td.col-no, td.col-name, td.col-group, td.col-tags, td.col-proxy { overflow: hidden; text-overflow: ellipsis; }");
 });
 
-test("Account settings keeps fenced Cloud sign-out handlers and renders WebDAV Sync & Network", () => {
+test("Account settings keeps fenced Cloud sign-out handlers and renders Network & Appearance", () => {
   expect(app).toContain("await signOutCloud();");
   expect(app).toContain("authGeneration.current++;");
   expect(app).toContain("setCloudAuth({ authenticated: false });");
   expect(app).toContain("setProfiles([]);");
   expect(app).toContain("setTeam(null);");
   expect(app).toContain("generation !== authGeneration.current");
-  expect(app).toContain('<h2 className="sect-title">{t("WebDAV Sync & Network")}</h2>');
+  expect(app).toContain('<h2 className="sect-title">{t("Network & Appearance")}</h2>');
 });
 
 test("dashboard accepts a server-persisted pending queue key", () => {
@@ -195,36 +184,20 @@ test("dashboard lists the supported profile platforms", () => {
   }
 });
 
-test("New and Edit profile dialogs check proxies and show only relevant provider offers", () => {
+test("New and Edit profile dialogs check proxies without third-party proxy offers", () => {
   const createModal = app.slice(app.indexOf("{showCreate && ("), app.indexOf("{editId && ("));
   const editModal = app.slice(app.indexOf("{editId && ("), app.indexOf("{showBulk && ("));
 
-  expect(proxyOffer).toContain('const PROXY_PROVIDER_URL = "https://nobleproxy.com/t/aliasmode";');
-  // Every link names its placement, so NobleProxy can report which one sells.
-  expect(proxyOffer).toContain('url.searchParams.set("src", placement);');
-  expect(app).not.toContain("<ProxyProviderOffer />");
-  expect(app).not.toContain("<ProxyProviderOffer replacement />");
-  expect(proxyOffer).toContain("replacement ?");
+  expect(app).not.toContain("<ProxyProviderOffer");
   expect(app).not.toContain("outreachproxy.com");
   expect(app).not.toContain("OutreachProxy");
   for (const modal of [createModal, editModal]) {
     expect(modal).toContain("Check proxy");
     expect(modal).toContain("<ProxyCheckFeedback");
   }
-  expect(proxyOffer).toContain('target="_blank"');
-  expect(proxyOffer).toContain('rel="noreferrer"');
-  // A profile that already has a proxy keeps the offer, so Edit profile shows it too.
-  expect(app).toContain('if (!result) return <ProxyProviderOffer placement="profile-dialog" />;');
   // In the desktop app the shell plugin cancels outside-link clicks that reach <body>.
   // The root stops them first, so the shell's allowlist opens the link.
   expect(app).toContain(`if (event.target instanceof Element && event.target.closest('a[target="_blank"]')) event.stopPropagation();`);
-  expect(proxyOffer).toContain('aria-label={t("Buy static residential proxies from NobleProxy at the AliasMode user price (opens externally)")}');
-  expect(proxyOffer).toContain('replacement ? t("Buy Replacement Proxy") : t("Buy Static Residential Proxy")');
-  // The offer is an AliasMode-only price, not a sale banner.
-  expect(proxyOffer).toContain("AliasMode price");
-  expect(proxyOffer).toContain("Only AliasMode users pay 40% less");
-  expect(proxyOffer).not.toContain("40% OFF");
-  expect(proxyOffer).not.toContain("Need a proxy?");
   expect(app).toContain('if (k === "proxyType" || k === "host" || k === "port" || k === "user" || k === "pass")');
   expect(app).toContain('if (k === "proxy" || k === "proxyType") {\n      resetEditProxyCheck();');
   expect(app).toContain("generation === createProxyCheckGeneration.current");
@@ -236,19 +209,8 @@ test("New and Edit profile dialogs check proxies and show only relevant provider
   for (const tone of ["working", "unstable", "failed", "unavailable"]) {
     expect(styles).toContain(`.proxy-check-result.${tone}`);
   }
-  expect(styles).toContain(".proxy-referral {");
-  expect(styles).toContain(".proxy-referral:focus-visible");
-  // Local mode shows one offer above both Proxies tools: it names how many
-  // profiles have no proxy, or offers proxies (replacements after failed checks).
   const proxiesPage = readFileSync(join(import.meta.dir, "web", "proxies.tsx"), "utf8");
-  expect(proxiesPage.match(/<ProxyProviderOffer /g)).toHaveLength(2);
-  expect(proxiesPage).toContain('<ProxyProviderOffer placement="proxies-no-proxy" missing={profilesWithoutProxy} />');
-  expect(app).toContain("const profilesWithoutProxy = isCloudMode ? 0 : profiles.filter((p) => !p.proxy?.trim()).length;");
-  expect(app).toContain('<ProxyProviderOffer placement="import-no-proxy" missing={profilesWithoutProxy} />');
-  // Sidebar cart beside Proxies opens the same offer; the icon rail hides it.
-  expect(app).toContain('className="navbuy"');
-  expect(app).toContain('href={proxyOfferUrl("sidebar-cart", language)}');
-  expect(styles).toContain(".sidebar.collapsed .navbuy { display: none; }");
+  expect(proxiesPage).not.toContain("<ProxyProviderOffer");
 });
 
 test("dashboard selects browser for new profiles", () => {
@@ -448,20 +410,13 @@ test("sidebar creates persistent groups and gates Cloud deletion to workspace ma
   expect(styles).toContain(".newgroup");
 });
 
-test("Settings tabs expose WebDAV Sync & Network and Advanced sections", () => {
-  expect(app).toContain('{ key: "account", label: "WebDAV Sync & Network" }');
+test("Settings tabs expose Network & Appearance and Advanced sections", () => {
+  expect(app).toContain('{ key: "account", label: "Network & Appearance" }');
   expect(app).toContain('{ key: "advanced", label: "Advanced" }');
-  expect(app).toContain('<WebDavSyncPanel');
+  expect(app).not.toContain("<WebDavSyncPanel");
   expect(app).toContain('<LocalNetworkPanel onChanged={setLocalNetwork} />');
   expect(styles).toContain(".team-tag");
   expect(styles).toContain(".team-code input:focus");
-});
-
-test("WebDAV sync page and Settings share WebDavSyncPanel and LocalNetworkPanel", () => {
-  expect(app).toContain('view === "sync" ? (');
-  expect(app).toContain('<h2 className="sect-title">{t("WebDAV Sync")}</h2>');
-  expect(app.match(/<WebDavSyncPanel/g)?.length).toBeGreaterThanOrEqual(2);
-  expect(app.match(/<LocalNetworkPanel/g)?.length).toBeGreaterThanOrEqual(2);
 });
 
 test("Cloud Delete requires edit permission for every selected profile", () => {
@@ -697,7 +652,7 @@ test("the dashboard typeface is bundled, never fetched at runtime", () => {
 });
 
 test("New profile and Edit are instant dialogs; Scripts, Settings and Extensions are pages", () => {
-  expect(app).toContain('useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent" | "sync">("profiles")');
+  expect(app).toContain('useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash">("profiles")');
   expect(app).toContain("const [showCreate, setShowCreate] = useState(false);");
   expect(app).toContain('aria-labelledby="create-profile-title"');
   expect(app).toContain('aria-labelledby="edit-profile-title"');
@@ -943,10 +898,9 @@ test("the sidebar offers extension management in both modes", () => {
   expect(styles).toContain("a.navitem");
 });
 
-test("Support prompt card stays off the Agent page and opens count toward it", () => {
-  expect(app).toContain('onSupport={() => setSupportSource("wallet")}');
+test("Support prompt card opens count toward it", () => {
   expect(app).toContain('setSupportSource("prompt-card")');
-  expect(app).toContain('supportPrompt.visible && !supportSource && view !== "agent"');
+  expect(app).toContain('supportPrompt.visible && !supportSource && <SupportPromptCard');
   // Every successful open counts toward the prompt card's 20 opens.
   expect(app).not.toContain("act(p.id, openProfile)");
   expect(app).toContain("bulkRun(openCountedProfile");
@@ -1004,21 +958,14 @@ test("extensions can be assigned to Cloud profiles and groups without losing mis
   expect(app).toContain("New and moved profiles inherit this selection");
 });
 
-test("Settings keeps WebDAV Sync, Local Network, and Remote MCP cleanup helpers", () => {
-  expect(app).toContain("<WebDavSyncPanel");
+test("Settings keeps Local Network and Remote MCP cleanup helpers", () => {
+  expect(app).not.toContain("<WebDavSyncPanel");
   expect(app).toContain("<LocalNetworkPanel");
   // Leaving the account (sign out, forget session) always revokes and forgets
   // the connector so a stale key cannot outlive the session that made it.
   expect(app).toContain("prepareRemoteMcpForAccountExit");
   expect(app).toContain("deleteDesktopRemoteMcpCredential");
   expect(styles).toContain(".remote-mcp-value");
-});
-
-test("the update banner shows release highlights and native install progress", () => {
-  expect(app).toContain("<UpdateHighlights version={desktopUpdate.version} highlights={desktopUpdate.highlights} />");
-  expect(app).toContain("function DesktopUpdateProgressView(");
-  expect(app).toContain('invoke("update_now", { onProgress })');
-  expect(styles).toContain(".update-progress progress");
 });
 
 test("a profile with a session Cloud refused offers restoring it before opening", () => {
@@ -1037,38 +984,4 @@ test("Firefox shows its screen, editable at creation and when editing", () => {
   expect(app).not.toContain("screenReadOnly");
   expect(app).toContain("screen: form.screen,");
   expect(app).toContain('t("Leave a field blank to keep it automatic. A timezone you type stays when the proxy changes.")');
-});
-
-test("Services page loads lazily and links only through aliasmode.com/go/", () => {
-  const services = readFileSync(join(import.meta.dir, "web", "services.tsx"), "utf8").replaceAll("\r\n", "\n");
-  const shell = readFileSync(join(import.meta.dir, "src-tauri", "src", "lib.rs"), "utf8");
-  expect(app).toContain('<ServicesPage active={view === "services"} />');
-  // The page loads its list only when it is open.
-  expect(services).toContain("if (!active) return;\n    let current = true;\n    fetchServices()");
-  // Visit buttons open the counted redirect; the desktop shell allows exactly that address form.
-  expect(services).toContain("export const serviceVisitUrl = (slug: string) => `https://aliasmode.com/go/${slug}`;");
-  expect(services).toContain('href={serviceVisitUrl(service.slug)} target="_blank" rel="noreferrer"');
-  expect(shell).toContain('url.strip_prefix("https://aliasmode.com/go/")');
-  expect(services).toContain('t("Our pick")');
-  expect(services).toContain('t("Sponsored")');
-  expect(services).toContain('className="tools-footnote"');
-});
-
-test("Agent page sits under All profiles, takes selected profiles, and tops up through the wallet", () => {
-  const agent = readFileSync(join(import.meta.dir, "web", "agent.tsx"), "utf8");
-  expect(app).toContain('<button type="button" className={`navitem${view === "agent" ? " active" : ""}`} data-tip={t("Agent")} title={t("Agent")} onClick={() => setView("agent")}>');
-  expect(app).toContain('active={view === "agent"}');
-  expect(app).toContain("wallet={storeSnapshot?.wallet ?? null} draft={agentDraft}");
-  expect(app).toContain("onClick={() => askAgent(profiles.filter((profile) => selected.has(profile.id)))}");
-  expect(app).toContain("text: `Profiles: ${picked.map((profile) => `${profile.name} (${profile.id})`).join(\", \")}\\n\\n`");
-  // Ask agent opens the side panel in place; the panel can expand to the full page with the same chat.
-  expect(app).toContain('onOpenPage={() => setView("agent")}');
-  expect(agent).toContain("if (!active) setPanelOpen(true);");
-  expect(agent).toContain('className="agent-launcher"');
-  expect(agent).toContain("onClick={() => { setPanelOpen(false); onOpenPage(); }}");
-  // Paused for credits: owners top up in place, members are told who can.
-  expect(agent).toContain("<WalletPanel wallet={wallet} owner={owner}");
-  expect(agent).toContain('t("Ask the workspace owner to add funds.")');
-  expect(agent).toContain('conversation.pauseReason === "credits"');
-  expect(agent).toContain('t("Page content the agent reads is sent to the model you choose.")');
 });

@@ -15,7 +15,7 @@ const tables = {
 // source, or the translation is dead.
 test("every zh-CN key is an English string used in the web source and ru-RU covers all Mihomo keys", async () => {
   const sources = await Promise.all(
-    ["app.tsx", "proxies.tsx", "webdav-sync.tsx", "scripts.tsx", "trash.tsx", "proxy-offer.tsx", "store.tsx", "services.tsx", "agent.tsx", "support.tsx", "markdown.tsx", "desktop-update-result.ts"]
+    ["app.tsx", "proxies.tsx", "local-network.tsx", "scripts.tsx", "trash.tsx", "support.tsx", "payment.tsx"]
       .map((file) => Bun.file(new URL(`./${file}`, import.meta.url)).text()),
   );
   const source = sources.join("\n").replaceAll("\r\n", "\n");
@@ -26,7 +26,6 @@ test("every zh-CN key is an English string used in the web source and ru-RU cove
     "Install Mihomo",
     "Manage Mihomo nodes & chains",
     "Supports HTTP, SOCKS5, and Mihomo protocols (VLESS, VMess, Trojan, SS, Hysteria 2, TUIC, WireGuard, AnyTLS) as well as chained proxies.",
-    "Sync profiles, portable login sessions (cookies & localStorage), and your Mihomo proxy pool across devices with client-side AES-256-GCM encryption.",
     "Profiles support 3 modes: Direct (bypasses system proxy), Local Clash (uses the address below), and Proxy Node (independent Mihomo / chained node bypassing Clash TUN).",
     "Route single-hop HTTP/SOCKS5 proxy nodes via Mihomo (recommended for Clash TUN bypass)",
     "Clash / Mihomo TUN bypass rules",

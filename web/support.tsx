@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "./i18n.tsx";
-import { CardPaymentView, CryptoPaymentView, formatUsd, isStripeCheckoutUrl, mayStillBeCredited, useNow, watchDeposit, type ActiveDeposit } from "./store.tsx";
+import { CardPaymentView, CryptoPaymentView, formatUsd, isStripeCheckoutUrl, mayStillBeCredited, useNow, watchDeposit, type ActiveDeposit } from "./payment.tsx";
 import { SupportRequestError, cancelSupportMonthly, createSupport, fetchSupport, updateSupportProfile, type SupportStatus } from "./api.ts";
 import type { Supporter, SupportTier, SupportTierId } from "../contracts/cloud-v1.ts";
 

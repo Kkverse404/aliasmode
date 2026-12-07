@@ -7,6 +7,17 @@
     <meta http-equiv="Expires" content="0" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>AliasMode</title>
+    <script>
+      (function () {
+        try {
+          var match = document.cookie.match(/(?:^|;\s*)aliasmode\.shell\.theme=([^;]+)/);
+          var choice = match ? decodeURIComponent(match[1]) : localStorage.getItem("aliasmode.shell.theme");
+          if (choice !== "system" && choice !== "light" && choice !== "dark") choice = "light";
+          var dark = choice === "dark" || (choice === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+        } catch (e) {}
+      })();
+    </script>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>

@@ -1,19 +1,11 @@
-import { Channel } from "@tauri-apps/api/core";
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 import "./proxies.css";
-import "./services.css";
-import "./agent.css";
 import "./support.css";
-import { AgentHost } from "./agent.tsx";
 import { HeartIcon, SupportPanel, SupportPromptCard, SupporterBadge, DEFAULT_SUPPORT_CENTS, isActiveSupporter, supportBonusCents, supporterOf, tiersOf, useSupportPrompt, useSupportStatus, type SupportSource } from "./support.tsx";
 import { ProxiesPage, formatPoolPickerOption, sortNodesForPicker } from "./proxies.tsx";
-import { LocalNetworkPanel, WebDavSyncPanel } from "./webdav-sync.tsx";
-import { ServicesPage } from "./services.tsx";
-import { CartIcon, ProxyProviderOffer, ProxyStoreContext, proxyOfferUrl, type ProxySrc } from "./proxy-offer.tsx";
-import { StorePage, useCloudStore } from "./store.tsx";
-import { trackStoreEvent, useStoreEvents } from "./store-events.ts";
+import { LocalNetworkPanel } from "./local-network.tsx";
 import { TrashPage } from "./trash.tsx";
 import { isMihomoType, isMihomoUriType, parsePastedProxy } from "./proxy-input.ts";
 import { ScriptRunPanel, ScriptsPage } from "./scripts.tsx";
@@ -21,11 +13,6 @@ import { I18nProvider, availableLanguages, languageNativeName, useTranslation } 
 import { localeTimezoneMismatch } from "../profile-locale.ts";
 import { folderTree, folderScope, folderGrantPermission, type FolderInfo } from "../folders.ts";
 import { THEME_KEY, readThemeChoice, themeCookie, type ThemeChoice } from "./theme.ts";
-import {
-  describeDesktopUpdateResult,
-  parseDesktopUpdateResult,
-  type DesktopUpdateResult,
-} from "./desktop-update-result.ts";
 import {
   type UiProfile,
   type HealthSource,
@@ -62,7 +49,8 @@ import {
   resendCloudSignUp,
   verifyCloudSignUp,
   selectAppMode,
-  saveServicesHidden,
+  fetchShellTheme,
+  saveShellTheme,
   fetchProfiles,
   serialLoader,
   fetchHealth,
@@ -75,13 +63,11 @@ import {
   fetchLocalNetwork,
   fetchProxyPool,
   revealProxyPoolNode,
-  fetchWebDavSync,
   ProxyCheckError,
   type LocalNetworkSettingsView,
   type ProxyCheckInput,
   type ProxyCheckResult,
   type ProxyPoolNodeView,
-  type WebDavSyncPublicConfigView,
   addProfileCookies,
   fetchPendingCookies,
   clearPendingCookies,
@@ -170,20 +156,17 @@ const REFRESH_MS = 3000;
 const PROFILE_PAGE_SIZE = 50;
 const PAGE_SIZES = [25, 50, 100, 200];
 
-const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent" | "sync", string> = {
+const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash", string> = {
   profiles: "Profiles",
   scripts: "Scripts",
   settings: "Settings",
   extensions: "Extensions",
   proxies: "Proxies",
   trash: "Trash",
-  services: "Services",
-  agent: "Agent",
-  sync: "WebDAV Sync",
 };
 
 const SETTINGS_TABS = [
-  { key: "account", label: "WebDAV Sync & Network" },
+  { key: "account", label: "Network & Appearance" },
   { key: "advanced", label: "Advanced" },
 ] as const;
 
@@ -393,8 +376,6 @@ const ICONS = {
   filter: <path d="M4 5h16l-6 7v6l-4 2v-8z" />,
   sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></>,
   moon: <path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z" />,
-  agent: <><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" /><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z" /></>,
-  services: <><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></>,
   help: <><circle cx="12" cy="12" r="9" /><path d="M9.4 9.1a2.7 2.7 0 015.3.7c0 1.8-2.7 2.2-2.7 3.7" /><path d="M12 16.8v.3" /></>,
 } as const;
 
@@ -913,15 +894,6 @@ function FingerprintSettings({
 }
 
 type DesktopInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
-type DesktopUpdateStatus =
-  | { state: "upToDate"; currentVersion: string }
-  | { state: "available"; currentVersion: string; version: string; highlights: string[] };
-type DesktopUpdateProgress =
-  | { phase: "preparing" | "reconnecting" | "verifying" | "closingBrowsers" | "installing" }
-  | { phase: "downloading"; percent: number | null; downloadedBytes: number; totalBytes: number | null };
-type DesktopUpdateMessage =
-  | DesktopUpdateProgress
-  | { phase: "ready"; version: string; highlights: string[] };
 type SavedSessionPhase = "restoring" | "manual-signin" | "retryable-failure";
 type RemoteMcpCredential =
   | { version: 1; state: "active"; connectorId: string; deviceId: string; token: string }
@@ -976,66 +948,6 @@ async function deleteDesktopRemoteMcpCredential(): Promise<void> {
   if (invoke) await invoke("credential_delete", { key: "remote_mcp_connector" });
 }
 
-function isUpdateHighlights(value: unknown): value is string[] {
-  return Array.isArray(value) && value.length <= 3 && value.every((highlight) => typeof highlight === "string");
-}
-
-function parseDesktopUpdateStatus(value: unknown): DesktopUpdateStatus {
-  if (!value || typeof value !== "object") throw new Error("AliasMode returned an invalid update status.");
-  const status = value as Record<string, unknown>;
-  if (status.state === "upToDate" && typeof status.currentVersion === "string") {
-    return { state: "upToDate", currentVersion: status.currentVersion };
-  }
-  if (
-    status.state === "available" &&
-    typeof status.currentVersion === "string" &&
-    typeof status.version === "string" &&
-    isUpdateHighlights(status.highlights)
-  ) {
-    return {
-      state: "available",
-      currentVersion: status.currentVersion,
-      version: status.version,
-      highlights: status.highlights,
-    };
-  }
-  throw new Error("AliasMode returned an invalid update status.");
-}
-
-function parseDesktopUpdateMessage(value: unknown): DesktopUpdateMessage {
-  if (!value || typeof value !== "object") throw new Error("AliasMode returned invalid update progress.");
-  const progress = value as Record<string, unknown>;
-  if (progress.phase === "ready" && typeof progress.version === "string" && isUpdateHighlights(progress.highlights)) {
-    return { phase: "ready", version: progress.version, highlights: progress.highlights };
-  }
-  if (
-    progress.phase === "preparing" ||
-    progress.phase === "reconnecting" ||
-    progress.phase === "verifying" ||
-    progress.phase === "closingBrowsers" ||
-    progress.phase === "installing"
-  ) {
-    return { phase: progress.phase };
-  }
-  const isByteCount = (value: unknown): value is number =>
-    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-  if (
-    progress.phase === "downloading" &&
-    (progress.percent === null ||
-      (typeof progress.percent === "number" && Number.isInteger(progress.percent) && progress.percent >= 0 && progress.percent <= 100)) &&
-    isByteCount(progress.downloadedBytes) &&
-    (progress.totalBytes === null || isByteCount(progress.totalBytes))
-  ) {
-    return {
-      phase: "downloading",
-      percent: progress.percent as number | null,
-      downloadedBytes: progress.downloadedBytes,
-      totalBytes: progress.totalBytes as number | null,
-    };
-  }
-  throw new Error("AliasMode returned invalid update progress.");
-}
-
 function desktopInvoke(): DesktopInvoke | undefined {
   return (window as any).__TAURI_INTERNALS__?.invoke as DesktopInvoke | undefined;
 }
@@ -1048,47 +960,6 @@ async function bringToFront(id: string) {
     await desktopInvoke()?.("raise_window", { pid: result.browserPid }).catch(() => {});
   }
   return result;
-}
-
-function UpdateHighlights({ version, highlights }: { version: string; highlights: string[] }) {
-  if (highlights.length === 0) return null;
-  return (
-    <details className="update-highlights">
-      <summary>What’s new in {version}</summary>
-      <ul>{highlights.map((highlight) => <li key={highlight}>{highlight}</li>)}</ul>
-    </details>
-  );
-}
-
-function DesktopUpdateProgressView({ progress }: { progress: DesktopUpdateProgress }) {
-  const { t } = useTranslation();
-  const percent = progress.phase === "downloading" ? progress.percent : null;
-  const label = progress.phase === "preparing"
-    ? t("Preparing update…")
-    : progress.phase === "downloading"
-      ? percent === null ? t("Downloading update…") : t("Downloading update… {percent}%", { percent: String(percent) })
-      : progress.phase === "reconnecting"
-        ? t("Connection lost. Reconnecting…")
-        : progress.phase === "verifying"
-          ? t("Verifying update…")
-          : progress.phase === "closingBrowsers"
-            ? t("Saving and closing browsers…")
-            : t("Installing and restarting…");
-  // Megabytes received, so a slow download still shows movement between percent steps.
-  const size = progress.phase !== "downloading"
-    ? null
-    : progress.totalBytes === null
-      ? t("{downloaded} MB", { downloaded: String(Math.floor(progress.downloadedBytes / 1e6)) })
-      : t("{downloaded} of {total} MB", {
-        downloaded: String(Math.floor(progress.downloadedBytes / 1e6)),
-        total: String(Math.ceil(progress.totalBytes / 1e6)),
-      });
-  return (
-    <div className="update-progress" role="status">
-      <span>{size ? `${label} ${size}` : label}</span>
-      <progress max={100} value={percent ?? undefined} aria-label="Update progress" />
-    </div>
-  );
 }
 
 /** Percent of the bytes these browser downloads have received. */
@@ -1181,26 +1052,20 @@ function proxyFailureMessage(t: (s: string) => string, reason: ProxyCheckResult[
 
 function ProxyCheckFeedback({ hasProxy, state }: { hasProxy: boolean; state: ProxyCheckUiState }) {
   const { t } = useTranslation();
-  if (!hasProxy) return <ProxyProviderOffer placement="profile-dialog" />;
+  if (!hasProxy) return null;
   if (state.error) {
     const invalid = state.error === "invalid";
     return (
-      <>
-        <div className={`proxy-check-result ${invalid ? "failed" : "unavailable"}`} role="status">
-          <Icon name={invalid ? "alert" : "activity"} className="sm" />
-          <span>{invalid
-            ? t("Proxy details are invalid. Check them and try again.")
-            : t("Proxy check is unavailable. Try again later.")}</span>
-        </div>
-        {invalid
-          ? <ProxyProviderOffer placement="profile-dialog-check-failed" replacement />
-          : <ProxyProviderOffer placement="profile-dialog" />}
-      </>
+      <div className={`proxy-check-result ${invalid ? "failed" : "unavailable"}`} role="status">
+        <Icon name={invalid ? "alert" : "activity"} className="sm" />
+        <span>{invalid
+          ? t("Proxy details are invalid. Check them and try again.")
+          : t("Proxy check is unavailable. Try again later.")}</span>
+      </div>
     );
   }
   const result = state.result;
-  // A profile that already has a proxy keeps the offer, so it also shows in Edit profile.
-  if (!result) return <ProxyProviderOffer placement="profile-dialog" />;
+  if (!result) return null;
   const location = [result.city, result.region, result.country].filter(Boolean).join(", ");
   const riskText = result.riskScore != null && result.riskLevel
     ? [
@@ -1224,45 +1089,33 @@ function ProxyCheckFeedback({ hasProxy, state }: { hasProxy: boolean; state: Pro
   ].filter(Boolean).join(" · ");
   if (result.status === "working") {
     return (
-      <>
-        <div className="proxy-check-result working" role="status">
-          <Icon name="check" className="sm" />
-          <span><strong>{t("Proxy is working.")}</strong>{exit && <> {exit}.</>}{result.rotating && <> {t("Rotating exit IPs detected.")}</>}</span>
-        </div>
-        <ProxyProviderOffer placement="profile-dialog" />
-      </>
+      <div className="proxy-check-result working" role="status">
+        <Icon name="check" className="sm" />
+        <span><strong>{t("Proxy is working.")}</strong>{exit && <> {exit}.</>}{result.rotating && <> {t("Rotating exit IPs detected.")}</>}</span>
+      </div>
     );
   }
   if (result.status === "unstable") {
     return (
-      <>
-        <div className="proxy-check-result unstable" role="status">
-          <Icon name="warning" className="sm" />
-          <span><strong>{t("Proxy checks were mixed.")}</strong> {result.successes} of {result.attempts} succeeded.{exit && <> {exit}.</>}</span>
-        </div>
-        <ProxyProviderOffer placement="profile-dialog-check-failed" replacement />
-      </>
+      <div className="proxy-check-result unstable" role="status">
+        <Icon name="warning" className="sm" />
+        <span><strong>{t("Proxy checks were mixed.")}</strong> {result.successes} of {result.attempts} succeeded.{exit && <> {exit}.</>}</span>
+      </div>
     );
   }
   if (result.status === "failed") {
     return (
-      <>
-        <div className="proxy-check-result failed" role="status">
-          <Icon name="alert" className="sm" />
-          <span>{proxyFailureMessage(t, result.reason)}</span>
-        </div>
-        <ProxyProviderOffer placement="profile-dialog-check-failed" replacement />
-      </>
+      <div className="proxy-check-result failed" role="status">
+        <Icon name="alert" className="sm" />
+        <span>{proxyFailureMessage(t, result.reason)}</span>
+      </div>
     );
   }
   return (
-    <>
-      <div className="proxy-check-result unavailable" role="status">
-        <Icon name="activity" className="sm" />
-        <span>{t("Proxy check is unavailable. Try again later.")}</span>
-      </div>
-      <ProxyProviderOffer placement="profile-dialog" />
-    </>
+    <div className="proxy-check-result unavailable" role="status">
+      <Icon name="activity" className="sm" />
+      <span>{t("Proxy check is unavailable. Try again later.")}</span>
+    </div>
   );
 }
 
@@ -1304,8 +1157,7 @@ function App() {
   // "profiles" is the roster; "settings" replaces it in the same content area
   // rather than opening a dialog — Settings outgrew a modal. New profile and
   // Edit stay dialogs: short forms, and a page felt like too much ceremony.
-  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent" | "sync">("profiles");
-  const [webdavConfig, setWebdavConfig] = useState<WebDavSyncPublicConfigView | null>(null);
+  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash">("profiles");
   const [localNetwork, setLocalNetwork] = useState<LocalNetworkSettingsView>({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaMihomo: true });
   const [scriptRunOpen, setScriptRunOpen] = useState(false);
   const [scriptRunProfiles, setScriptRunProfiles] = useState<UiProfile[]>([]);
@@ -1339,13 +1191,6 @@ function App() {
   const [teamErr, setTeamErr] = useState<string | null>(null);
   const [healthSources, setHealthSources] = useState<HealthSource[]>([]);
   const [appVersion, setAppVersion] = useState("");
-  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus | null>(null);
-  const [desktopUpdateResult, setDesktopUpdateResult] = useState<DesktopUpdateResult | null>(null);
-  const [desktopUpdateResultDismissed, setDesktopUpdateResultDismissed] = useState(false);
-  const [desktopUpdateChecking, setDesktopUpdateChecking] = useState(false);
-  const [desktopUpdateInstalling, setDesktopUpdateInstalling] = useState(false);
-  const [desktopUpdateProgress, setDesktopUpdateProgress] = useState<DesktopUpdateProgress | null>(null);
-  const [desktopUpdateErr, setDesktopUpdateErr] = useState<string | null>(null);
   const [logDir, setLogDir] = useState<string | undefined>(undefined);
   const [diskSpace, setDiskSpace] = useState<DiskSpace | null>(null);
   const [diskWarningDismissed, setDiskWarningDismissed] = useState(false);
@@ -1406,9 +1251,6 @@ function App() {
   const [editForm, setEditForm] = useState<Record<string, string>>({});
   const [editInitialFingerprint, setEditInitialFingerprint] = useState<Record<string, string>>({});
   const [editInitialProxy, setEditInitialProxy] = useState({ proxyMode: "direct", proxy: "", proxyType: "http", preProxyMode: "none", preProxy: "", preProxyType: "http" });
-  const [outreachOfferDismissed, setOutreachOfferDismissed] = useState(() => {
-    try { return localStorage.getItem("aliasmode.offers.xreacherDismissed") === "1"; } catch { return false; }
-  });
   const [editProxyCheck, setEditProxyCheck] = useState<ProxyCheckUiState>(EMPTY_PROXY_CHECK);
   const editProxyCheckGeneration = useRef(0);
   const [editErr, setEditErr] = useState<string | null>(null);
@@ -1471,8 +1313,6 @@ function App() {
   // One source at a time: two full-height inputs stacked made it ambiguous which
   // one the Import button would actually read.
   const [bulkSource, setBulkSource] = useState<"file" | "paste">("file");
-  // After an import, offer proxies for the profiles that have none, until dismissed.
-  const [showImportOffer, setShowImportOffer] = useState(false);
   const bulkFileRef = useRef<HTMLInputElement>(null);
   const authGeneration = useRef(0);
   const remoteMcpInFlight = useRef<Promise<void> | null>(null);
@@ -1481,21 +1321,11 @@ function App() {
   const [runtimeReadinessAttempt, setRuntimeReadinessAttempt] = useState(0);
   const restoreInFlight = useRef(false);
   const savedSessionRestoreEnabled = useRef(true);
-  const desktopUpdateCheckStarted = useRef(false);
   const isCloudMode = false;
-  // Profiles that need a proxy. Local mode only: a Cloud profile shows no
-  // proxy until its encrypted payload is fetched, so the count would be wrong.
-  const profilesWithoutProxy = isCloudMode ? 0 : profiles.filter((p) => !p.proxy?.trim()).length;
   const workspaceReady = !!appMode;
   const canEditCloud = !isCloudMode || cloudAuth?.workspace?.role === "owner" || cloudAuth?.workspace?.role === "admin" ||
     team?.folders.some((folder) => folder.permission === "edit" && !folder.archivedAt) === true;
   const canManageCloudFolders = cloudAuth?.workspace?.role === "owner" || cloudAuth?.workspace?.role === "admin";
-  // In-app wallet and proxy store, when this AliasMode Cloud has it. Otherwise
-  // the offers stay links to NobleProxy.
-  const cloudStore = useCloudStore(isCloudMode && workspaceReady && !restartRequired, `${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`);
-  const storeSnapshot = cloudStore.state?.available === true ? cloudStore.state : null;
-  // Store placement events go to Cloud only while the in-app store is available (never in Local mode).
-  useStoreEvents(!!storeSnapshot);
   // Support AliasMode: the supporter record in Cloud mode, the panel's placement while it is open, and the prompt card.
   const support = useSupportStatus(isCloudMode && workspaceReady && !restartRequired, `${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`);
   const supporter = supporterOf(support.state);
@@ -1506,25 +1336,6 @@ function App() {
     if (result?.ok !== false) supportPrompt.note({ kind: "open" });
     return result;
   };
-  // Each way into the store records its placement; the Buy tab view, Pay and the purchase carry it.
-  const [storeEntry, setStoreEntry] = useState<{ src: ProxySrc; key: number }>({ src: "direct", key: 0 });
-  const enterStore = useCallback((src: ProxySrc) => {
-    trackStoreEvent("entry_click", src);
-    setStoreEntry((current) => ({ src, key: current.key + 1 }));
-  }, []);
-  // Offers open the shop on the Proxies page: the quantity is preselected and the shop scrolls into view.
-  const [storeRequest, setStoreRequest] = useState({ quantity: 0, key: 0 });
-  // "Ask agent" on the profile list opens the agent panel with these profiles in the composer.
-  const [agentDraft, setAgentDraft] = useState({ text: "", key: 0 });
-  const askAgent = (picked: UiProfile[]) => {
-    setAgentDraft((current) => ({ text: `Profiles: ${picked.map((profile) => `${profile.name} (${profile.id})`).join(", ")}\n\n`, key: current.key + 1 }));
-  };
-  const openStore = useCallback((quantity: number, src: ProxySrc) => {
-    enterStore(src);
-    setStoreRequest((current) => ({ quantity, key: current.key + 1 }));
-    setView("proxies");
-    void cloudStore.reload();
-  }, [cloudStore.reload, enterStore]);
 
   // The app resolves "system" itself and stamps the result on <html>, so the
   // stylesheet carries exactly one dark palette instead of a duplicated media query.
@@ -1535,6 +1346,7 @@ function App() {
         theme === "system" ? (media.matches ? "dark" : "light") : theme;
     };
     apply();
+    void desktopInvoke()?.("set_window_theme", { theme }).catch(() => {});
     // Only follow the OS while the operator has actually asked us to.
     if (theme !== "system") return;
     media.addEventListener("change", apply);
@@ -1641,51 +1453,6 @@ function App() {
     const email = teamEmail.trim();
     const ok = await runTeamAction("invite", { email, role: teamRole }, `Invitation sent to ${email}`);
     if (ok) setTeamEmail("");
-  };
-
-  const checkDesktopUpdate = async (manual: boolean) => {
-    const invoke = desktopInvoke();
-    if (!invoke) {
-      if (manual) setDesktopUpdateErr("Updates are available only in the desktop app.");
-      return;
-    }
-    setDesktopUpdateChecking(true);
-    if (manual) setDesktopUpdateErr(null);
-    try {
-      setDesktopUpdate(parseDesktopUpdateStatus(await invoke("check_for_updates")));
-    } catch (error) {
-      if (manual) setDesktopUpdateErr(error instanceof Error ? error.message : String(error));
-    } finally {
-      setDesktopUpdateChecking(false);
-    }
-  };
-
-  const installDesktopUpdate = async () => {
-    const invoke = desktopInvoke();
-    if (!invoke || desktopUpdate?.state !== "available") return;
-    const onProgress = new Channel<unknown>();
-    onProgress.onmessage = (value) => {
-      try {
-        const message = parseDesktopUpdateMessage(value);
-        if (message.phase === "ready") {
-          setDesktopUpdate((status) => status?.state === "available"
-            ? { ...status, version: message.version, highlights: message.highlights }
-            : status);
-        } else {
-          setDesktopUpdateProgress(message);
-        }
-      } catch { /* Ignore malformed native progress without interrupting the update. */ }
-    };
-    setDesktopUpdateInstalling(true);
-    setDesktopUpdateProgress({ phase: "preparing" });
-    setDesktopUpdateErr(null);
-    try {
-      await invoke("update_now", { onProgress });
-    } catch (error) {
-      setDesktopUpdateErr(error instanceof Error ? error.message : String(error));
-      setDesktopUpdateProgress(null);
-      setDesktopUpdateInstalling(false);
-    }
   };
 
   const provisionRemoteMcp = async (): Promise<RemoteMcpSettings> => {
@@ -2150,30 +1917,8 @@ function App() {
   };
 
   useEffect(() => {
-    const invoke = desktopInvoke();
-    if (!invoke) return;
-    let active = true;
-    void invoke("last_update_result")
-      .then((value) => {
-        if (!active) return;
-        setDesktopUpdateResult(parseDesktopUpdateResult(value));
-        setDesktopUpdateResultDismissed(false);
-      })
-      .catch((error) => {
-        if (active) setDesktopUpdateErr(error instanceof Error ? error.message : String(error));
-      });
-    return () => { active = false; };
-  }, []);
-
-  // A newly installed version is a success moment for the support prompt card, once the supporter record is known.
-  const supportLoaded = support.state !== null;
-  useEffect(() => {
-    if (supportLoaded && desktopUpdateResult?.state === "succeeded") supportPrompt.note({ kind: "update", version: desktopUpdateResult.version });
-  }, [supportLoaded, desktopUpdateResult]);
-
-  useEffect(() => {
     fetchAppMode().then((config) => {
-      // Official Cloud login is replaced by self-hosted WebDAV sync; always run the local workspace directly.
+      // Run the local workspace directly.
       if (config.mode !== "local" && !config.legacyRemote) {
         setAppMode({ ...config, mode: "local" });
         setRestartRequired(false);
@@ -2186,8 +1931,13 @@ function App() {
       setConnErr(String(error));
       setLoaded(true);
     });
-    fetchWebDavSync().then((res) => setWebdavConfig(res.config)).catch(() => {});
     fetchLocalNetwork().then((res) => setLocalNetwork(res.settings)).catch(() => {});
+    fetchShellTheme().then((saved) => {
+      if (!saved) return;
+      setTheme(saved);
+      writeSetting(THEME_KEY, saved);
+      try { document.cookie = themeCookie(saved); } catch {}
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -2214,12 +1964,6 @@ function App() {
       if (retry !== undefined) window.clearTimeout(retry);
     };
   }, [appMode?.mode, cloudAuth?.authenticated, restartRequired, runtimeReadinessAttempt]);
-
-  useEffect(() => {
-    if (!appMode || restartRequired || desktopUpdateCheckStarted.current) return;
-    desktopUpdateCheckStarted.current = true;
-    void checkDesktopUpdate(false);
-  }, [appMode?.mode, restartRequired]);
 
   useEffect(() => {
     if (appMode?.mode !== "cloud" || restartRequired) return;
@@ -2477,17 +2221,7 @@ function App() {
     setTheme(choice);
     writeSetting(THEME_KEY, choice);
     try { document.cookie = themeCookie(choice); } catch {}
-  };
-  const [servicesSettingErr, setServicesSettingErr] = useState("");
-  const showServices = async (shown: boolean) => {
-    setServicesSettingErr("");
-    setAppMode((current) => current ? { ...current, servicesHidden: !shown } : current);
-    try {
-      await saveServicesHidden(!shown);
-    } catch (error) {
-      setAppMode((current) => current ? { ...current, servicesHidden: shown } : current);
-      setServicesSettingErr(error instanceof Error ? error.message : String(error));
-    }
+    void saveShellTheme(choice).catch(() => {});
   };
   const toggleSidebar = () =>
     setSidebarCollapsed((collapsed) => {
@@ -2774,7 +2508,6 @@ function App() {
       if (r.ok) {
         closeBulk();
         await load();
-        setShowImportOffer(true);
         const issues = r.errors?.length ? ` Reported ${r.errors.length} invalid record(s); invalid proxies were quarantined for repair.` : "";
         alert(`Imported ${r.profiles} profile(s) from ${r.files} file(s).${issues}`);
       }
@@ -3766,10 +3499,6 @@ function App() {
     }
   };
 
-  const desktopUpdateResultSummary = desktopUpdateResult
-    ? describeDesktopUpdateResult(desktopUpdateResult, t)
-    : null;
-
   if (!appMode || !workspaceReady || restartRequired) {
     return (
       <>
@@ -3959,7 +3688,6 @@ function App() {
   };
 
   return (
-    <ProxyStoreContext.Provider value={storeSnapshot ? openStore : null}>
     <div
       className="app"
       onDragOver={(e) => { e.preventDefault(); if (isCloudMode) return; if (!dragging) setDragging(true); }}
@@ -4021,30 +3749,13 @@ function App() {
             <Icon name="profiles" /><span className="navlabel">{t("All profiles")}</span>
             <span className="cnt">{profiles.length}</span>
           </button>
-          <button type="button" className={`navitem${view === "agent" ? " active" : ""}`} data-tip={t("Agent")} title={t("Agent")} onClick={() => setView("agent")}>
-            <Icon name="agent" /><span className="navlabel">{t("Agent")}</span>
-          </button>
           {isCloudMode && sharedProfiles.length > 0 && <button type="button" className={`navitem${view === "profiles" && sharedOnly ? " active" : ""}`} title={t("Shared with me")} onClick={() => { setGroup("all"); setSharedOnly(true); setView("profiles"); }}>
             <Icon name="user" /><span className="navlabel">{t("Shared with me")}</span><span className="cnt">{sharedProfiles.length}</span>
           </button>}
           {!appMode?.legacyRemote && <>
-            <div className="navrow">
-              <button type="button" className={`navitem${view === "proxies" ? " active" : ""}`} data-tip={t("Proxies")} title={t("Proxies")} onClick={() => { setView("proxies"); if (storeSnapshot) { enterStore("proxies-tab"); void cloudStore.reload(); } }}>
-                <Icon name="activity" /><span className="navlabel">{t("Proxies")}</span>
-              </button>
-              {storeSnapshot ? (
-                <button type="button" className="navbuy" title={t("Buy proxies")} aria-label={t("Buy proxies")} onClick={() => openStore(0, "sidebar-cart")}><CartIcon /></button>
-              ) : (
-                <a
-                  className="navbuy"
-                  href={proxyOfferUrl("sidebar-cart", language)}
-                  target="_blank"
-                  rel="noreferrer"
-                  title={t("Buy proxies at the AliasMode price")}
-                  aria-label={t("Buy proxies from NobleProxy at the AliasMode user price (opens externally)")}
-                ><CartIcon /></a>
-              )}
-            </div>
+            <button type="button" className={`navitem${view === "proxies" ? " active" : ""}`} data-tip={t("Proxies")} title={t("Proxies")} onClick={() => setView("proxies")}>
+              <Icon name="activity" /><span className="navlabel">{t("Proxies")}</span>
+            </button>
             <button type="button" className={`navitem${view === "trash" ? " active" : ""}`} data-tip={t("Trash")} title={t("Trash")} onClick={() => setView("trash")}>
               <Icon name="trash" /><span className="navlabel">{t("Trash")}</span>
             </button>
@@ -4067,16 +3778,6 @@ function App() {
           >
             <Icon name="puzzle" /><span className="navlabel">{t("Manage extensions")}</span>
             {extensions.length > 0 && <span className="cnt">{extensions.length}</span>}
-          </button>
-          <button
-            type="button"
-            className={`navitem${view === "sync" ? " active" : ""}`}
-            data-tip={t("WebDAV Sync")}
-            title={t("WebDAV Sync")}
-            onClick={() => setView("sync")}
-          >
-            <Icon name="cloud" /><span className="navlabel">{t("WebDAV Sync")}</span>
-            {webdavConfig?.configured && <span className="cnt">●</span>}
           </button>
         </nav>
 
@@ -4280,61 +3981,17 @@ function App() {
           </button>
         </div>
       )}
-      {desktopUpdateResultSummary && !desktopUpdateResultDismissed && (
-        <div
-          className={`update-banner update-result ${desktopUpdateResultSummary.tone}`}
-          role={desktopUpdateResultSummary.tone === "success" ? "status" : "alert"}
-        >
-          <Icon name={desktopUpdateResultSummary.tone === "success" ? "check" : desktopUpdateResultSummary.tone === "warning" ? "warning" : "alert"} />
-          <div className="update-copy">
-            <strong>{desktopUpdateResultSummary.title}</strong>
-            <span>{desktopUpdateResultSummary.detail}</span>
-          </div>
-          <button
-            className="update-result-dismiss"
-            type="button"
-            aria-label={t("Dismiss last update result")}
-            onClick={() => setDesktopUpdateResultDismissed(true)}
-          >
-            <Icon name="close" className="sm" />
-          </button>
-        </div>
-      )}
-      {desktopUpdate?.state === "available" && (
-        <div className="update-banner">
-          <Icon name="import" />
-          <div className="update-copy">
-            <span role="status"><strong>{t("AliasMode {version} is available.", { version: desktopUpdate.version })}</strong> {t("The update will save active browsers and restart the app.")}</span>
-            <UpdateHighlights version={desktopUpdate.version} highlights={desktopUpdate.highlights} />
-            {desktopUpdateProgress && <DesktopUpdateProgressView progress={desktopUpdateProgress} />}
-            {desktopUpdateErr && <span className="modal-err" role="alert">{t(desktopUpdateErr)}</span>}
-          </div>
-          <button className="btn primary" type="button" disabled={desktopUpdateChecking || desktopUpdateInstalling} onClick={() => void installDesktopUpdate()}>
-            {desktopUpdateInstalling ? t("Updating…") : t("Update now")}
-          </button>
-        </div>
-      )}
-
       {!appMode?.legacyRemote && <>
-        <ProxiesPage profilesWithoutProxy={profilesWithoutProxy} key={`proxies:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
-          active={view === "proxies"} groups={[...(isCloudMode ? [] : [""]), ...groups.slice(1)]} folders={folders} onChanged={load}
-          store={storeSnapshot ? (tools) => <StorePage state={storeSnapshot} role={cloudAuth?.workspace?.role} tools={tools}
-            selectedProfileIds={profiles.filter((profile) => selected.has(profile.id)).map((profile) => profile.id)}
-            requestedQuantity={storeRequest.quantity} focusKey={storeRequest.key} active={view === "proxies"} src={storeEntry.src} entryKey={storeEntry.key}
-            onEnter={enterStore} onReload={cloudStore.reload} onProfilesChanged={load} onSupport={() => setSupportSource("wallet")} /> : undefined} />
+        <ProxiesPage key={`proxies:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
+          active={view === "proxies"} groups={[...(isCloudMode ? [] : [""]), ...groups.slice(1)]} folders={folders} onChanged={load} />
         <TrashPage key={`trash:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
           active={view === "trash"} onChanged={load} folderTree={folders} />
       </>}
-      <ServicesPage active={view === "services"} />
-      <AgentHost key={`agent:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`} active={view === "agent"}
-        cloudMode={isCloudMode} owner={cloudAuth?.workspace?.role === "owner"} wallet={storeSnapshot?.wallet ?? null} draft={agentDraft}
-        onReloadWallet={cloudStore.reload} onUseCloud={() => requestModeSwitch("cloud")} onOpenPage={() => setView("agent")} />
       {supportSource && <SupportPanel source={supportSource} mode={isCloudMode && workspaceReady ? "cloud" : "local"} owner={cloudAuth?.workspace?.role === "owner"} state={support.state}
-        balanceCents={storeSnapshot?.wallet.balanceCents ?? null} onClose={() => setSupportSource(null)}
-        onReload={async () => { await Promise.all([support.reload(), cloudStore.reload()]); }}
+        balanceCents={null} onClose={() => setSupportSource(null)}
+        onReload={support.reload}
         onUseCloud={() => { setSupportSource(null); requestModeSwitch("cloud"); }} />}
-      {/* Never on the Agent page, where the credit notice lives. */}
-      {supportPrompt.visible && !supportSource && view !== "agent" && <SupportPromptCard bonusCents={supportBonusCents(tiersOf(support.state), DEFAULT_SUPPORT_CENTS)}
+      {supportPrompt.visible && !supportSource && <SupportPromptCard bonusCents={supportBonusCents(tiersOf(support.state), DEFAULT_SUPPORT_CENTS)}
         onSupport={() => { supportPrompt.hide(); setSupportSource("prompt-card"); }} onSnooze={supportPrompt.snooze} />}
       {view === "profiles" ? (
       <div className="workspace">
@@ -4366,13 +4023,6 @@ function App() {
           {runtimeDownloads.length > 0 && <RuntimeDownloadProgressView downloads={runtimeDownloads} />}
         </div>
 
-        {showImportOffer && profilesWithoutProxy > 0 && (
-          <div className="import-offer">
-            <ProxyProviderOffer placement="import-no-proxy" missing={profilesWithoutProxy} />
-            <button type="button" className="iconbtn" aria-label={t("Dismiss")} onClick={() => setShowImportOffer(false)}><Icon name="close" className="sm" /></button>
-          </div>
-        )}
-
         {filtered.length > 0 && (
           <div className="toolbar" role="status">
             <button type="button" className="btn" disabled={deleting || allFilteredSelected} onClick={selectAllFiltered}>
@@ -4397,9 +4047,6 @@ function App() {
           </button>
           <button className="btn solid-danger tip" data-tip={t("Close selected browsers")} disabled={!selected.size} onClick={closeSelected}>
             <Icon name="power" className="sm" />{t("Close")}
-          </button>
-          <button className="btn" type="button" onClick={() => askAgent(profiles.filter((profile) => selected.has(profile.id)))}>
-            <Icon name="agent" className="sm" />{t("Ask agent")}
           </button>
           {(!isCloudMode || selectedEditable) && <>
           <button
@@ -4875,18 +4522,6 @@ function App() {
           )}
         </footer>
       </div>
-      ) : view === "sync" ? (
-      <div className="workspace">
-        <div className="settingspage">
-          <h2 className="sect-title">{t("WebDAV Sync")}</h2>
-          <WebDavSyncPanel
-            profileCount={profiles.length}
-            onSynced={load}
-            onConfigChanged={setWebdavConfig}
-          />
-          <LocalNetworkPanel onChanged={setLocalNetwork} />
-        </div>
-      </div>
       ) : view === "settings" ? (
       <div className="workspace">
         <div className="tabs" role="tablist" aria-label={t("Settings sections")}>
@@ -4906,12 +4541,7 @@ function App() {
         <div className="settingspage">
           {settingsTab === "account" && (
             <>
-              <h2 className="sect-title">{t("WebDAV Sync & Network")}</h2>
-              <WebDavSyncPanel
-                profileCount={profiles.length}
-                onSynced={load}
-                onConfigChanged={setWebdavConfig}
-              />
+              <h2 className="sect-title">{t("Network & Appearance")}</h2>
               <LocalNetworkPanel onChanged={setLocalNetwork} />
 
               <section className="settings-card">
@@ -4945,85 +4575,47 @@ function App() {
           )}
           {settingsTab === "advanced" && (
             <>
-              <h2 className="sect-title">{t("Updates and diagnostics")}</h2>
-<section className="settings-card update-settings">
-            <header><Icon name="import" className="sm" /><h2>{t("Updates")}</h2></header>
-            <div className="card-body">
-            <div className="settings-row"><span>{t("Installed version")}</span><strong className="mono">{appVersion || desktopUpdate?.currentVersion || "—"}</strong></div>
-            {desktopUpdateResultSummary && (
-              <div
-                className={`update-last-result ${desktopUpdateResultSummary.tone}`}
-                role={desktopUpdateResultSummary.tone === "success" ? "status" : "alert"}
-              >
-                <strong>{t(desktopUpdateResultSummary.title)}</strong>
-                <span>{t(desktopUpdateResultSummary.detail)}</span>
-              </div>
-            )}
-            {desktopUpdate?.state === "upToDate" && <p role="status">{t("AliasMode is up to date.")}</p>}
-            {desktopUpdate?.state === "available" && (
-              <>
-                <p role="status">{t("Version {version} is ready. Active browsers will be saved and closed.", { version: desktopUpdate.version })}</p>
-                <UpdateHighlights version={desktopUpdate.version} highlights={desktopUpdate.highlights} />
-              </>
-            )}
-            {!desktopUpdate && !desktopUpdateChecking && <p>{t("AliasMode checks for updates when it starts.")}</p>}
-            {desktopUpdateProgress && <DesktopUpdateProgressView progress={desktopUpdateProgress} />}
-            {desktopUpdateErr && <div className="modal-err" role="alert">{t(desktopUpdateErr)}</div>}
-            <div className="update-actions">
-              <button className="btn" type="button" disabled={desktopUpdateChecking || desktopUpdateInstalling} onClick={() => void checkDesktopUpdate(true)}>
-                <Icon name="refresh" className="sm" />{desktopUpdateChecking ? t("Checking…") : t("Check for updates")}
-              </button>
-              {desktopUpdate?.state === "available" && (
-                <button className="btn primary" type="button" disabled={desktopUpdateChecking || desktopUpdateInstalling} onClick={() => void installDesktopUpdate()}>
-                  {desktopUpdateInstalling ? t("Updating…") : t("Update now")}
-                </button>
-              )}
-            </div>
-            </div>
-          </section>
-          
-{isCloudMode && (
-            <section className="settings-card diagnostics-section">
-              <header>
-                <Icon name="activity" className="sm" /><h2>{t("Recent diagnostics")}</h2>
-                <button className="btn xs" type="button" disabled={cloudEventsBusy} onClick={() => void loadCloudEvents()}>
-                  {cloudEventsBusy ? t("Loading…") : t("Refresh")}
-                </button>
-              </header>
-              <div className="card-body">
-              {cloudEventsErr && <div className="diagnostics-error" role="alert">{t(cloudEventsErr)}</div>}
-              {!cloudEventsErr && cloudEvents.length === 0 && (
-                <p>{cloudEventsBusy ? t("Loading recent Cloud events…") : t("No Cloud lifecycle events in this run.")}</p>
-              )}
-              {cloudEvents.length > 0 && (
-                <div className="diagnostics-list" role="log" aria-label={t("Recent Cloud diagnostics")}>
-                  {cloudEvents.map((event, index) => (
-                    <div className={`diagnostics-row${cloudDiagnosticFailed(event.type) ? " failed" : ""}`} key={`${event.timestamp}-${index}`}>
-                      <time dateTime={new Date(event.timestamp).toISOString()}>{new Date(event.timestamp).toLocaleTimeString()}</time>
-                      <span>{t(CLOUD_DIAGNOSTIC_LABELS[event.type])}</span>
+              <h2 className="sect-title">{t("Diagnostics and logs")}</h2>
+              {isCloudMode && (
+                <section className="settings-card diagnostics-section">
+                  <header>
+                    <Icon name="activity" className="sm" /><h2>{t("Recent diagnostics")}</h2>
+                    <button className="btn xs" type="button" disabled={cloudEventsBusy} onClick={() => void loadCloudEvents()}>
+                      {cloudEventsBusy ? t("Loading…") : t("Refresh")}
+                    </button>
+                  </header>
+                  <div className="card-body">
+                  {cloudEventsErr && <div className="diagnostics-error" role="alert">{t(cloudEventsErr)}</div>}
+                  {!cloudEventsErr && cloudEvents.length === 0 && (
+                    <p>{cloudEventsBusy ? t("Loading recent Cloud events…") : t("No Cloud lifecycle events in this run.")}</p>
+                  )}
+                  {cloudEvents.length > 0 && (
+                    <div className="diagnostics-list" role="log" aria-label={t("Recent Cloud diagnostics")}>
+                      {cloudEvents.map((event, index) => (
+                        <div className={`diagnostics-row${cloudDiagnosticFailed(event.type) ? " failed" : ""}`} key={`${event.timestamp}-${index}`}>
+                          <time dateTime={new Date(event.timestamp).toISOString()}>{new Date(event.timestamp).toLocaleTimeString()}</time>
+                          <span>{t(CLOUD_DIAGNOSTIC_LABELS[event.type])}</span>
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
+                  )}
+                  <p>{t("Diagnostics contain fixed lifecycle labels only. They exclude profile data and credentials.")}</p>
+                  </div>
+                </section>
               )}
-              <p>{t("Diagnostics contain fixed lifecycle labels only. They exclude profile data and credentials.")}</p>
-              </div>
-            </section>
-          )}
-          {/* Logs are not a Cloud feature — a Local install needs them just as
-              much, so this card is the one part of Advanced that always shows. */}
-          <section className="settings-card">
-            <header><Icon name="logs" className="sm" /><h2>{t("Logs")}</h2></header>
-            <div className="card-body">
-              <p>{t("The detailed log records launches, proxy setup and browser lifecycle for this installation.")}</p>
-              <button type="button" className="btn" onClick={() => {
-                setLogErr(null);
-                fetchLogs().then(setLogView).catch((e) => setLogErr(e instanceof Error ? e.message : String(e)));
-              }}><Icon name="logs" className="sm" />{t("View detailed logs")}</button>
-              {logErr && <p className="cardnote">{t("Logs")}: {t(logErr)}</p>}
-              {logDir && <p className="cardnote">{t("File")}: {logDir}</p>}
-            </div>
-          </section>
-          
+              <section className="settings-card">
+                <header><Icon name="logs" className="sm" /><h2>{t("Logs")}</h2></header>
+                <div className="card-body">
+                  {appVersion && <div className="settings-row"><span>{t("Installed version")}</span><strong className="mono">{appVersion}</strong></div>}
+                  <p>{t("The detailed log records launches, proxy setup and browser lifecycle for this installation.")}</p>
+                  <button type="button" className="btn" onClick={() => {
+                    setLogErr(null);
+                    fetchLogs().then(setLogView).catch((e) => setLogErr(e instanceof Error ? e.message : String(e)));
+                  }}><Icon name="logs" className="sm" />{t("View detailed logs")}</button>
+                  {logErr && <p className="cardnote">{t("Logs")}: {t(logErr)}</p>}
+                  {logDir && <p className="cardnote">{t("File")}: {logDir}</p>}
+                </div>
+              </section>
             </>
           )}
           {modeErr && <div className="modal-err" role="alert"><Icon name="alert" className="sm" />{t(modeErr)}</div>}
@@ -5580,16 +5172,6 @@ function App() {
                       <PlatformPicker value={editForm.platform ?? ""} onChange={(v) => setEF("platform", v)} />
                     </label>
                   </div>
-                  {!outreachOfferDismissed && ["x.com", "linkedin.com", "telegram.org"].includes(editForm.platform ?? "") && (
-                    <div className="outreach-offer hint">
-                      <span>{t("Need outreach campaigns?")}</span>
-                      <a href="https://xreacher.com/?utm_source=aliasmode&utm_medium=app&utm_campaign=outreach&utm_content=profile-editor" target="_blank" rel="noreferrer">{t("Run outreach with Xreacher ↗")}</a>
-                      <button type="button" className="btn xs ghost" aria-label={t("Dismiss Xreacher offer")} onClick={() => {
-                        setOutreachOfferDismissed(true);
-                        writeSetting("aliasmode.offers.xreacherDismissed", "1");
-                      }}><Icon name="close" className="sm" /></button>
-                    </div>
-                  )}
                   <label className="fld">
                     <span>{t("Browser")}</span>
                     <input value={editEngine ? browserLabel(editEngine, editChromiumRuntime) : ""} readOnly className="ro" />
@@ -6077,7 +5659,6 @@ function App() {
         onClose={() => setScriptRunOpen(false)}
       />
     </div>
-    </ProxyStoreContext.Provider>
   );
 }
 

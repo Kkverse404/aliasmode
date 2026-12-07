@@ -13,22 +13,18 @@ test("release version and updater trust stay aligned across the desktop bundle",
   const tauriConfig = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8")) as {
     version: string;
     bundle: {
-      createUpdaterArtifacts: boolean | string;
+      createUpdaterArtifacts?: boolean | string;
       resources: Record<string, string>;
       windows: {
         webviewInstallMode: { type: string };
         nsis: { compression: string; installMode: string; installerIcon: string };
       };
     };
-    plugins: { updater: { pubkey: string; windows: { installMode: string } } };
-  };
-  const updaterConfig = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.updater.conf.json"), "utf8")) as {
-    bundle: { createUpdaterArtifacts: boolean; windows: { webviewInstallMode: { type: string } } };
+    plugins?: { updater?: unknown };
   };
   const cargoToml = readFileSync(join(root, "src-tauri", "Cargo.toml"), "utf8");
   const cargoLock = readFileSync(join(root, "src-tauri", "Cargo.lock"), "utf8");
   const browserInstallSource = readFileSync(join(root, "browser-install.ts"), "utf8");
-  const releasesSource = readFileSync(join(root, "src-tauri", "src", "releases.rs"), "utf8");
   const releaseWorkflow = readFileSync(join(root, ".github", "workflows", "release-candidate.yml"), "utf8")
     .replaceAll("\r\n", "\n");
   const ciWorkflow = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8")
@@ -45,7 +41,6 @@ test("release version and updater trust stay aligned across the desktop bundle",
   const updaterAcceptance = readFileSync(join(root, "scripts", "windows-in-app-update-acceptance.ps1"), "utf8")
     .replaceAll("\r\n", "\n");
   const updaterUiProbe = readFileSync(join(root, "scripts", "windows-updater-ui-probe.mjs"), "utf8");
-  const updaterSource = readFileSync(join(root, "vendor", "tauri-plugin-updater", "src", "updater.rs"), "utf8");
   const cargoVersion = cargoToml.match(/^version = "([^"]+)"$/m)?.[1];
   const lockedVersion = cargoLock.match(/\[\[package\]\]\r?\nname = "aliasmode-desktop"\r?\nversion = "([^"]+)"/)?.[1];
   const windowsGateNeeds = ciWorkflow.match(
@@ -135,19 +130,13 @@ test("release version and updater trust stay aligned across the desktop bundle",
   expect(tauriConfig.bundle.windows.nsis.compression).toBe("zlib");
   expect(tauriConfig.bundle.windows.nsis.installMode).toBe("currentUser");
   expect(tauriConfig.bundle.windows.nsis.installerIcon).toBe("icons/icon.ico");
-  expect(tauriConfig.bundle.createUpdaterArtifacts).toBe(true);
-  expect(updaterConfig.bundle.createUpdaterArtifacts).toBe(true);
-  expect(updaterConfig.bundle.windows.webviewInstallMode.type).toBe("downloadBootstrapper");
+  expect(tauriConfig.bundle.createUpdaterArtifacts).toBeUndefined();
   expect(browserInstallSource).toContain('CLOAKBROWSER_VERSION = "146.0.7680.177.5"');
   expect(browserInstallSource).toContain('env.CLOAKBROWSER_AUTO_UPDATE = "false"');
   // The installer carries no CloakBrowser: the app downloads it on first use.
   expect(tauriConfig.bundle.resources).not.toHaveProperty("resources/cloakbrowser/");
   expect(ciWorkflow).not.toContain("cloakbrowser-cache");
   expect(ciWorkflow).not.toContain("cloakbrowser-version=");
-  expect(releasesSource).toContain('const UPDATE_MANIFEST: &str = "latest-v2.json";');
-  expect(releasesSource).toContain(".on_before_exit(move || {");
-  expect(releasesSource).toContain("let _ = sidecar.kill_owned();");
-  expect(releasesSource).toContain("app_handle.cleanup_before_exit();");
   expect(signCurrentJob).toContain('$latestPath = Join-Path $artifact "latest-v2.json"');
   expect(releaseWorkflow).not.toContain("build-windows-installer.ps1");
   expect(releaseWorkflow).not.toContain("prepare-windows-bundle.ts");
@@ -518,11 +507,9 @@ test("release version and updater trust stay aligned across the desktop bundle",
   expect(updaterAcceptance).not.toContain("SaferComputeTokenFromLevel");
   expect(releaseWorkflow).not.toContain('Join-Path $artifact "latest.json"');
   expect(releaseWorkflow).toContain("$updaterHeader[0] -ne 0x4d");
-  expect(tauriConfig.plugins.updater.windows.installMode).toBe("passive");
-  expect(tauriConfig.plugins.updater.pubkey.length).toBeGreaterThan(100);
-  expect(cargoToml).toContain('tauri-plugin-updater = { version = "=2.10.1"');
-  expect(cargoToml).toContain('tauri-plugin-updater = { path = "../vendor/tauri-plugin-updater" }');
-  expect(updaterSource).toContain("if result as isize <= 32");
-  expect(updaterSource).toContain("Error::Io(std::io::Error::last_os_error())");
+  expect(tauriConfig.plugins?.updater).toBeUndefined();
+  expect(cargoToml).not.toContain("tauri-plugin-updater");
+  expect(existsSync(join(root, "src-tauri", "src", "releases.rs"))).toBe(false);
+  expect(existsSync(join(root, "src-tauri", "tauri.updater.conf.json"))).toBe(false);
   expect(existsSync(join(root, "src-tauri", "tauri.unsigned.conf.json"))).toBe(false);
 });

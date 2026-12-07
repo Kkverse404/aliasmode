@@ -747,8 +747,8 @@ describe("Mihomo config builder & real sidecar relay", () => {
       );
       expect(updateCsrf?.status).toBe(403);
 
-      const webdavTestCsrf = await handleUiRequest(
-        new Request("http://127.0.0.1:50400/ui/api/webdav/test", {
+      const networkCsrf = await handleUiRequest(
+        new Request("http://127.0.0.1:50400/ui/api/network", {
           method: "POST",
           headers: { Origin: "null", "Content-Type": "application/json" },
           body: "{}",
@@ -756,7 +756,7 @@ describe("Mihomo config builder & real sidecar relay", () => {
         {} as any,
         store,
       );
-      expect(webdavTestCsrf?.status).toBe(403);
+      expect(networkCsrf?.status).toBe(403);
 
       const openCrossSite = await handleUiRequest(
         new Request("http://127.0.0.1:50400/ui/api/profiles/abc12345/open", {

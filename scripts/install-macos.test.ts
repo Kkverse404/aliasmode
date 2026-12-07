@@ -19,12 +19,7 @@ test("the macOS installer, build and release workflows agree on the release file
   expect(build).toContain("AliasMode_${version}_${ARCH}.app.tar.gz");
   expect(build).toContain("SHA256SUMS-macos.txt");
   expect(release).toContain("SHA256SUMS-macos.txt");
-  // The app reads these feeds and archive names (src-tauri/src/releases.rs).
-  const updater = read("src-tauri/src/releases.rs");
   for (const [arch, feed, target] of [["aarch64", "latest-macos.json", "darwin-aarch64"], ["x64", "latest-macos-x64.json", "darwin-x86_64"]]) {
-    expect(updater).toContain(`const UPDATE_MANIFEST: &str = "${feed}";`);
-    expect(updater).toContain(`const UPDATE_TARGET: &str = "${target}";`);
-    expect(updater).toContain(`format!("AliasMode_{version}_${arch}.app.tar.gz")`);
     expect(release).toContain(`AliasMode_\${VERSION}_${arch}.app.tar.gz`);
     expect(release).toContain(`assets/${feed}`);
     expect(release).toContain(`{version: $version, platforms: {"${target}": {url: $url, signature: $signature}}}`);

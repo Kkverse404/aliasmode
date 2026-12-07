@@ -1,7 +1,6 @@
 /** Typed client for the dashboard's /ui/api/* endpoints. */
 
 import type {
-  AiUsageResponse,
   CreateSupportRequest,
   CreateSupportResponse,
   Supporter,
@@ -15,11 +14,10 @@ import type {
   ScriptSummary,
 } from "../contracts/cloud-v1.ts";
 import type { ScriptRun } from "../scripts.ts";
-import type { AgentConversation, AgentConversationSummary, AgentMessage, AgentSettingsView } from "../agent-runner.ts";
 import type { PythonRuntimeStatus } from "../python-runtime.ts";
-import type { ServicesResult } from "../services-directory.ts";
 import type { RuntimeDownload } from "../runtime-download.ts";
 import type { FolderInfo } from "../folders.ts";
+import type { ThemeChoice } from "./theme.ts";
 import {
   CLOUD_DIAGNOSTIC_TYPES,
   type CloudDiagnosticEvent,
@@ -122,8 +120,6 @@ export interface AppModeConfig {
   mode: "unconfigured" | "local" | "cloud";
   cloudUrl?: string;
   localAnalytics: boolean;
-  /** The user hid the Services page from the sidebar. */
-  servicesHidden?: boolean;
   restartRequired?: boolean;
   legacyRemote?: boolean;
   /** Set when this host runs every Chromium profile on one runtime, so there is no version to choose. */
@@ -165,23 +161,22 @@ export async function saveShellLanguage(language: string): Promise<void> {
   if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not save language preference");
 }
 
-export async function fetchServices(): Promise<ServicesResult> {
-  const path = "/ui/api/services";
+export async function fetchShellTheme(): Promise<ThemeChoice | null> {
+  const path = "/ui/api/shell-theme";
   const response = await fetch(path, { cache: "no-store" });
   const body = await apiJson(response, path);
-  if (!Array.isArray(body.services)) throw new Error(body.error || "The services list could not be loaded");
-  return body as ServicesResult;
+  return body.theme === "system" || body.theme === "light" || body.theme === "dark" ? body.theme : null;
 }
 
-export async function saveServicesHidden(hidden: boolean): Promise<void> {
-  const path = "/ui/api/services/visibility";
+export async function saveShellTheme(theme: ThemeChoice): Promise<void> {
+  const path = "/ui/api/shell-theme";
   const response = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ hidden }),
+    body: JSON.stringify({ theme }),
   });
   const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not save the Services setting");
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not save theme preference");
 }
 
 export async function selectAppMode(mode: "local" | "cloud"): Promise<any> {
@@ -1542,58 +1537,6 @@ export async function fetchScriptLog(runId: string, offset: number): Promise<{ t
   return { text: body.text, nextOffset: body.nextOffset };
 }
 
-// ---- AI agent -------------------------------------------------------------------
-export type { AgentConversation, AgentConversationSummary, AgentMessage, AgentSettingsView };
-
-/** The desktop window sends its script capability; the dashboard in a browser (source checkout) needs none. */
-async function agentRequest(path: string, init: RequestInit = {}): Promise<any> {
-  if (scriptsDesktopAvailable()) return scriptRequest(path, init, "Agent features");
-  const headers = new Headers(init.headers);
-  if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const response = await fetch(path, { ...init, headers });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Agent request failed");
-  return body;
-}
-
-export async function fetchAgent(): Promise<{ settings: AgentSettingsView; conversations: AgentConversationSummary[] }> {
-  const body = await agentRequest("/ui/api/agent");
-  return { settings: body.settings, conversations: body.conversations };
-}
-
-/** Free allowance and wallet for AliasMode credits; null in Local mode or on an older Cloud. */
-export async function fetchAgentUsage(): Promise<AiUsageResponse | null> {
-  return (await agentRequest("/ui/api/agent/usage")).usage ?? null;
-}
-
-export async function saveAgentSettings(input: { source: "aliasmode" | "own"; baseUrl?: string; model?: string; apiKey?: string }): Promise<AgentSettingsView> {
-  return (await agentRequest("/ui/api/agent/settings", { method: "POST", body: JSON.stringify(input) })).settings;
-}
-
-export async function startAgentConversation(prompt: string): Promise<AgentConversation> {
-  return (await agentRequest("/ui/api/agent/conversations", { method: "POST", body: JSON.stringify({ prompt }) })).conversation;
-}
-
-export async function fetchAgentConversation(id: string): Promise<AgentConversation> {
-  return (await agentRequest(`/ui/api/agent/conversations/${encodeURIComponent(id)}`)).conversation;
-}
-
-export async function sendAgentMessage(id: string, prompt: string): Promise<AgentConversation> {
-  return (await agentRequest(`/ui/api/agent/conversations/${encodeURIComponent(id)}/messages`, { method: "POST", body: JSON.stringify({ prompt }) })).conversation;
-}
-
-export async function resumeAgentConversation(id: string): Promise<AgentConversation> {
-  return (await agentRequest(`/ui/api/agent/conversations/${encodeURIComponent(id)}/resume`, { method: "POST", body: "{}" })).conversation;
-}
-
-export async function stopAgentConversation(id: string): Promise<AgentConversation> {
-  return (await agentRequest(`/ui/api/agent/conversations/${encodeURIComponent(id)}/stop`, { method: "POST", body: "{}" })).conversation;
-}
-
-export async function deleteAgentConversation(id: string): Promise<void> {
-  await agentRequest(`/ui/api/agent/conversations/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
-}
-
 // ---- Local 3-mode network routing (Direct / Local Clash / Proxy Node) ------------
 
 export interface LocalNetworkSettingsView {
@@ -1651,160 +1594,4 @@ export async function detectLocalClash(): Promise<DetectedLocalProxyView[]> {
   const body = await apiJson(response, path);
   if (!response.ok || body.ok !== true) throw new Error(body.error || "Port scan failed");
   return Array.isArray(body.detected) ? body.detected : [];
-}
-
-// ---- Self-hosted encrypted WebDAV sync ------------------------------------------
-
-export interface WebDavSyncPublicConfigView {
-  enabled: boolean;
-  configured: boolean;
-  url: string;
-  username: string;
-  hasPassword: boolean;
-  hasPassphrase: boolean;
-  deviceName: string;
-  lastSyncAt: number;
-  lastSyncMessage: string;
-}
-
-export interface WebDavSyncConfigPatchInput {
-  enabled?: boolean;
-  url?: string;
-  username?: string;
-  password?: string;
-  passphrase?: string;
-  deviceName?: string;
-  clearCredentials?: boolean;
-}
-
-export type SyncItemActionView =
-  | "push_create"
-  | "push_update"
-  | "push_delete"
-  | "pull_create"
-  | "pull_update"
-  | "pull_delete"
-  | "conflict"
-  | "unchanged";
-
-export interface SyncProfileDiffItemView {
-  id: string;
-  name: string;
-  group: string;
-  action: SyncItemActionView;
-  localExists: boolean;
-  remoteExists: boolean;
-  remoteDeleted?: boolean;
-  localOpen?: boolean;
-  remoteName?: string;
-  remoteUpdatedAt?: number;
-  remoteDevice?: string;
-}
-
-export interface SyncProxyPoolDiffView {
-  action: "push" | "pull" | "conflict" | "unchanged";
-  localSubscriptions: number;
-  localNodes: number;
-  remoteSubscriptions: number;
-  remoteNodes: number;
-  remoteUpdatedAt?: number;
-  remoteDevice?: string;
-}
-
-export interface WebDavSyncPreviewView {
-  ok: true;
-  remoteInitialized: boolean;
-  remoteUpdatedAt: number;
-  remoteUpdatedBy: string;
-  profiles: SyncProfileDiffItemView[];
-  proxyPool: SyncProxyPoolDiffView;
-  summary: { push: number; pull: number; conflicts: number; unchanged: number };
-}
-
-export type SyncConflictChoiceView = "local" | "remote" | "skip";
-export type WebDavSyncModeView = "merge" | "push" | "pull";
-
-export interface WebDavSyncRunResultView {
-  ok: true;
-  mode: WebDavSyncModeView;
-  pushed: number;
-  pulled: number;
-  deletedLocal: number;
-  deletedRemote: number;
-  proxyPoolAction: "pushed" | "pulled" | "unchanged" | "skipped";
-  skippedOpen: string[];
-  unresolvedConflicts: string[];
-  syncedAt: number;
-  message: string;
-  config: WebDavSyncPublicConfigView;
-}
-
-export async function fetchWebDavSync(): Promise<{ config: WebDavSyncPublicConfigView; deployGuide: string }> {
-  const path = "/ui/api/webdav";
-  const response = await fetch(path, { cache: "no-store" });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "WebDAV config unavailable");
-  return {
-    config: body.config as WebDavSyncPublicConfigView,
-    deployGuide: String(body.deployGuide ?? ""),
-  };
-}
-
-export async function saveWebDavSync(
-  patch: WebDavSyncConfigPatchInput,
-): Promise<{ config: WebDavSyncPublicConfigView; deployGuide: string }> {
-  const path = "/ui/api/webdav";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(patch),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not save WebDAV settings");
-  return {
-    config: body.config as WebDavSyncPublicConfigView,
-    deployGuide: String(body.deployGuide ?? ""),
-  };
-}
-
-export async function testWebDavSync(
-  patch: WebDavSyncConfigPatchInput,
-): Promise<{ ok: true; remoteInitialized: boolean; profileCount: number; remoteUpdatedAt: number; remoteUpdatedBy: string }> {
-  const path = "/ui/api/webdav/test";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(patch),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "WebDAV connection test failed");
-  return body;
-}
-
-export async function previewWebDavSyncApi(captureLive = true): Promise<WebDavSyncPreviewView> {
-  const path = "/ui/api/webdav/preview";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ captureLive }),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "WebDAV diff preview failed");
-  return body;
-}
-
-export async function runWebDavSyncApi(input: {
-  mode: WebDavSyncModeView;
-  resolutions?: Record<string, SyncConflictChoiceView>;
-  proxyPoolResolution?: SyncConflictChoiceView;
-}): Promise<WebDavSyncRunResultView> {
-  const path = "/ui/api/webdav/sync";
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "WebDAV sync failed");
-  return body;
 }

@@ -16,10 +16,6 @@ test("the Linux installer, build and release workflows agree on the release file
   expect(build).toContain("SHA256SUMS-linux.txt");
   expect(release).toContain("AliasMode_${VERSION}_x86_64-linux.tar.gz");
   expect(release).toContain("SHA256SUMS-linux.txt");
-  // The app reads this feed and archive name (src-tauri/src/releases.rs).
-  const updater = read("src-tauri/src/releases.rs");
-  expect(updater).toContain('const UPDATE_MANIFEST: &str = "latest-linux.json";');
-  expect(updater).toContain('format!("AliasMode_{version}_x86_64-linux.tar.gz")');
   expect(release).toContain("assets/latest-linux.json");
   expect(release).toContain('{version: $version, platforms: {"linux-x86_64": {url: $url, signature: $signature}}}');
   // The Windows update feed accepts exactly one platform, so Linux files must never enter it.
