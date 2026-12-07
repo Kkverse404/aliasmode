@@ -4,7 +4,7 @@
   "Account": "账户",
   "Advanced": "高级",
   "Appearance": "外观",
-  "Checking…": "检查中…",
+  "Checking…": "检测中…",
   "Choose how AliasMode looks. System follows your operating system setting.": "选择 AliasMode 的外观。选择“跟随系统”将使用操作系统的设置。",
   "Copied": "已复制",
   "Copy": "复制",
@@ -469,8 +469,8 @@
   "Routes traffic through your local Clash / Mihomo proxy at {url}. Even if Clash TUN has DIRECT rules for Chrome, 127.0.0.1 still enters Clash.": "流量将经由本机 Clash / Mihomo 端口 {url} 发出。即使 Clash TUN 为 Chrome 配了 DIRECT，回环地址 127.0.0.1 依然会精准进入 Clash。",
   "Independent proxy routed via Mihomo (bypasses Clash TUN when DIRECT rule is set).": "独立代理节点将经由 Mihomo 发出（配合 Clash TUN DIRECT 规则不走 Clash）。",
   "Pre-proxy mode": "前置代理模式",
-  "Direct to node": "直连落地节点",
-  "Transit node": "中转节点",
+  "Direct to node": "直连节点",
+  "Transit node": "前置中转节点",
   "Chains this landing node over your local Clash ({url}) so unreachable residential proxies connect cleanly.": "将本机 Clash（{url}）作为前置中转连接此落地代理，方便国内直连不通的住宅 IP 顺畅连通。",
   "Low risk": "低风险",
   "Medium risk": "中风险",
@@ -498,5 +498,7 @@
   "Top level": "顶层目录",
   "CloakBrowser 146": "CloakBrowser 146",
   "AliasMode Chromium 155": "AliasMode Chromium 155",
-  "Scripts, runs, and logs stay locally on this computer.": "脚本、运行记录与日志均仅保存在本机。"
+  "Scripts, runs, and logs stay locally on this computer.": "脚本、运行记录与日志均仅保存在本机。",
+  "{count} profiles could not be restored. They remain selected. Close open profiles before retrying.": "{count} 个环境无法还原，已保持选中状态。请先关闭打开的环境后重试。",
+  "{count} profiles could not be deleted. They remain selected. Close open profiles before retrying.": "{count} 个环境无法永久删除，已保持选中状态。请先关闭打开的环境后重试。"
 }

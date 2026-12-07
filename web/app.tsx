@@ -1648,6 +1648,24 @@ function App() {
       if (k === "proxyType" && f.proxyType !== v && (isMihomoType(v) || isMihomoType(f.proxyType ?? ""))) {
         return { ...f, proxyType: v, proxy: "" };
       }
+      if (k === "proxy") {
+        const trimmed = v.trim();
+        const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+        if (schemeMatch) {
+          const rawScheme = schemeMatch[1]!.toLowerCase();
+          const nextType = rawScheme === "hy2"
+            ? "hysteria2"
+            : rawScheme === "wg"
+              ? "wireguard"
+              : rawScheme === "socks5h"
+                ? "socks5"
+                : rawScheme;
+          return { ...f, proxy: v, proxyType: nextType };
+        }
+        const currentType = f.proxyType ?? "http";
+        const nextType = trimmed && isMihomoType(currentType) ? "http" : currentType;
+        return { ...f, proxy: v, proxyType: nextType };
+      }
       if (k === "preProxy") {
         const trimmed = v.trim();
         const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\//i);
@@ -3491,7 +3509,7 @@ function App() {
                           </select>
                         </label>
                         <label className="fld grow">
-                          <span>Proxy</span>
+                          <span>{t("Proxy")}</span>
                           <input value={editForm.proxy ?? ""} placeholder="host:port:username:password or vless://..." onChange={(e) => setEF("proxy", e.target.value)} />
                           <small>{t("Independent proxy routed via Mihomo (bypasses Clash TUN when DIRECT rule is set).")}</small>
                         </label>
@@ -3555,7 +3573,7 @@ function App() {
                         onClick={checkEditedProxy}
                       >
                         <Icon name="activity" className="sm" />
-                        {editProxyCheck.checking ? "Checking…" : t("Check proxy")}
+                        {editProxyCheck.checking ? t("Checking…") : t("Check proxy")}
                       </button>
                     </div>
                   )}

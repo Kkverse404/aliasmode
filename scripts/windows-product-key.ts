@@ -4,7 +4,6 @@ import { isAbsolute, resolve } from "node:path";
 
 const NON_PRODUCT_PATHS = new Set([
   ".github/workflows/client-compatibility.yml",
-  ".github/workflows/release-candidate.yml",
   ".gitignore",
   "LICENSE",
   "README.md",

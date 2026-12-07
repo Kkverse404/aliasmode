@@ -1,7 +1,7 @@
 {
   "name": "aliasmode",
   "version": "0.1.0-beta.75.3",
-  "description": "Local-first browser profile manager with optional cloud synchronization",
+  "description": "Local-first fingerprint browser and profile manager",
   "module": "cli.ts",
   "type": "module",
   "private": true,

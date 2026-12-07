@@ -352,5 +352,19 @@
   "Pre-proxy address or URI": "Адрес или URI пред-прокси",
   "Optional · paste vless://, trojan://, hy2://, socks5:// or host:port:user:pass": "Необязательно · вставьте vless://, trojan://, hy2://, socks5:// или host:port:user:pass",
   "Clear pre-proxy": "Очистить пред-прокси",
-  "Scripts, runs, and logs stay locally on this computer.": "Скрипты, запуски и журналы хранятся локально на этом компьютере."
+  "Scripts, runs, and logs stay locally on this computer.": "Скрипты, запуски и журналы хранятся локально на этом компьютере.",
+  "{count} profiles could not be restored. They remain selected. Close open profiles before retrying.": "Не удалось восстановить профили ({count}). Они остались выделены. Закройте открытые профили перед повторной попыткой.",
+  "{count} profiles could not be deleted. They remain selected. Close open profiles before retrying.": "Не удалось удалить профили ({count}). Они остались выделены. Закройте открытые профили перед повторной попыткой.",
+  "Direct to node": "Напрямую к узлу",
+  "Transit node": "Транзитный узел",
+  "Low risk": "Низкий риск",
+  "Medium risk": "Средний риск",
+  "High risk": "Высокий риск",
+  "Residential": "Резидентский",
+  "Mobile": "Мобильный",
+  "Datacenter": "Дата-центр",
+  "VPN": "VPN",
+  "Proxy IP": "Прокси IP",
+  "Tor": "Tor",
+  "Exit IP": "Выходной IP"
 }

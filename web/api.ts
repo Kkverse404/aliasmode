@@ -109,7 +109,7 @@ export async function fetchAppMode(): Promise<AppModeConfig> {
 
 export async function fetchShellLanguage(): Promise<string | null> {
   const path = "/ui/api/shell-language";
-  const response = await fetch(path);
+  const response = await fetch(path, { cache: "no-store" });
   const body = await apiJson(response, path);
   return typeof body.language === "string" && body.language.length > 0 ? body.language : null;
 }

@@ -155,7 +155,7 @@ jobs:
           }
           "ALIASMODE_FIREFOX_BINARY_PATH=$($executables[0].FullName)" | Add-Content $env:GITHUB_ENV
           "ALIASMODE_FIREFOX_BINARY_SHA256=$((Get-FileHash -LiteralPath $executables[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant())" | Add-Content $env:GITHUB_ENV
-      - name: Prove source setup supplies Cloud browser runtimes
+      - name: Prove source setup supplies browser runtimes
         id: source-setup
         shell: pwsh
         run: |
@@ -167,7 +167,7 @@ jobs:
           )) {
             Remove-Item "Env:$name" -ErrorAction SilentlyContinue
           }
-          $proof = Join-Path $env:RUNNER_TEMP "cloud-launcher-smoke-$([guid]::NewGuid().ToString('N'))"
+          $proof = Join-Path $env:RUNNER_TEMP "source-runtime-$([guid]::NewGuid().ToString('N'))"
           bun --no-env-file "$env:GITHUB_WORKSPACE\cli.ts" setup --state-root $proof
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           bun --no-env-file -e '
@@ -186,10 +186,6 @@ jobs:
               if (!existsSync(executable)) throw new Error("source setup runtime executable is missing");
             }
           ' $proof
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          bun --no-env-file "$env:GITHUB_WORKSPACE\cli.ts" __cloud-launcher-smoke --headless --state-root $proof
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          bun --no-env-file "$env:GITHUB_WORKSPACE\cli.ts" __cloud-launcher-smoke --engine firefox --headless --state-root $proof
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "ALIASMODE_SOURCE_RUNTIME_ROOT=$proof" | Add-Content $env:GITHUB_ENV
       - name: Diagnose Windows source setup failure
@@ -352,12 +348,12 @@ jobs:
           [[ "$version" =~ 156\.0\.1 ]]
           printf 'Firefox native binary: %s\n' "$binary_info"
           printf 'Firefox version: %s\n' "$version"
-      - name: Prove source setup supplies Cloud browser runtimes
+      - name: Prove source setup supplies browser runtimes
         shell: bash
         run: |
           set -euo pipefail
           unset GH_TOKEN GITHUB_TOKEN CLOAKBROWSER_BINARY_PATH CLOAKBROWSER_BINARY_SHA256 ALIASMODE_FIREFOX_BINARY_PATH ALIASMODE_FIREFOX_BINARY_SHA256
-          proof="$(mktemp -d "$RUNNER_TEMP/cloud-launcher-smoke-${{ matrix.platform }}-XXXXXX")"
+          proof="$(mktemp -d "$RUNNER_TEMP/source-runtime-${{ matrix.platform }}-XXXXXX")"
           bun --no-env-file "$GITHUB_WORKSPACE/cli.ts" setup --state-root "$proof"
           bun --no-env-file -e '
             import { existsSync, realpathSync, readFileSync } from "node:fs";
@@ -375,18 +371,6 @@ jobs:
               if (!existsSync(executable)) throw new Error("source setup runtime executable is missing");
             }
           ' "$proof"
-          # GitHub's Ubuntu runner blocks Chromium's user namespaces.
-          if [[ "${{ matrix.platform }}" == "linux" ]]; then
-            bun --no-env-file "$GITHUB_WORKSPACE/cli.ts" __cloud-launcher-smoke --headless --no-sandbox --state-root "$proof"
-          else
-            bun --no-env-file "$GITHUB_WORKSPACE/cli.ts" __cloud-launcher-smoke --headless --state-root "$proof"
-          fi
-          # A Cloud V3 payload on Apple Silicon must download and open AliasMode's own Mac Chromium 155 build.
-          if [[ "${{ matrix.platform }}" == "darwin" && "${{ matrix.architecture }}" == "arm64" ]]; then
-            bun --no-env-file "$GITHUB_WORKSPACE/cli.ts" __cloud-launcher-smoke --chromium-runtime aliasmode --headless --state-root "$proof/cloud-beta-state"
-            test -x "$proof/cloud-beta-state/runtimes/chromium-155.0.8059.85-aliasmode.5/Chromium.app/Contents/MacOS/Chromium"
-          fi
-          bun --no-env-file "$GITHUB_WORKSPACE/cli.ts" __cloud-launcher-smoke --engine firefox --headless --state-root "$proof"
           printf 'ALIASMODE_SOURCE_RUNTIME_ROOT=%s\n' "$proof" >> "$GITHUB_ENV"
       # The previous runtime has no Intel package.
       - name: Install previous macOS runtime for profile upgrade proof

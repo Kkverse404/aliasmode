@@ -3,7 +3,7 @@
   "productVersion": "0.1.0-beta.75.3",
   "openapi": {
     "path": "local-api.openapi.json",
-    "sha256": "8455520196c8964719a1bdc3378d30e2da008d593b26df6e4a192f632e08b475"
+    "sha256": "dec673e843e3e70a3fb8b84c6acf0e386fed2537180eafd14035af4c219bb57f"
   },
   "mcpCatalogs": {
     "current-source": {

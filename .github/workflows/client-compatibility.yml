@@ -250,7 +250,7 @@ jobs:
           }
           $null = & $hermes mcp test aliasmode 2>&1
           if ($LASTEXITCODE -ne 0) { throw "Hermes could not start the AliasMode MCP server" }
-      - name: Verify Remote MCP host and helper launcher
+      - name: Verify MCP host and helper launcher
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -283,57 +283,7 @@ jobs:
           }
           if ($survivors.Count -ne 0) { throw "the MCP helper or its Node host survived the launcher" }
 
-          # Remote MCP: the tunnel must start the installed MCP host and pass messages both ways.
-          # A local server takes the place of AliasMode Cloud.
-          bun install --frozen-lockfile
-          if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
-          $check = Join-Path $env:GITHUB_WORKSPACE "remote-mcp-check.ts"
-          @'
-          import { WebSocketServer } from "ws";
-          import { MCP_TUNNEL_PROTOCOL } from "./contracts/cloud-v1.ts";
-          import { McpTunnelRuntime } from "./mcp-tunnel.ts";
-          const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-          await new Promise((resolve) => server.once("listening", resolve));
-          const tools = new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error("the tunnel returned no tool list")), 120_000);
-            server.on("connection", (socket, request) => {
-              if (request.url !== "/v1/mcp/tunnel" || request.headers["x-aliasmode-device"] !== "ci-device") return socket.close();
-              const send = (frame) => socket.send(JSON.stringify({ protocol: MCP_TUNNEL_PROTOCOL, sessionId: "ci", ...frame }));
-              socket.on("message", (data) => {
-                const frame = JSON.parse(data.toString());
-                if (frame.type !== "message") return reject(new Error("the tunnel sent " + JSON.stringify(frame)));
-                if (frame.payload.id === 1) {
-                  send({ type: "message", payload: { jsonrpc: "2.0", method: "notifications/initialized" } });
-                  send({ type: "message", payload: { jsonrpc: "2.0", id: 2, method: "tools/list" } });
-                }
-                if (frame.payload.id === 2) { clearTimeout(timer); resolve(frame.payload.result.tools.map((tool) => tool.name)); }
-              });
-              send({ type: "open" });
-              send({ type: "message", payload: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "ci", version: "1" } } } });
-            });
-          });
-          const tunnel = new McpTunnelRuntime({
-            baseUrl: "http://127.0.0.1:" + server.address().port,
-            accessToken: () => "ci-token", deviceId: () => "ci-device-id", deviceCredential: () => "ci-device",
-            helperPath: process.env.HELPER,
-          });
-          tunnel.start();
-          const names = await tools;
-          await tunnel.stop();
-          server.close();
-          if (!names.includes("aliasmode_profiles_list") || !names.includes("aliasmode_browser_open")) throw new Error("the tool list is not complete");
-          console.log("Remote MCP tunnel listed " + names.length + " tools");
-          '@ | Set-Content -LiteralPath $check -Encoding utf8
-          $helpers = { @(Get-CimInstance Win32_Process -Filter "Name = 'aliasmode-sidecar.exe'" |
-            Where-Object { $_.CommandLine -match '\s__mcp\s' } | ForEach-Object { [int]$_.ProcessId }) }
-          $before = & $helpers
-          $env:HELPER = $helper
-          bun $check
-          if ($LASTEXITCODE -ne 0) { throw "the Remote MCP tunnel could not use the installed MCP host" }
-          # A closed tunnel session must leave no MCP helper behind.
-          if (@(& $helpers | Where-Object { $before -notcontains $_ }).Count -ne 0) {
-            throw "the Remote MCP host survived its closed session"
-          }
+
       - name: Stop isolated AliasMode
         if: always()
         shell: pwsh

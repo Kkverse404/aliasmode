@@ -24,7 +24,6 @@ function repository(): string {
   roots.push(root);
   git(root, "init", "--quiet");
   write(root, ".github/workflows/client-compatibility.yml", "compatibility one\n");
-  write(root, ".github/workflows/release-candidate.yml", "release one\n");
   write(root, "README.md", "readme one\n");
   write(root, "src/product.ts", "export const product = 1;\n");
   write(root, "version.test.ts", "test version one\n");
@@ -83,7 +82,6 @@ test("Windows product key ignores only tests and exact non-product paths", () =>
   const initial = key(root);
 
   write(root, ".github/workflows/client-compatibility.yml", "compatibility two\n");
-  write(root, ".github/workflows/release-candidate.yml", "release two\n");
   write(root, "README.md", "readme two\n");
   write(root, "version.test.ts", "test version two\n");
   write(root, "scripts/windows-in-app-update-acceptance.ps1", "acceptance two\n");
