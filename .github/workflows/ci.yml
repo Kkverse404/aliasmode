@@ -1135,7 +1135,7 @@ jobs:
         needs.windows_source.result == 'success' &&
         needs.windows_candidate.result == 'success' &&
         needs.windows_accept_runtime.result == 'success' &&
-        needs.windows_accept_browser.result == 'success' &&
+        needs.windows_accept_browser.result == 'success'
       }}
     runs-on: windows-latest
     steps:
