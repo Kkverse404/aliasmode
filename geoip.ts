@@ -2,7 +2,7 @@
 
 import { connect as netConnect, type Socket } from "node:net";
 import { resolveRuntimeProxy } from "./local-network.ts";
-import { proxyIdentityKey } from "./proxy.ts";
+import { isMihomoProxy, proxyIdentityKey, proxyUrl } from "./proxy.ts";
 import { startProxyRelayForSpec, type ProxyRelay } from "./proxy-relay.ts";
 import type { ProxySpec } from "./types.ts";
 import { localeForCountry, localeForTimezone } from "./profile-locale.ts";
@@ -134,12 +134,31 @@ export async function lookupExitLocation(
   opts: { allowMihomoInstall?: boolean } = {},
 ): Promise<ExitLocation | null> {
   let relay: ProxyRelay | undefined;
+  let proxyOption: string | undefined;
   try {
     if (proxy) {
-      relay = await startProxyRelayForSpec(proxy, { allowInstall: opts.allowMihomoInstall });
+      try {
+        relay = await startProxyRelayForSpec(proxy, { allowInstall: opts.allowMihomoInstall });
+        proxyOption = `http://127.0.0.1:${relay.port}`;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const resolved = resolveRuntimeProxy(proxy) ?? proxy;
+        if (
+          opts.allowMihomoInstall === false
+          && /Mihomo kernel is not installed/i.test(message)
+          && !isMihomoProxy(resolved)
+          && (resolved.type === "http" || resolved.type === "https")
+          && resolved.host
+          && resolved.port
+        ) {
+          proxyOption = proxyUrl({ ...resolved, uri: undefined });
+        } else {
+          throw error;
+        }
+      }
     }
     const init = {
-      ...(relay ? { proxy: `http://127.0.0.1:${relay.port}` } : {}),
+      ...(proxyOption ? { proxy: proxyOption } : {}),
       signal: AbortSignal.timeout(10_000),
     } as RequestInit;
     const ask = async (url: string, signal: AbortSignal, read: (row: any) => ExitLocation | null) => {
