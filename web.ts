@@ -367,8 +367,22 @@ export function serveDashboard(opts: DashboardServerOptions) {
     cloudBrowser: opts.cloudBrowser,
     cloudConnection: opts.cloudConnection,
     protectedProfiles: {
-      inspect: (profileId: string) => activeMaitian()?.getProtectedProfileGuard(profileId)
-        ?? { protected: false, accountIds: [], accountNames: [], busy: false, nightGuardActive: false },
+      inspect: (profileId: string) => {
+        const active = activeMaitian();
+        if (active) return active.getProtectedProfileGuard(profileId);
+        // Fail closed while an installed Maitian plugin is still starting, transitioning, or failed to initialize.
+        if (plugins?.isInstalled(MAITIAN_PLUGIN_ID)) {
+          return {
+            protected: true,
+            accountIds: [],
+            accountNames: ["麦田运营中心初始化中"],
+            busy: true,
+            busyLabel: "麦田插件启动中",
+            nightGuardActive: false,
+          };
+        }
+        return { protected: false, accountIds: [], accountNames: [], busy: false, nightGuardActive: false };
+      },
       recordAudit: (profileId: string, action: string, detail: string) => {
         activeMaitian()?.recordAgentAudit(profileId, action, detail);
       },

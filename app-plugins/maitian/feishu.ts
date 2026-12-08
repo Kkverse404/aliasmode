@@ -172,7 +172,8 @@ async function getTenantAccessToken(
   );
   const token = String(resp.tenant_access_token || "");
   if (!token) throw new Error("飞书开放平台未返回 tenant_access_token");
-  const expireSec = Math.max(120, Number(resp.expire || 7200));
+  const rawExpire = Number(resp.expire);
+  const expireSec = Math.max(120, Number.isFinite(rawExpire) && rawExpire > 0 ? rawExpire : 7200);
   tokenCache.set(key, { token, expiresAtMs: now() + expireSec * 1000 });
   return token;
 }

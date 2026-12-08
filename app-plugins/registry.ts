@@ -113,7 +113,11 @@ export class BuiltInPluginHost {
   async startInstalled(): Promise<void> {
     const installed = this.installedIds();
     for (const id of installed) {
-      await this.ensureStarted(id);
+      try {
+        await this.ensureStarted(id);
+      } catch (error) {
+        this.ctx.log(`plugin ${id} failed to start: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
 
@@ -216,7 +220,7 @@ export class BuiltInPluginHost {
     const appConfig = this.appConfig;
     return this.transition(id, async () => {
       const pending = this.starting.get(id);
-      if (pending) await pending;
+      if (pending) await pending.catch(() => {});
       const current = appConfig.read();
       const remaining = (current.installedPlugins ?? []).filter((item) => item !== id);
       appConfig.write({ ...current, installedPlugins: remaining.length > 0 ? remaining : undefined });
@@ -245,7 +249,12 @@ export class BuiltInPluginHost {
 
     const lifecycleMatch = pathname.match(/^\/ui\/api\/plugins\/([^/]+)\/(install|uninstall)$/);
     if (lifecycleMatch && req.method === "POST") {
-      const slug = decodeURIComponent(lifecycleMatch[1]!);
+      let slug: string;
+      try {
+        slug = decodeURIComponent(lifecycleMatch[1]!);
+      } catch {
+        return noStoreJson({ ok: false, error: "Invalid plugin slug encoding" }, 400);
+      }
       const action = lifecycleMatch[2]!;
       try {
         const body = (await req.json()) as Record<string, unknown>;
@@ -266,7 +275,12 @@ export class BuiltInPluginHost {
     if (!routeMatch) {
       return noStoreJson({ ok: false, error: "Unknown plugin endpoint" }, 404);
     }
-    const slug = decodeURIComponent(routeMatch[1]!);
+    let slug: string;
+    try {
+      slug = decodeURIComponent(routeMatch[1]!);
+    } catch {
+      return noStoreJson({ ok: false, error: "Invalid plugin slug encoding" }, 400);
+    }
     const subPath = routeMatch[2] || "/";
     const def = this.bySlug.get(slug);
     if (!def) {

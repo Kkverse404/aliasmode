@@ -922,4 +922,94 @@ describe("Mihomo & Proxy Pool MCP tools", () => {
       await localUpH.cleanup();
     }
   });
+
+  test("proxy.pool.assign enforces ProtectedProfileGuard across default all-scope, explicit ids, and TOCTOU admission checks", async () => {
+    const audits: Array<{ profileId: string; action: string; detail: string }> = [];
+    const protectedIds = new Set<string>();
+    const h = await createMcpHarness({
+      protectedProfiles: {
+        inspect: (profileId) => (
+          protectedIds.has(profileId)
+            ? { protected: true, accountIds: ["acc-1"], accountNames: ["麦田主号"], busy: false, nightGuardActive: false }
+            : { protected: false, accountIds: [], accountNames: [], busy: false, nightGuardActive: false }
+        ),
+        recordAudit: (profileId, action, detail) => {
+          audits.push({ profileId, action, detail });
+        },
+      },
+    });
+    try {
+      const originalProxy = parseProxySpec("socks5", SOCKS_LANDING)!;
+      const poolProxy = parseProxySpec("vless", VLESS_SECRET)!;
+      h.store.upsertProxyNode({
+        id: "node_assign_1",
+        name: "US-Node-1",
+        subscriptionId: "",
+        proxy: poolProxy,
+        tags: [],
+        lastStatus: "working",
+        lastReason: "",
+        lastIp: "203.0.113.55",
+        lastCountry: "US",
+        lastLatencyMs: 25,
+        lastCheckedAt: Date.now(),
+        createdAt: Date.now(),
+      });
+
+      const protectedProfile = buildNewProfile({
+        name: "Maitian Protected",
+        group: "Ops",
+        engine: "chromium",
+        proxy: originalProxy,
+      }, () => false);
+      protectedProfile.timezone = "Asia/Shanghai";
+      h.store.upsertProfile(protectedProfile);
+      protectedIds.add(protectedProfile.id);
+
+      const normalProfile = buildNewProfile({
+        name: "Regular Profile",
+        group: "Ops",
+        engine: "chromium",
+      }, (id) => id === protectedProfile.id);
+      h.store.upsertProfile(normalProfile);
+
+      // 1. Default omitted scope ({ all: true }) skips protected profile, writes audit, and assigns normal profile
+      const bulkRes = await h.client.callTool({
+        name: "aliasmode_proxy_pool_assign",
+        arguments: { nodeIds: ["node_assign_1"] },
+      });
+      expect(bulkRes.isError).toBeFalsy();
+      const bulk = bulkRes.structuredContent as { assigned: number; skipped: number; results: Array<{ profileId: string; status: string; reason?: string }> };
+      expect(bulk.assigned).toBe(1);
+      expect(bulk.skipped).toBe(1);
+      expect(bulk.results).toContainEqual({
+        profileId: protectedProfile.id,
+        status: "skipped",
+        reason: "protected_profile_mutation_forbidden",
+      });
+      expect(bulk.results.find((r) => r.profileId === normalProfile.id)?.status).toBe("assigned");
+
+      // Protected profile's original proxy and timezone MUST remain completely untouched
+      const afterBulkProtected = h.store.getProfile(protectedProfile.id)!;
+      expect(afterBulkProtected.proxy?.type).toBe("socks5");
+      expect(afterBulkProtected.proxy?.host).toBe("203.0.113.55");
+      expect(afterBulkProtected.timezone).toBe("Asia/Shanghai");
+      expect(h.store.getProfile(normalProfile.id)!.proxy?.type).toBe("vless");
+      expect(audits).toContainEqual(expect.objectContaining({
+        profileId: protectedProfile.id,
+        action: "agent-guard-blocked",
+      }));
+
+      // 2. Explicit scope.ids targeting only protected profile rejects with protected_profile_mutation_forbidden
+      const explicitRes = await h.rawCall("proxy.pool.assign", {
+        nodeIds: ["node_assign_1"],
+        scope: { ids: [protectedProfile.id] },
+      });
+      expect(explicitRes.ok).toBe(false);
+      expect(explicitRes.error?.code).toBe("protected_profile_mutation_forbidden");
+      expect(h.store.getProfile(protectedProfile.id)!.proxy?.type).toBe("socks5");
+    } finally {
+      await h.cleanup();
+    }
+  });
 });

@@ -396,7 +396,18 @@ class ProtectedCdpProxy {
           if (upstream.readyState === WebSocket.OPEN) {
             upstream.send(typeof message === "string" ? message : Buffer.from(message));
           } else if (upstream.readyState === WebSocket.CONNECTING) {
-            ws.data.pending.push(typeof message === "string" ? message : Buffer.from(message));
+            const payload = typeof message === "string" ? message : Buffer.from(message);
+            const pendingBytes = ws.data.pending.reduce(
+              (sum, item) => sum + (typeof item === "string" ? Buffer.byteLength(item) : item.byteLength),
+              0,
+            );
+            const payloadBytes = typeof payload === "string" ? Buffer.byteLength(payload) : payload.byteLength;
+            if (ws.data.pending.length >= 128 || pendingBytes + payloadBytes > 4 * 1024 * 1024) {
+              try { ws.close(1009, "pending queue limit exceeded"); } catch {}
+              try { upstream.close(); } catch {}
+              return;
+            }
+            ws.data.pending.push(payload);
           }
         },
         close(ws) {
@@ -1121,24 +1132,54 @@ export class AgentControlSession {
       running: !!this.deps.store.getLaunch(p.id),
     }));
     const targets = selectProxyProfiles(inventory, scope).sort((a, b) => a.id.localeCompare(b.id));
+    if (scope.ids && targets.length > 0) {
+      const protectedTargets = targets
+        .map((target) => ({ target, guard: this.protectedPolicy(target.id) }))
+        .filter((entry): entry is { target: ProxyInventoryProfile; guard: ProtectedProfileState } => entry.guard !== null);
+      if (protectedTargets.length === targets.length) {
+        const names = [...new Set(protectedTargets.flatMap((entry) => entry.guard.accountNames))].join("、");
+        for (const entry of protectedTargets) {
+          this.deps.protectedProfiles?.recordAudit(entry.target.id, "agent-guard-blocked", "拦截 Agent 批量分配代理修改受保护运营号");
+        }
+        throw agentError(
+          "protected_profile_mutation_forbidden",
+          `受保护的麦田运营号（${names}）禁止通过 Agent 批量分配代理修改环境配置`,
+        );
+      }
+    }
     let assigned = 0;
     let skipped = 0;
     let failed = 0;
+    let assignSlot = 0;
     const results: Array<{ profileId: string; status: string; proxy?: string; reason?: string }> = [];
 
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i]!;
-      const node = eligible[Math.floor(i / profilesPerNode) % eligible.length]!;
+      const protectedBefore = this.protectedPolicy(target.id);
+      if (protectedBefore) {
+        this.deps.protectedProfiles?.recordAudit(target.id, "agent-guard-blocked", "拦截 Agent 批量分配代理修改受保护运营号");
+        skipped++;
+        results.push({ profileId: target.id, status: "skipped", reason: "protected_profile_mutation_forbidden" });
+        continue;
+      }
       if (target.running) {
         skipped++;
         results.push({ profileId: target.id, status: "skipped", reason: "profile_open" });
         continue;
       }
+      const node = eligible[Math.floor(assignSlot++ / profilesPerNode) % eligible.length]!;
       const nextProxy: ProxySpec = preProxy
         ? normalizeProxySpec({ ...node.proxy, preProxy })!
         : node.proxy;
       try {
+        let blockedByProtected = false;
         await this.deps.admission.run({ kind: "cleanup", profileIds: [target.id] }, async () => {
+          const protectedNow = this.protectedPolicy(target.id);
+          if (protectedNow) {
+            this.deps.protectedProfiles?.recordAudit(target.id, "agent-guard-blocked", "拦截 Agent 批量分配代理修改受保护运营号");
+            blockedByProtected = true;
+            return;
+          }
           const profile = this.deps.store.getProfile(target.id);
           if (!profile) throw new Error("profile_not_found");
           if (this.deps.store.getLaunch(target.id)) throw new Error("profile_open");
@@ -1150,6 +1191,11 @@ export class AgentControlSession {
           }
           this.deps.store.upsertProfile(profile);
         });
+        if (blockedByProtected) {
+          skipped++;
+          results.push({ profileId: target.id, status: "skipped", reason: "protected_profile_mutation_forbidden" });
+          continue;
+        }
         assigned++;
         results.push({ profileId: target.id, status: "assigned", proxy: proxyRedactedLabel(nextProxy) });
       } catch (error) {
@@ -1171,8 +1217,12 @@ export class AgentControlSession {
 
   private assertNoProxySelfLoop(base: ProxySpec, preProxy: ProxySpec): void {
     const { preProxy: _existingPre, ...basePrimary } = base;
-    if (proxyIdentityKey(basePrimary) === proxyIdentityKey(preProxy)) {
-      throw agentError("invalid_request", "proxy and pre-proxy cannot reference the same node");
+    const baseKey = proxyIdentityKey(basePrimary);
+    for (const hop of flattenProxyChain(preProxy)) {
+      const { preProxy: _hopPre, ...hopPrimary } = hop;
+      if (baseKey === proxyIdentityKey(hopPrimary)) {
+        throw agentError("invalid_request", "proxy and pre-proxy cannot reference the same node");
+      }
     }
   }
 
