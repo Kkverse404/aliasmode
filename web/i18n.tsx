@@ -84,11 +84,13 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   // restart in localStorage alone. Hydrate from the server-persisted value;
   // null means the user never chose, so the system-language default stands.
   const hydratedRef = useRef(false);
+  const languageUserTouchedRef = useRef(false);
   useEffect(() => {
     if (hydratedRef.current) return;
     hydratedRef.current = true;
     fetchShellLanguage()
       .then((saved) => {
+        if (languageUserTouchedRef.current) return;
         if (isKnownLanguage(saved) && saved !== readLanguage()) {
           setLanguageState(saved);
           try {
@@ -102,6 +104,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const setLanguage = (lang: string) => {
     if (!isKnownLanguage(lang)) return;
+    languageUserTouchedRef.current = true;
     setLanguageState(lang);
     try {
       localStorage.setItem(LANGUAGE_KEY, lang);

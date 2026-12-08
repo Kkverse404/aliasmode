@@ -1,6 +1,7 @@
 /** Typed client for the dashboard's /ui/api/* endpoints. */
 
 import type { EpisodeAgeReview } from "../app-plugins/maitian/review.ts";
+import type { ThemeChoice } from "./theme.ts";
 import type {
   AccountAnalyticsPayload,
   AccountFollowerAnalytics,
@@ -160,7 +161,7 @@ export async function fetchAppMode(): Promise<AppModeConfig> {
  *  port each launch. */
 export async function fetchShellLanguage(): Promise<string | null> {
   const path = "/ui/api/shell-language";
-  const response = await fetch(path);
+  const response = await fetch(path, { cache: "no-store" });
   const body = await apiJson(response, path);
   return typeof body.language === "string" && body.language.length > 0 ? body.language : null;
 }
@@ -174,6 +175,24 @@ export async function saveShellLanguage(language: string): Promise<void> {
   });
   const body = await apiJson(response, path);
   if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not save language preference");
+}
+
+export async function fetchShellTheme(): Promise<ThemeChoice | null> {
+  const path = "/ui/api/shell-theme";
+  const response = await fetch(path, { cache: "no-store" });
+  const body = await apiJson(response, path);
+  return body.theme === "system" || body.theme === "light" || body.theme === "dark" ? body.theme : null;
+}
+
+export async function saveShellTheme(theme: ThemeChoice): Promise<void> {
+  const path = "/ui/api/shell-theme";
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ theme }),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not save theme preference");
 }
 
 export async function fetchServices(): Promise<ServicesResult> {

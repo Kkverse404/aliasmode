@@ -256,7 +256,10 @@ mod tests {
         first.publish("local").unwrap();
         let path = dir.path().join("agent-runtime.json");
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains(&ui_nonce), "ui_nonce must never leak into agent-runtime.json");
+        assert!(
+            !raw.contains(&ui_nonce),
+            "ui_nonce must never leak into agent-runtime.json"
+        );
         let local: RuntimeDescriptor = serde_json::from_str(&raw).unwrap();
         assert_eq!(local.protocol, RUNTIME_PROTOCOL);
         assert_eq!(local.readiness, "local");
@@ -288,10 +291,15 @@ mod tests {
     fn rejects_same_ui_and_agent_nonce() {
         let dir = tempfile::tempdir().unwrap();
         let same = "c".repeat(64);
-        assert!(
-            RuntimeDescriptorState::new(dir.path(), "a".repeat(64), same.clone(), same, 50400, 222)
-                .is_err()
-        );
+        assert!(RuntimeDescriptorState::new(
+            dir.path(),
+            "a".repeat(64),
+            same.clone(),
+            same,
+            50400,
+            222
+        )
+        .is_err());
     }
 
     #[test]

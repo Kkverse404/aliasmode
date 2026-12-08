@@ -5146,6 +5146,60 @@ test("shell-language round-trips through the server and rejects invalid tags", a
   rmSync(root, { recursive: true, force: true });
 });
 
+test("shell-theme persists alongside shell-language in shell.json and enforces CSRF & Content-Type guards", async () => {
+  const s = store();
+  const root = mkdtempSync(join(tmpdir(), "shell-theme-"));
+  const paths = { root } as any;
+  const call = (req: Request) => handleUiRequest(req, {} as any, s, null, { paths });
+
+  expect(await (await call(new Request("http://x/ui/api/shell-theme")))!.json()).toEqual({ theme: null });
+
+  // Non-JSON rejected with 415
+  expect((await call(new Request("http://x/ui/api/shell-theme", {
+    method: "POST",
+    headers: { "Content-Type": "text/plain" },
+    body: JSON.stringify({ theme: "dark" }),
+  })))!.status).toBe(415);
+
+  // Cross-origin & cross-site rejected with 403 on both theme and language mutations
+  expect((await call(new Request("http://127.0.0.1:50400/ui/api/shell-theme", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+    body: JSON.stringify({ theme: "dark" }),
+  })))!.status).toBe(403);
+  expect((await call(new Request("http://127.0.0.1:50400/ui/api/shell-language", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site" },
+    body: JSON.stringify({ language: "zh-CN" }),
+  })))!.status).toBe(403);
+
+  // Invalid theme rejected with 400
+  expect((await call(new Request("http://x/ui/api/shell-theme", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ theme: "neon" }),
+  })))!.status).toBe(400);
+
+  // Saving theme preserves language and vice versa
+  expect(await (await call(new Request("http://x/ui/api/shell-language", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ language: "zh-CN" }),
+  })))!.json()).toEqual({ ok: true, language: "zh-CN" });
+
+  expect(await (await call(new Request("http://x/ui/api/shell-theme", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ theme: "dark" }),
+  })))!.json()).toEqual({ ok: true, theme: "dark" });
+
+  expect(await (await call(new Request("http://x/ui/api/shell-theme")))!.json()).toEqual({ theme: "dark" });
+  expect(await (await call(new Request("http://x/ui/api/shell-language")))!.json()).toEqual({ language: "zh-CN" });
+
+  s.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
 test("fingerprint check route opens only the AliasMode test page in a running profile", async () => {
   const s = store();
   s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://live-browser", startedAt: 123 });

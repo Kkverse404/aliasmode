@@ -88,7 +88,7 @@ import {
 import { convertMobilePersonaToDesktop, editedProfileHardware, isMobileUserAgent } from "./fingerprint.ts";
 import { setFirefoxScreen, syncFirefoxTimezone } from "./firefox-config.ts";
 import { join, resolve, dirname } from "node:path";
-import { readdirSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { validAgentAuthorization } from "./agent-control.ts";
 import { ScriptError, prefetchPythonFor, type ScriptLibrary, type ScriptSupervisor } from "./scripts.ts";
 import { AgentError, type AgentRunner } from "./agent-runner.ts";
@@ -503,37 +503,64 @@ function noStoreJson(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-// Shell UI language preference. localStorage cannot persist it: the desktop
-// shell serves the UI from a random loopback port each launch, and localStorage
-// is origin-scoped (http://127.0.0.1:PORT), so it is wiped on every restart.
-// Persist to <state-root>/shell.json instead. The value is a BCP47 language
-// tag validated by pattern only, so adding a locale never needs backend changes.
+// Shell UI language & theme preferences. localStorage cannot persist them: the
+// desktop shell serves the UI from a random loopback port each launch, and
+// localStorage is origin-scoped (http://127.0.0.1:PORT), so it is wiped on
+// every restart. Persist to <state-root>/shell.json instead.
 const SHELL_LANGUAGE_PATTERN = /^[a-z]{2,3}(-[A-Za-z]{2,8})?$/;
+export type ShellTheme = "system" | "light" | "dark";
 
-function shellLanguagePath(paths?: StatePaths): string | null {
+function isShellTheme(value: unknown): value is ShellTheme {
+  return value === "system" || value === "light" || value === "dark";
+}
+
+function shellPrefsPath(paths?: StatePaths): string | null {
   if (!paths?.root) return null;
   return join(paths.root, "shell.json");
 }
 
+function readShellPrefs(paths?: StatePaths): { language?: string; theme?: ShellTheme } {
+  try {
+    const file = shellPrefsPath(paths);
+    if (!file) return {};
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { language?: unknown; theme?: unknown };
+    return {
+      ...(typeof raw.language === "string" && SHELL_LANGUAGE_PATTERN.test(raw.language) ? { language: raw.language } : {}),
+      ...(isShellTheme(raw.theme) ? { theme: raw.theme } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeShellPrefs(paths: StatePaths | undefined, patch: { language?: string; theme?: ShellTheme }): void {
+  const file = shellPrefsPath(paths);
+  if (!file) throw new Error("Shell preference storage is unavailable");
+  const next = { ...readShellPrefs(paths), ...patch };
+  mkdirSync(dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(next)}\n`, "utf8");
+  renameSync(temp, file);
+}
+
 /** The saved shell language, or null when the user never chose one (the UI then follows the system language). */
 export function readShellLanguage(paths?: StatePaths): string | null {
-  try {
-    const file = shellLanguagePath(paths);
-    if (!file) return null;
-    const raw = JSON.parse(readFileSync(file, "utf8")) as { language?: unknown };
-    if (typeof raw.language === "string" && SHELL_LANGUAGE_PATTERN.test(raw.language)) return raw.language;
-  } catch {
-    // Missing or corrupt file: nothing chosen yet.
-  }
-  return null;
+  return readShellPrefs(paths).language ?? null;
 }
 
 export function writeShellLanguage(paths: StatePaths | undefined, language: string): void {
   if (!SHELL_LANGUAGE_PATTERN.test(language)) throw new Error(`Invalid language tag: ${language}`);
-  const file = shellLanguagePath(paths);
-  if (!file) throw new Error("Shell language storage is unavailable");
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify({ language })}\n`, "utf8");
+  writeShellPrefs(paths, { language });
+}
+
+/** The saved shell theme ("system" | "light" | "dark"), or null when unset. */
+export function readShellTheme(paths?: StatePaths): ShellTheme | null {
+  return readShellPrefs(paths).theme ?? null;
+}
+
+export function writeShellTheme(paths: StatePaths | undefined, theme: ShellTheme): void {
+  if (!isShellTheme(theme)) throw new Error(`Invalid theme: ${String(theme)}`);
+  writeShellPrefs(paths, { theme });
 }
 
 function proxyCheckView(result: ProxyCheckResult): ProxyCheckResult {
@@ -1066,6 +1093,8 @@ export async function handleUiRequest(
   }
 
   if (pathname === "/ui/api/shell-language" && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
     const body = (await req.json().catch(() => ({}))) as { language?: unknown };
     const language = typeof body.language === "string" && SHELL_LANGUAGE_PATTERN.test(body.language)
       ? body.language
@@ -1076,6 +1105,25 @@ export async function handleUiRequest(
       return noStoreJson({ ok: false, error: "Could not save language preference" }, 500);
     }
     return noStoreJson({ ok: true, language });
+  }
+
+  if (pathname === "/ui/api/shell-theme" && req.method === "GET") {
+    return noStoreJson({ theme: readShellTheme(options.paths) });
+  }
+
+  if (pathname === "/ui/api/shell-theme" && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    const body = (await req.json().catch(() => ({}))) as { theme?: unknown };
+    if (!isShellTheme(body.theme)) {
+      return noStoreJson({ ok: false, error: "theme must be system, light, or dark" }, 400);
+    }
+    try {
+      writeShellTheme(options.paths, body.theme);
+    } catch {
+      return noStoreJson({ ok: false, error: "Could not save theme preference" }, 500);
+    }
+    return noStoreJson({ ok: true, theme: body.theme });
   }
 
   // The Services page asks for its list only when it opens.

@@ -53,6 +53,8 @@ import {
   fetchCloudEvents,
   fetchRuntimeDownloads,
   type RuntimeDownload,
+  fetchShellTheme,
+  saveShellTheme,
   fetchCloudTeam,
   cloudWorkspaceAction,
   forgetCloudSession,
@@ -1371,6 +1373,7 @@ function App() {
   const [railForced, setRailForced] = useState(readRailForced);
   const [tableScrolled, setTableScrolled] = useState(false);
   const [theme, setTheme] = useState<ThemeChoice>(readTheme);
+  const themeUserTouchedRef = useRef(false);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [runtimeDownloads, setRuntimeDownloads] = useState<RuntimeDownload[]>([]);
   // Two error slots so an auto-refresh can't silently wipe why an action failed:
@@ -1555,6 +1558,7 @@ function App() {
         theme === "system" ? (media.matches ? "dark" : "light") : theme;
     };
     apply();
+    void desktopInvoke()?.("set_window_theme", { theme }).catch(() => {});
     // Only follow the OS while the operator has actually asked us to.
     if (theme !== "system") return;
     media.addEventListener("change", apply);
@@ -2208,6 +2212,14 @@ function App() {
     });
     fetchWebDavSync().then((res) => setWebdavConfig(res.config)).catch(() => {});
     fetchLocalNetwork().then((res) => setLocalNetwork(res.settings)).catch(() => {});
+    let themeHydrateActive = true;
+    fetchShellTheme().then((saved) => {
+      if (!themeHydrateActive || !saved || themeUserTouchedRef.current) return;
+      setTheme(saved);
+      writeSetting(THEME_KEY, saved);
+      try { document.cookie = themeCookie(saved); } catch {}
+    }).catch(() => {});
+    return () => { themeHydrateActive = false; };
   }, []);
 
   useEffect(() => {
@@ -2494,9 +2506,11 @@ function App() {
     });
   const applyPageSize = (size: number) => { setPageSize(size); writeSetting(PAGE_SIZE_KEY, String(size)); };
   const chooseTheme = (choice: ThemeChoice) => {
+    themeUserTouchedRef.current = true;
     setTheme(choice);
     writeSetting(THEME_KEY, choice);
     try { document.cookie = themeCookie(choice); } catch {}
+    void saveShellTheme(choice).catch(() => {});
   };
   const [servicesSettingErr, setServicesSettingErr] = useState("");
   const showServices = async (shown: boolean) => {
@@ -3093,6 +3107,24 @@ function App() {
     setEditForm((f) => {
       if (k === "proxyType" && f.proxyType !== v && (isMihomoType(v) || isMihomoType(f.proxyType ?? ""))) {
         return { ...f, proxyType: v, proxy: "" };
+      }
+      if (k === "proxy") {
+        const trimmed = v.trim();
+        const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+        if (schemeMatch) {
+          const rawScheme = schemeMatch[1]!.toLowerCase();
+          const nextType = rawScheme === "hy2"
+            ? "hysteria2"
+            : rawScheme === "wg"
+              ? "wireguard"
+              : rawScheme === "socks5h"
+                ? "socks5"
+                : rawScheme;
+          return { ...f, proxy: v, proxyType: nextType };
+        }
+        const currentType = f.proxyType ?? "http";
+        const nextType = trimmed && isMihomoType(currentType) ? "http" : currentType;
+        return { ...f, proxy: v, proxyType: nextType };
       }
       if (k === "preProxy") {
         // When manually replacing a Mihomo preProxy with a plain host:port[:u:p] string, reset stale Mihomo preProxyType back to "http" (P1-6 fix).
@@ -5732,7 +5764,7 @@ function App() {
                           </select>
                         </label>
                         <label className="fld grow">
-                          <span>Proxy</span>
+                          <span>{t("Proxy")}</span>
                           <input value={editForm.proxy ?? ""} placeholder="host:port:username:password or vless://..." onChange={(e) => setEF("proxy", e.target.value)} />
                           <small>{t("Independent proxy routed via Mihomo (bypasses Clash TUN when DIRECT rule is set).")}</small>
                         </label>
@@ -5832,7 +5864,7 @@ function App() {
                         onClick={checkEditedProxy}
                       >
                         <Icon name="activity" className="sm" />
-                        {editProxyCheck.checking ? "Checking…" : t("Check proxy")}
+                        {editProxyCheck.checking ? t("Checking…") : t("Check proxy")}
                       </button>
                     </div>
                   )}

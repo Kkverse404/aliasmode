@@ -582,7 +582,7 @@ export function LocalNetworkPanel({
                   {t("Paste into Clash Verge Rev → Subscriptions → Right-click → Edit Script (or Global Extend Script). Uses String.raw so backslashes are preserved intact.")}
                 </small>
               )}
-              <pre className="mono" style={{ whiteSpace: "pre-wrap", fontSize: 12, margin: 0 }}>
+              <pre className="mono" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", overflowX: "auto", fontSize: 12, margin: 0 }}>
                 {ruleFormat === "verge-js" ? clashVergeScript : clashTunRules}
               </pre>
               <div className="proxy-actions">

@@ -266,6 +266,18 @@ fn present_import_result(app: &tauri::AppHandle, ok: bool, message: &str) {
         .blocking_show();
 }
 
+/// Syncs the native Tauri window chrome (titlebar / frame) with the user's chosen shell theme.
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
+    let target = match theme.as_str() {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        "system" => None,
+        _ => return Err(format!("invalid theme: {theme}")),
+    };
+    window.set_theme(target).map_err(|error| error.to_string())
+}
+
 /// Brings the browser window of `pid` to the front on Windows. Firefox's own raise only restores
 /// a minimized window, and Windows lets only the active app move another app's window forward;
 /// this app is active while the user clicks "Bring to front".
@@ -549,6 +561,7 @@ pub fn run() {
             credential_set,
             credential_delete,
             raise_window,
+            set_window_theme,
             runtime_descriptor::agent_runtime_ready,
             runtime_descriptor::script_capability,
             shutdown::restart_after_mode_change,
