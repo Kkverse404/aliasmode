@@ -256,7 +256,7 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
       join(legacyDir, "config.json"),
       JSON.stringify({
         aliasmodeProfileId: "bkgkv15e",
-        rootPath: "D:\\video\\publish-tech",
+        rootPath: join(root, "publish-demo"),
         platforms: ["douyin", "xhs", "channels", "bilibili"],
         batches: [["douyin", "bilibili"], ["xhs", "channels"]],
         manualPlatforms: ["bilibili"],
@@ -281,7 +281,7 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
     const today = new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
     legacyDb
       .query("INSERT INTO episodes VALUES (?, ?, ?, ?, ?, ?)")
-      .run("ep01", 1, "第一期 AI 实测", "D:\\video\\publish-tech\\ep01", nowIso, nowIso);
+      .run("ep01", 1, "第一期 AI 实测", join(root, "publish-demo", "ep01"), nowIso, nowIso);
     legacyDb
       .query("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?)")
       .run("ep01", "douyin", "published", "已发布", "https://douyin.com/video/1", null, nowIso);

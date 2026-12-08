@@ -248,6 +248,15 @@ export interface MaitianWorkerRunner {
   ): { promise: Promise<T>; abort: () => void };
 }
 
+function configuredLegacyMaitianDirs(): string[] {
+  const raw = process.env.MAITIAN_LEGACY_DIRS?.trim();
+  if (!raw) return [];
+  return raw
+    .split(/[\r\n;,]+/)
+    .map((entry) => entry.trim())
+    .filter((dir) => dir.length > 0 && existsSync(join(dir, "config.json")));
+}
+
 export class MaitianOpsRuntime implements BuiltInPluginRuntime {
   readonly manifest = MAITIAN_MANIFEST;
   private readonly ctx: BuiltInPluginContext;
@@ -2311,9 +2320,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
       };
     });
 
-    const defaultLegacyCandidates = ["D:\\video\\maitian-tech", "D:\\video\\maitian-catcher"].filter((d) =>
-      existsSync(join(d, "config.json")),
-    );
+    const defaultLegacyCandidates = configuredLegacyMaitianDirs();
 
     const runningProfiles = new Set(accountCards.filter((c) => c.profile?.running).map((c) => c.account.profileId));
     const idleBrowserCount = [...runningProfiles].filter((pid) => !this.activeByProfile.has(pid)).length;
@@ -2695,7 +2702,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
           ? body.dirs.map(String).map((s) => s.trim()).filter(Boolean)
           : typeof body.dir === "string" && body.dir.trim()
             ? [body.dir.trim()]
-            : ["D:\\video\\maitian-tech", "D:\\video\\maitian-catcher"].filter((d) => existsSync(join(d, "config.json")));
+            : configuredLegacyMaitianDirs();
 
         if (!rawDirs.length) {
           return noStoreJson({ ok: false, error: "请填写要导入的麦田实例目录路径（包含 config.json 的目录）" }, 400);

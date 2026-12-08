@@ -360,7 +360,7 @@ export function PluginCenterPanel({
                     <span>外部 maitian-plugin 适配器目录（可选，留空自动探测本地麦田扩展目录）</span>
                     <input
                       className="input mono"
-                      placeholder="例如 D:\video\maitian-plugin\eaaipbilkhibicihiollecmbpneikpnj\0.5.1_0"
+                      placeholder="例如 /path/to/maitian-plugin/0.5.1_0 或 C:\path\to\maitian-plugin"
                       value={pluginDirInput}
                       onChange={(e) => setPluginDirInput(e.target.value)}
                     />
@@ -2734,7 +2734,7 @@ export function MaitianOpsPage({
                 <span>插件目录路径（包含 manifest.json 的目录）</span>
                 <input
                   className="input mono"
-                  placeholder="D:\video\maitian-plugin\eaaipbilkhibicihiollecmbpneikpnj\0.5.1_0"
+                  placeholder="/path/to/maitian-plugin/0.5.1_0"
                   value={pluginDirDraft}
                   onChange={(e) => setPluginDirDraft(e.target.value)}
                 />
@@ -2764,7 +2764,7 @@ export function MaitianOpsPage({
             </div>
             <div className="modal-body">
               <p className="hint">
-                每行填写一个旧麦田目录（如 D:\video\maitian-tech 或 D:\video\maitian-catcher）。系统将读取 config.json 与 data/hub.db，自动绑定对应的 AliasMode 环境，幂等迁移全部历史期数、链接、播放互动、粉丝曲线、登录保活状态与日志，并自动剔除 bilibili 历史无效记录。
+                每行填写一个旧麦田目录路径（包含 config.json 与 data/hub.db 的目录）。系统将读取 config.json 与 data/hub.db，自动绑定对应的 AliasMode 环境，幂等迁移全部历史期数、链接、播放互动、粉丝曲线、登录保活状态与日志，并自动剔除 bilibili 历史无效记录。
               </p>
               {bannerMsg && <div className="notice" role="status">{bannerMsg}</div>}
               {errMsg && <div className="error" role="alert">{errMsg}</div>}
@@ -2774,7 +2774,7 @@ export function MaitianOpsPage({
                 <textarea
                   rows={4}
                   className="mono"
-                  placeholder={"D:\\video\\maitian-tech\nD:\\video\\maitian-catcher"}
+                  placeholder={"/path/to/legacy-account-a\n/path/to/legacy-account-b"}
                   value={importDirsText}
                   onChange={(e) => setImportDirsText(e.target.value)}
                 />

@@ -161,9 +161,14 @@ export function resolveMaitianPluginAdapter(
     };
   }
 
+  const envPluginDir = process.env.MAITIAN_PLUGIN_DIR?.trim();
   const autoCandidates: Array<{ path: string; source: "auto" | "extension" }> = [
-    { path: `D:\\video\\maitian-plugin\\${MAITIAN_EXTENSION_ID}`, source: "auto" },
-    { path: "D:\\video\\maitian-plugin", source: "auto" },
+    ...(envPluginDir
+      ? [
+          { path: join(resolve(envPluginDir), MAITIAN_EXTENSION_ID), source: "auto" as const },
+          { path: resolve(envPluginDir), source: "auto" as const },
+        ]
+      : []),
     { path: join(resolve(stateRoot), "extensions", MAITIAN_EXTENSION_ID), source: "extension" },
   ];
   const profilesRoot = join(resolve(stateRoot), "profiles");
