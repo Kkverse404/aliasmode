@@ -1,5 +1,9 @@
 import { test, expect, spyOn } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { lookupExitLocation, lookupExitTimezone, attachTimezones, lookupProxyExitLocation } from "./geoip.ts";
+import { setMihomoRuntimeRoot } from "./mihomo-runtime.ts";
 
 const GEOJS = "https://get.geojs.io/v1/ip/geo.json";
 const IP_API = "http://ip-api.com/json/?fields=status,timezone,countryCode,query";
@@ -209,9 +213,11 @@ test("a slow proxy exit lookup stops waiting and its late answer serves the next
 
 test("https proxy timezone lookup falls back to direct fetch proxy when Mihomo is unavailable and install is disabled", async () => {
   const prevNoSystem = process.env.ALIASMODE_MIHOMO_NO_SYSTEM;
-  const prevRuntimeRoot = process.env.ALIASMODE_MIHOMO_RUNTIME_ROOT;
+  const prevMihomoPath = process.env.ALIASMODE_MIHOMO_PATH;
+  const isolatedRoot = mkdtempSync(join(tmpdir(), "aliasmode-no-mihomo-"));
   process.env.ALIASMODE_MIHOMO_NO_SYSTEM = "1";
-  process.env.ALIASMODE_MIHOMO_RUNTIME_ROOT = `/tmp/aliasmode-no-mihomo-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  delete process.env.ALIASMODE_MIHOMO_PATH;
+  setMihomoRuntimeRoot(isolatedRoot);
   try {
     const calls: string[] = [];
     const httpsProxy = { type: "https" as const, host: "gate.example.net", port: "8443", user: "u", pass: "p" };
@@ -224,6 +230,14 @@ test("https proxy timezone lookup falls back to direct fetch proxy when Mihomo i
     expect(calls[0]).toBe(`${GEOJS} via https://u:p@gate.example.net:8443`);
 
     // Chained or Mihomo-protocol proxies must still fail closed (never bypass the chain or fall back to direct).
+    const chainedCalls: string[] = [];
+    const chainedHttps = {
+      ...httpsProxy,
+      preProxy: { type: "http" as const, host: "transit.example.net", port: "8080", user: "", pass: "" },
+    };
+    expect(await lookupExitLocation(chainedHttps, services({ geojs: { timezone: "Europe/Paris" } }, chainedCalls), { allowMihomoInstall: false })).toBeNull();
+    expect(chainedCalls).toEqual([]);
+
     const vlessCalls: string[] = [];
     const vless = {
       type: "vless" as const,
@@ -236,9 +250,11 @@ test("https proxy timezone lookup falls back to direct fetch proxy when Mihomo i
     expect(await lookupExitLocation(vless, services({ geojs: { timezone: "Europe/Paris" } }, vlessCalls), { allowMihomoInstall: false })).toBeNull();
     expect(vlessCalls).toEqual([]);
   } finally {
+    setMihomoRuntimeRoot(null);
+    rmSync(isolatedRoot, { recursive: true, force: true });
     if (prevNoSystem === undefined) delete process.env.ALIASMODE_MIHOMO_NO_SYSTEM;
     else process.env.ALIASMODE_MIHOMO_NO_SYSTEM = prevNoSystem;
-    if (prevRuntimeRoot === undefined) delete process.env.ALIASMODE_MIHOMO_RUNTIME_ROOT;
-    else process.env.ALIASMODE_MIHOMO_RUNTIME_ROOT = prevRuntimeRoot;
+    if (prevMihomoPath === undefined) delete process.env.ALIASMODE_MIHOMO_PATH;
+    else process.env.ALIASMODE_MIHOMO_PATH = prevMihomoPath;
   }
 });

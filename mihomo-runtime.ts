@@ -135,8 +135,8 @@ export function mihomoBuildSpec(
 let configuredRuntimeRoot: string | null = null;
 
 /** Configure the directory where downloaded Mihomo binaries live (usually `paths.browser`). */
-export function setMihomoRuntimeRoot(root: string): void {
-  configuredRuntimeRoot = resolve(root);
+export function setMihomoRuntimeRoot(root: string | null): void {
+  configuredRuntimeRoot = root ? resolve(root) : null;
 }
 
 export function defaultMihomoRuntimeRoot(): string {
