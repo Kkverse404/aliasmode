@@ -1,5 +1,6 @@
 export type ParsedProxyType =
   | "http"
+  | "https"
   | "socks5"
   | "vless"
   | "vmess"
@@ -7,7 +8,13 @@ export type ParsedProxyType =
   | "ss"
   | "hysteria2"
   | "tuic"
-  | "wireguard";
+  | "wireguard"
+  | "anytls"
+  | "snell"
+  | "ssr"
+  | "hysteria"
+  | "ssh"
+  | "mieru";
 
 export interface ParsedProxyInput {
   type: ParsedProxyType;
@@ -15,13 +22,13 @@ export interface ParsedProxyInput {
   port: string;
   user: string;
   pass: string;
-  /** Present for sing-box protocol share URIs (vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://). */
+  /** Present for Mihomo protocol share URIs (vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, anytls://). */
   uri?: string;
   /** Optional remark / label parsed from the URI fragment or VMess ps field. */
   label?: string;
 }
 
-const SINGBOX_SCHEME_MAP: Record<string, ParsedProxyType> = {
+const MIHOMO_SCHEME_MAP: Record<string, ParsedProxyType> = {
   vless: "vless",
   vmess: "vmess",
   trojan: "trojan",
@@ -32,19 +39,34 @@ const SINGBOX_SCHEME_MAP: Record<string, ParsedProxyType> = {
   tuic: "tuic",
   wireguard: "wireguard",
   wg: "wireguard",
+  anytls: "anytls",
 };
 
-export function isSingBoxType(value: string): boolean {
+const NATIVE_ONLY_MIHOMO_TYPES = new Set<ParsedProxyType>([
+  "snell",
+  "ssr",
+  "hysteria",
+  "ssh",
+  "mieru",
+]);
+
+export function isMihomoUriType(value: string): boolean {
   const norm = value.trim().toLowerCase();
-  return Object.hasOwn(SINGBOX_SCHEME_MAP, norm);
+  return Object.hasOwn(MIHOMO_SCHEME_MAP, norm);
 }
 
-function proxyType(value: string, fallback: "http" | "socks5"): "http" | "socks5" {
+export function isMihomoType(value: string): boolean {
+  const norm = value.trim().toLowerCase();
+  return Object.hasOwn(MIHOMO_SCHEME_MAP, norm) || NATIVE_ONLY_MIHOMO_TYPES.has(norm as ParsedProxyType);
+}
+
+function proxyType(value: string, fallback: "http" | "https" | "socks5"): "http" | "https" | "socks5" {
   const normalized = value.trim().toLowerCase().replace(/:$/, "");
   if (!normalized) return fallback;
   if (normalized === "socks" || normalized === "socks5") return "socks5";
+  if (normalized === "https") return "https";
   if (normalized === "http") return "http";
-  throw new Error(`unsupported proxy type “${normalized}” (use http, socks5, or sing-box URI)`);
+  throw new Error(`unsupported proxy type “${normalized}” (use http, https, socks5, or Mihomo URI)`);
 }
 
 function decoded(value: string, label: string): string {
@@ -89,8 +111,8 @@ function validate(result: ParsedProxyInput): ParsedProxyInput {
   return { ...result, host: result.host.trim(), port: String(port) };
 }
 
-function parseSingBoxClientUri(raw: string, scheme: string): ParsedProxyInput {
-  const mapped = SINGBOX_SCHEME_MAP[scheme.toLowerCase()]!;
+function parseMihomoClientUri(raw: string, scheme: string): ParsedProxyInput {
+  const mapped = MIHOMO_SCHEME_MAP[scheme.toLowerCase()]!;
   if (mapped === "vmess" && !raw.slice("vmess://".length).includes("@")) {
     const payload = raw.slice("vmess://".length);
     const hashIdx = payload.indexOf("#");
@@ -131,16 +153,26 @@ function parseSingBoxClientUri(raw: string, scheme: string): ParsedProxyInput {
       if (atIdx < 0) throw new Error("invalid Shadowsocks URI");
       hostPort = dec.slice(atIdx + 1);
     }
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(`http://${hostPort}`);
-    } catch {
-      throw new Error("invalid Shadowsocks host:port");
+    const cleanedHp = hostPort.trim().replace(/\/+$/, "");
+    const ipv6Match = cleanedHp.match(/^\[([^\]]+)\]:(\d+)$/);
+    let ssHost = "";
+    let ssPort = "";
+    if (ipv6Match) {
+      ssHost = ipv6Match[1]!;
+      ssPort = ipv6Match[2]!;
+    } else {
+      const lastColon = cleanedHp.lastIndexOf(":");
+      if (lastColon <= 0 || cleanedHp.includes("[") || cleanedHp.includes("]")) {
+        throw new Error("invalid Shadowsocks host:port");
+      }
+      ssHost = cleanedHp.slice(0, lastColon);
+      ssPort = cleanedHp.slice(lastColon + 1);
+      if (!ssHost || !/^\d+$/.test(ssPort)) throw new Error("invalid Shadowsocks host:port");
     }
     return validate({
       type: "ss",
-      host: parsedUrl.hostname.replace(/^\[|\]$/g, ""),
-      port: parsedUrl.port,
+      host: ssHost,
+      port: ssPort,
       user: "",
       pass: "",
       uri: raw,
@@ -154,7 +186,7 @@ function parseSingBoxClientUri(raw: string, scheme: string): ParsedProxyInput {
   } catch {
     throw new Error("invalid proxy URL");
   }
-  const defaultPort = mapped === "wireguard" ? "51820" : mapped === "hysteria2" || mapped === "tuic" ? "443" : "";
+  const defaultPort = mapped === "wireguard" ? "51820" : mapped === "hysteria2" || mapped === "tuic" || mapped === "anytls" ? "443" : "";
   const label = safeDecode(url.hash.replace(/^#/, "")).trim();
   return validate({
     type: mapped,
@@ -170,15 +202,15 @@ function parseSingBoxClientUri(raw: string, scheme: string): ParsedProxyInput {
 /** Browser-side convenience parser; the API performs authoritative validation again. */
 export function parsePastedProxy(
   value: string,
-  fallbackType: "http" | "socks5" = "http",
+  fallbackType: "http" | "https" | "socks5" = "http",
 ): ParsedProxyInput {
   const raw = value.trim();
   if (!raw) throw new Error("paste a proxy first");
   const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i);
   if (schemeMatch) {
     const scheme = schemeMatch[1]!.toLowerCase();
-    if (Object.hasOwn(SINGBOX_SCHEME_MAP, scheme)) {
-      return parseSingBoxClientUri(raw, scheme);
+    if (Object.hasOwn(MIHOMO_SCHEME_MAP, scheme)) {
+      return parseMihomoClientUri(raw, scheme);
     }
     let url: URL;
     try {
@@ -189,10 +221,11 @@ export function parsePastedProxy(
     if ((url.pathname && url.pathname !== "/") || url.search || url.hash) {
       throw new Error("proxy URL must not contain a path, query, or fragment");
     }
+    const defaultPort = url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "";
     return validate({
       type: proxyType(url.protocol, fallbackType),
       host: url.hostname.replace(/^\[|\]$/g, ""),
-      port: url.port,
+      port: url.port || defaultPort,
       user: decoded(url.username, "username"),
       pass: decoded(url.password, "password"),
     });

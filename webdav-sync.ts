@@ -3,7 +3,7 @@
  *
  * Remote layout under the configured WebDAV base URL:
  *   <base>/manifest.json.enc       Encrypted index (profile hashes, timestamps, tombstones, proxy pool hash)
- *   <base>/proxy-pool.enc          Encrypted subscriptions + proxy pool nodes (incl. sing-box & chains)
+ *   <base>/proxy-pool.enc          Encrypted subscriptions + proxy pool nodes (incl. Mihomo & chains)
  *   <base>/profiles/<id>.enc       Encrypted single-profile archive (profile metadata + portable session JSON)
  *
  * All payloads are gzip-compressed and encrypted client-side using
@@ -56,8 +56,9 @@ export interface WebDavSyncConfigPatch {
 
 export interface WebDavSyncState {
   version: 1;
-  baseProfiles: Record<string, { hash: string; syncedAt: number; deleted?: boolean }>;
+  baseProfiles: Record<string, { hash: string; remoteHash?: string; syncedAt: number; deleted?: boolean }>;
   baseProxyPoolHash: string;
+  baseRemoteProxyPoolHash?: string;
 }
 
 export interface WebDavManifestProfileEntry {
@@ -319,6 +320,7 @@ export function readWebDavState(stateRoot: string): WebDavSyncState {
       version: 1,
       baseProfiles: raw.baseProfiles && typeof raw.baseProfiles === "object" ? raw.baseProfiles : {},
       baseProxyPoolHash: typeof raw.baseProxyPoolHash === "string" ? raw.baseProxyPoolHash : "",
+      ...(typeof raw.baseRemoteProxyPoolHash === "string" && raw.baseRemoteProxyPoolHash ? { baseRemoteProxyPoolHash: raw.baseRemoteProxyPoolHash } : {}),
     };
   } catch {
     return { version: 1, baseProfiles: {}, baseProxyPoolHash: "" };
@@ -647,9 +649,10 @@ export async function previewWebDavSync(
     const remoteActive = !!remote && !remote.deletedAt;
     const remoteHash = remoteActive ? remote.hash : "";
     const baseHash = base && !base.deleted ? base.hash : "";
+    const baseRemoteHash = base && !base.deleted ? (base.remoteHash || base.hash) : "";
 
     const localChanged = localHash !== baseHash;
-    const remoteChanged = remoteHash !== baseHash;
+    const remoteChanged = remoteHash !== baseRemoteHash;
 
     let action: SyncItemAction = "unchanged";
     if (!local && !remoteActive) {
@@ -667,7 +670,7 @@ export async function previewWebDavSync(
         action = "pull_create";
       }
     } else if (local && remoteActive) {
-      if (localHash === remoteHash) action = "unchanged";
+      if (localHash === remoteHash || (!localChanged && !remoteChanged)) action = "unchanged";
       else if (localChanged && !remoteChanged) action = "push_update";
       else if (!localChanged && remoteChanged) action = "pull_update";
       else action = "conflict";
@@ -695,13 +698,14 @@ export async function previewWebDavSync(
   const remotePool = manifest?.proxyPool;
   const remotePoolHash = remotePool && (remotePool.subscriptionCount > 0 || remotePool.nodeCount > 0) ? remotePool.hash : "";
   const basePoolHash = state.baseProxyPoolHash;
+  const baseRemotePoolHash = state.baseRemoteProxyPoolHash || state.baseProxyPoolHash;
 
   let poolAction: SyncProxyPoolDiff["action"] = "unchanged";
-  if (localPoolHash === remotePoolHash) {
+  const localPoolChanged = localPoolHash !== basePoolHash;
+  const remotePoolChanged = remotePoolHash !== baseRemotePoolHash;
+  if (localPoolHash === remotePoolHash || (!localPoolChanged && !remotePoolChanged)) {
     poolAction = "unchanged";
   } else {
-    const localPoolChanged = localPoolHash !== basePoolHash;
-    const remotePoolChanged = remotePoolHash !== basePoolHash;
     if (localPoolChanged && !remotePoolChanged) poolAction = "push";
     else if (!localPoolChanged && remotePoolChanged) poolAction = "pull";
     else poolAction = "conflict";
@@ -807,7 +811,12 @@ export async function executeWebDavSync(
         const p = store.getProfile(id);
         if (p) {
           const h = computeProfileSyncHash(p, store.getSessionBundle(id) ?? "");
-          state.baseProfiles[id] = { hash: h, syncedAt };
+          const existingRemoteHash = manifest.profiles[id]?.hash ?? state.baseProfiles[id]?.remoteHash ?? "";
+          state.baseProfiles[id] = {
+            hash: h,
+            ...(existingRemoteHash && existingRemoteHash !== h ? { remoteHash: existingRemoteHash } : {}),
+            syncedAt,
+          };
         }
       }
     }
@@ -864,8 +873,13 @@ export async function executeWebDavSync(
       const sessions = record.sessionBundle ? new Map([[id, record.sessionBundle]]) : new Map<string, string>();
       store.upsertProfiles([record.profile], sessions);
       const saved = store.getProfile(id);
-      const savedHash = saved ? computeProfileSyncHash(saved, store.getSessionBundle(id) ?? "") : (manifest.profiles[id]?.hash ?? "");
-      state.baseProfiles[id] = { hash: savedHash, syncedAt };
+      const manifestRemoteHash = manifest.profiles[id]?.hash ?? "";
+      const savedHash = saved ? computeProfileSyncHash(saved, store.getSessionBundle(id) ?? "") : manifestRemoteHash;
+      state.baseProfiles[id] = {
+        hash: savedHash,
+        ...(manifestRemoteHash && manifestRemoteHash !== savedHash ? { remoteHash: manifestRemoteHash } : {}),
+        syncedAt,
+      };
       pulled++;
     } else if (decision === "pull_delete") {
       if (openIds.has(id)) {
@@ -919,6 +933,7 @@ export async function executeWebDavSync(
       nodeCount: nodes.length,
     };
     state.baseProxyPoolHash = hash;
+    delete state.baseRemoteProxyPoolHash;
     proxyPoolAction = "pushed";
     manifestDirty = true;
   } else if (poolDecision === "pull") {
@@ -929,13 +944,20 @@ export async function executeWebDavSync(
       const subsAfter = store.listProxySubscriptions();
       const nodesAfter = store.listProxyNodes();
       const hash = subsAfter.length === 0 && nodesAfter.length === 0 ? "" : computeProxyPoolSyncHash(subsAfter, nodesAfter);
+      const manifestPoolHash = manifest.proxyPool?.hash ?? "";
       state.baseProxyPoolHash = hash;
+      if (manifestPoolHash && manifestPoolHash !== hash) state.baseRemoteProxyPoolHash = manifestPoolHash;
+      else delete state.baseRemoteProxyPoolHash;
       proxyPoolAction = "pulled";
     }
   } else if (poolDiff.action === "unchanged") {
     const subsNow = store.listProxySubscriptions();
     const nodesNow = store.listProxyNodes();
-    state.baseProxyPoolHash = subsNow.length === 0 && nodesNow.length === 0 ? "" : computeProxyPoolSyncHash(subsNow, nodesNow);
+    const hash = subsNow.length === 0 && nodesNow.length === 0 ? "" : computeProxyPoolSyncHash(subsNow, nodesNow);
+    const manifestPoolHash = manifest.proxyPool?.hash ?? state.baseRemoteProxyPoolHash ?? "";
+    state.baseProxyPoolHash = hash;
+    if (manifestPoolHash && manifestPoolHash !== hash) state.baseRemoteProxyPoolHash = manifestPoolHash;
+    else delete state.baseRemoteProxyPoolHash;
   }
 
   if (manifestDirty) {

@@ -1,4 +1,5 @@
 import type { LifecycleAdmissionController } from "./lifecycle-admission.ts";
+import { closeAllMihomoRelays } from "./mihomo-runtime.ts";
 
 export const DESKTOP_PROTOCOL = "aliasmode-desktop-v1";
 const NONCE_RE = /^[a-f0-9]{64}$/;
@@ -278,6 +279,7 @@ export class ManagedDesktopRuntime {
     } catch (error) {
       failure ??= error;
     } finally {
+      closeAllMihomoRelays(true);
       try {
         store.close();
       } catch (error) {

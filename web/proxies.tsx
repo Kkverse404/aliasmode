@@ -9,14 +9,15 @@ import {
   deleteProxySubscription,
   fetchProxyPool,
   importProxyPoolNodes,
-  installSingBoxKernel,
+  installMihomoKernel,
   refreshProxySubscription,
+  revealProxyPoolNode,
   streamCheckProxyPoolNodes,
   type IpNetworkType,
   type IpRiskLevel,
   type ProxyPoolNodeView,
   type ProxySubscriptionView,
-  type SingBoxKernelStatusView,
+  type MihomoKernelStatusView,
 } from "./api.ts";
 import type {
   ProxyCheckView,
@@ -379,8 +380,8 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
   const [checkSortKey, setCheckSortKey] = useState<CheckSortKey>("default");
   const [checkSortDir, setCheckSortDir] = useState<SortDir>("asc");
 
-  // ---- Node pool & subscriptions state (sing-box + chain proxy) ----
-  const [kernel, setKernel] = useState<SingBoxKernelStatusView | null>(null);
+  // ---- Node pool & subscriptions state (Mihomo + chain proxy) ----
+  const [kernel, setKernel] = useState<MihomoKernelStatusView | null>(null);
   const [subscriptions, setSubscriptions] = useState<ProxySubscriptionView[]>([]);
   const [poolNodes, setPoolNodes] = useState<ProxyPoolNodeView[]>([]);
   const [poolBusy, setPoolBusy] = useState<"load" | "kernel" | "sub" | "import" | "check" | "assign" | "delete" | null>(null);
@@ -579,9 +580,9 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
   const handleInstallKernel = async () => {
     setPoolBusy("kernel"); setError(null); setNotice(null);
     try {
-      const status = await installSingBoxKernel();
+      const status = await installMihomoKernel();
       setKernel(status);
-      setNotice(`sing-box v${status.version} ${t("Installed")}`);
+      setNotice(`Mihomo ${status.version} ${t("Installed")}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -625,6 +626,12 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
   };
 
   const handleDeleteSub = async (id: string) => {
+    const sub = subscriptions.find((s) => s.id === id);
+    if (!confirm(t('Delete subscription "{name}" ({count} nodes, {affected} affected profiles)?', {
+      name: sub?.name ?? id,
+      count: sub?.nodeCount ?? 0,
+      affected: sub?.affectedProfiles ?? 0,
+    }))) return;
     setPoolBusy("delete"); setError(null); setNotice(null);
     try {
       await deleteProxySubscription(id);
@@ -744,10 +751,20 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
     await handleDeletePoolNodes(failedPoolNodeIds);
   };
 
-  const handleCopyNodeUri = (node: ProxyPoolNodeView) => {
-    void navigator.clipboard?.writeText(node.value);
-    setCopiedNodeId(node.id);
-    setTimeout(() => setCopiedNodeId((cur) => (cur === node.id ? null : cur)), 1500);
+  const handleCopyNodeUri = async (node: ProxyPoolNodeView) => {
+    try {
+      const revealed = await revealProxyPoolNode(node.id);
+      const hasUri = /^[a-z][a-z0-9+.-]*:\/\//i.test(revealed.value.trim());
+      // Output re-importable Clash YAML (`proxies:\n  - { ... }`) for URI-less native Mihomo nodes (P3-5 fix).
+      const copyPayload = !hasUri && revealed.mihomo
+        ? `proxies:\n  - ${JSON.stringify({ name: revealed.label || node.name, ...revealed.mihomo })}\n`
+        : revealed.value;
+      await navigator.clipboard?.writeText(copyPayload);
+      setCopiedNodeId(node.id);
+      setTimeout(() => setCopiedNodeId((cur) => (cur === node.id ? null : cur)), 1500);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleAssignPoolNodes = async () => {
@@ -783,7 +800,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
         : t("Assigned {assigned} profiles ({skipped} skipped, {failed} failed).", {
             assigned: res.assigned, skipped: res.skipped, failed: res.failed,
           }));
-      await onChanged();
+      await Promise.all([onChanged(), loadPool()]);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -804,7 +821,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
     <div className="tools-tabs" aria-label={t("Proxy tools")}>
       <button className={task === "check" ? "selected" : ""} aria-pressed={task === "check"} onClick={() => setTask("check")}>{t("Check proxies")} <small>{t("Find connection problems")}</small></button>
       <button className={task === "replace" ? "selected" : ""} aria-pressed={task === "replace"} onClick={() => setTask("replace")}>{t("Replace proxies")} <small>{t("Assign new connections")}</small></button>
-      <button className={task === "pool" ? "selected" : ""} aria-pressed={task === "pool"} onClick={() => setTask("pool")}>{t("Node pool & subscriptions")} <small>{t("Manage sing-box nodes & chains")}</small></button>
+      <button className={task === "pool" ? "selected" : ""} aria-pressed={task === "pool"} onClick={() => setTask("pool")}>{t("Node pool & subscriptions")} <small>{t("Manage Mihomo nodes & chains")}</small></button>
     </div>
     <section className="tools-panel proxy-scope">
       <div className="tools-panel-head"><div><h3>{task === "replace" && <span className="tools-step">1</span>}{t("Choose folders")}</h3><p>{t("Includes every profile in these folders, across all pages.")}</p></div><span className="tools-folder-tag">{all ? t("All folders") : t("{count} selected", { count: selectedGroups.length })}</span></div>
@@ -901,7 +918,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
           <Pager {...checkResults} onPage={setCheckPage} />
         </> : <div className="tools-empty"><span className="tools-empty-symbol" aria-hidden="true">↗</span><h3>{busy === "check" ? t("Checking selected folders…") : t("Ready when you are")}</h3><p>{t("Choose your folders above, then check which proxies are alive, dead, or need attention.")}</p></div>}
       </section>
-      <p className="tools-footnote">{t("Supports HTTP, SOCKS5, and sing-box protocols (VLESS, VMess, Trojan, SS, Hysteria 2, TUIC, WireGuard) as well as chained proxies.")}</p>
+      <p className="tools-footnote">{t("Supports HTTP, SOCKS5, and Mihomo protocols (VLESS, VMess, Trojan, SS, Hysteria 2, TUIC, WireGuard, AnyTLS) as well as chained proxies.")}</p>
     </> : task === "replace" ? <>
       <section className="tools-panel proxy-input-panel">
         <div className="tools-panel-head"><div><h3><span className="tools-step">2</span>{t("Add replacement proxies")}</h3><p>{t("Nothing changes until you review and apply the assignments.")}</p></div></div>
@@ -945,16 +962,22 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
       <section className="tools-panel">
         <div className="tools-panel-head">
           <div>
-            <h3>{t("sing-box kernel")}</h3>
+            <h3>{t("Mihomo kernel")}</h3>
             <p>{t("Required for VLESS, VMess, Trojan, SS, Hysteria 2, TUIC, WireGuard, and chained proxies.")}</p>
           </div>
           <div className="proxy-actions">
-            <span className={`tools-status ${kernel?.installed ? "working" : "missing"}`}>
-              {kernel?.installed ? `${t("Installed")} (v${kernel.version})` : t("Not installed")}
+            <span className={`tools-status ${!kernel ? "missing" : kernel.installed ? (kernel.source === "managed" && !kernel.verified ? "unstable" : "working") : "missing"}`}>
+              {!kernel
+                ? t("Checking…")
+                : kernel.installed
+                  ? `${t("Installed")} (${kernel.version} · ${kernel.source === "managed" ? (kernel.verified ? t("Verified") : t("Unverified")) : t("External")})`
+                  : kernel.supported === false
+                    ? t("Unsupported")
+                    : t("Not installed")}
             </span>
-            {!kernel?.installed && (
+            {kernel && kernel.supported !== false && (!kernel.installed || (kernel.source === "managed" && !kernel.verified)) && (
               <button type="button" className="btn primary" disabled={poolBusy !== null} onClick={() => void handleInstallKernel()}>
-                {poolBusy === "kernel" ? t("Installing…") : t("Install sing-box")}
+                {poolBusy === "kernel" ? t("Installing…") : t("Install Mihomo")}
               </button>
             )}
           </div>

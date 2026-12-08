@@ -69,8 +69,11 @@ export async function openSocks5Tunnel(
   port: number,
   timeoutMs: number,
   onSocket?: (socket: Socket) => void,
+  connectSocket?: () => Socket,
 ): Promise<Socket> {
-  const socket = netConnect({ host: proxy.host, port: Number(proxy.port) });
+  const socket = connectSocket
+    ? connectSocket()
+    : netConnect({ host: proxy.host, port: Number(proxy.port) });
   onSocket?.(socket);
   socket.setNoDelay(true);
   try {
@@ -128,11 +131,12 @@ export type ExitLocation = { timezone: string; country?: string; ip?: string };
 export async function lookupExitLocation(
   proxy: ProxySpec | null,
   fetchFn: FetchLike = (url, init) => fetch(url, init),
+  opts: { allowMihomoInstall?: boolean } = {},
 ): Promise<ExitLocation | null> {
   let relay: ProxyRelay | undefined;
   try {
     if (proxy) {
-      relay = await startProxyRelayForSpec(proxy);
+      relay = await startProxyRelayForSpec(proxy, { allowInstall: opts.allowMihomoInstall });
     }
     const init = {
       ...(relay ? { proxy: `http://127.0.0.1:${relay.port}` } : {}),
@@ -229,7 +233,7 @@ export async function attachTimezones<T extends { proxy: ProxySpec | null; timez
   await Promise.all(Array.from({ length: Math.min(16, withProxy.length) }, async () => {
     while (next < withProxy.length) {
       const p = withProxy[next++]!;
-      const location = await lookupExitLocation(p.proxy!, fetchFn);
+      const location = await lookupExitLocation(p.proxy!, fetchFn, { allowMihomoInstall: false });
       if (location) {
         p.timezone = location.timezone;
         if (refreshLocale || !p.locale) p.locale = localeForCountry(location.country) ?? localeForTimezone(location.timezone);

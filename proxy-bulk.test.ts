@@ -57,12 +57,30 @@ test("missing, invalid and unsupported proxies are not reported dead", async () 
   await checkProfileProxies([
     profile("missing", "one", { proxy: null }),
     profile("invalid", "one", { proxy: null, proxyError: "old invalid value" }),
-    profile("https", "one", { proxy: { ...proxy, type: "https" } }),
+    profile("unsupported", "one", { proxy: { ...proxy, type: "ftp" as any } }),
   ], (e) => events.push(e), () => false, {
     direct: async () => { throw new Error("not needed"); },
     check: async () => { throw new Error("must not check"); },
   });
   expect(events.filter((e) => e.type === "check").map((e) => e.row.status)).toEqual(["missing", "invalid", "unsupported"]);
+});
+
+test("https and Mihomo proxies pass skipDirect=true without fetching direct egress", async () => {
+  const events: ProxyProgressEvent[] = [];
+  let directCalls = 0;
+  const seenOpts: Array<{ type: string; skipDirect?: boolean; direct: unknown }> = [];
+  await checkProfileProxies([
+    profile("https", "one", { proxy: { ...proxy, type: "https", port: "8443" } }),
+  ], (e) => events.push(e), () => false, {
+    direct: async () => { directCalls++; return null; },
+    check: async (p, opts) => {
+      seenOpts.push({ type: p.type, skipDirect: opts.skipDirect, direct: opts.direct });
+      return { status: "working", ip: "203.0.113.9", country: "US", attempts: 1, successes: 1 };
+    },
+  });
+  expect(directCalls).toBe(0);
+  expect(seenOpts).toEqual([{ type: "https", skipDirect: true, direct: null }]);
+  expect(events.filter((e) => e.type === "check").map((e) => e.row.status)).toEqual(["working"]);
 });
 
 test("lookup failures remain unknown and cancellation stops scheduling", async () => {

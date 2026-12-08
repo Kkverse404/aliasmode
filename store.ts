@@ -176,7 +176,7 @@ export class ProfileStore {
         created_at INTEGER NOT NULL DEFAULT 0
       );
     `);
-    // Local proxy subscriptions and reusable node pool for sing-box & chained routing.
+    // Local proxy subscriptions and reusable node pool for Mihomo & chained routing.
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS proxy_subscriptions (
         id TEXT PRIMARY KEY,
@@ -550,6 +550,20 @@ export class ProfileStore {
       .query<any, [string]>(`SELECT * FROM profiles WHERE id = ? AND trashed_at = 0`)
       .get(id);
     return row ? rowToProfile(row) : null;
+  }
+
+  /** Read the raw un-normalized proxy JSON stored in SQLite (used only for legacy 2dee2f5 uppercase-host survivor digest compatibility; R14 P3-2 fix). */
+  getRawStoredProxy(id: string): ProxySpec | null {
+    const row = this.db
+      .query<{ proxy_json: string | null }, [string]>(`SELECT proxy_json FROM profiles WHERE id = ? AND trashed_at = 0`)
+      .get(id);
+    if (!row?.proxy_json) return null;
+    try {
+      const parsed = JSON.parse(row.proxy_json) as ProxySpec | null;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
   }
 
   listProfiles(): Profile[] {

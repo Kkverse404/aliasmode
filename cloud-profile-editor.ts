@@ -6,8 +6,9 @@ import { mergeCookies, parseStrictCores, parseStrictProxy, parseStrictResolution
 import { completeProfileFingerprint, setFirefoxScreen, syncFirefoxTimezone } from "./firefox-config.ts";
 import { normalizeProfileLocale } from "./profile-locale.ts";
 import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
+import { flattenProxyChain } from "./mihomo-config.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
-import { proxyLegacyString } from "./proxy.ts";
+import { normalizeProxySpec, proxyIdentityKey, proxyLegacyString, type ProxyInput } from "./proxy.ts";
 import type { ProfileStore } from "./store.ts";
 import type { CookieRecord, Profile } from "./types.ts";
 
@@ -102,7 +103,16 @@ function editView(profile: Profile, expectedVersion: number): CloudProfileEditVi
   };
 }
 
-export function applyProfileEdits(profile: Profile, set: Record<string, unknown>): boolean {
+export interface ApplyProfileEditsOptions {
+  allowLocalClash?: boolean;
+  preservePreProxy?: boolean;
+}
+
+export function applyProfileEdits(
+  profile: Profile,
+  set: Record<string, unknown>,
+  options: ApplyProfileEditsOptions = {},
+): boolean {
   if ("engine" in set && set.engine !== (profile.engine ?? "chromium")) {
     throw new CloudProfileEditorError("profile engine cannot be changed", 400);
   }
@@ -144,15 +154,59 @@ export function applyProfileEdits(profile: Profile, set: Record<string, unknown>
     if (hardware) profile.hardware = hardware;
     else delete profile.hardware;
   }
-  if ("proxy" in set) {
-    const nextProxy = parseStrictProxy(set.proxyType ?? profile.proxy?.type ?? "http", set.proxy);
+  const proxyModeRaw = typeof set.proxyMode === "string" ? set.proxyMode.trim().toLowerCase() : "";
+  const proxyTypeRaw = typeof set.proxyType === "string" ? set.proxyType.trim().toLowerCase() : "";
+  const wantsLocalClash = proxyModeRaw === "local-clash"
+    || (typeof set.preProxyMode === "string" && set.preProxyMode.trim().toLowerCase() === "local-clash")
+    || proxyTypeRaw === "local-clash"
+    || (typeof set.preProxyType === "string" && set.preProxyType.trim().toLowerCase() === "local-clash");
+  if (!options.allowLocalClash && wantsLocalClash) {
+    throw new CloudProfileEditorError("Local Clash proxy is only available in Local mode", 400);
+  }
+  if (proxyModeRaw === "direct" && !("proxy" in set)) {
     const previousProxy = profile.proxy;
-    proxyChanged = !!profile.proxyError ||
-      previousProxy?.type !== nextProxy?.type ||
-      previousProxy?.host !== nextProxy?.host ||
-      previousProxy?.port !== nextProxy?.port ||
-      previousProxy?.user !== nextProxy?.user ||
-      previousProxy?.pass !== nextProxy?.pass;
+    proxyChanged = !!profile.proxyError || proxyIdentityKey(previousProxy) !== proxyIdentityKey(null);
+    profile.proxy = null;
+    delete profile.proxyError;
+    if (proxyChanged && profile.engine !== "firefox" && !("timezone" in set) && !profile.timezoneManual) profile.timezone = "";
+  } else if (options.allowLocalClash && proxyModeRaw === "local-clash" && !("proxy" in set)) {
+    const nextProxy = normalizeProxySpec({ mode: "local-clash" });
+    const previousProxy = profile.proxy;
+    proxyChanged = !!profile.proxyError || proxyIdentityKey(previousProxy) !== proxyIdentityKey(nextProxy);
+    profile.proxy = nextProxy;
+    delete profile.proxyError;
+    if (proxyChanged && profile.engine !== "firefox" && !("timezone" in set) && !profile.timezoneManual) profile.timezone = "";
+  } else if ("proxy" in set) {
+    let nextProxy = proxyModeRaw === "direct"
+      ? null
+      : (set.proxy && typeof set.proxy === "object" && !Array.isArray(set.proxy)
+          ? normalizeProxySpec(set.proxy as ProxyInput)
+          : (options.allowLocalClash && (proxyModeRaw === "local-clash" || proxyTypeRaw === "local-clash") && typeof set.proxy === "string" && set.proxy.trim() && !/^local-clash(?::\/\/)?$/i.test(set.proxy.trim())
+              ? (() => {
+                  const parsedLocal = parseStrictProxy("http", set.proxy);
+                  return parsedLocal
+                    ? normalizeProxySpec({ ...parsedLocal, mode: "local-clash", label: parsedLocal.label || "Local Clash" })
+                    : normalizeProxySpec({ mode: "local-clash" });
+                })()
+              : parseStrictProxy(proxyModeRaw === "local-clash" ? "local-clash" : (set.proxyType ?? profile.proxy?.type ?? "http"), set.proxy)));
+    if (!options.allowLocalClash && nextProxy && flattenProxyChain(nextProxy).some((hop) => hop.mode === "local-clash")) {
+      throw new CloudProfileEditorError("Local Clash proxy is only available in Local mode", 400);
+    }
+    // Preserve existing preProxy chain on Local primary-proxy-only edits (aligning with ui.ts:743-746; R13 P1-6 fix).
+    if (
+      options.preservePreProxy
+      && nextProxy
+      && nextProxy.mode !== "local-clash"
+      && !nextProxy.preProxy
+      && profile.proxy?.preProxy
+      && !("preProxy" in set)
+      && !("preProxyMode" in set)
+    ) {
+      nextProxy = normalizeProxySpec({ ...nextProxy, preProxy: profile.proxy.preProxy });
+    }
+    const previousProxy = profile.proxy;
+    proxyChanged = !!profile.proxyError
+      || proxyIdentityKey(previousProxy) !== proxyIdentityKey(nextProxy);
     profile.proxy = nextProxy;
     delete profile.proxyError;
     if (proxyChanged && profile.engine !== "firefox" && !("timezone" in set) && !profile.timezoneManual) profile.timezone = "";
@@ -213,8 +267,13 @@ export class CloudProfileEditor {
     const destination = "group" in set ? String(set.group ?? "") : profile.group;
     let updateVersion = expectedVersion;
     if (destination !== profile.group) {
-      // Validate all supplied fields before the move commits independently.
-      applyProfileEdits({ ...profile }, set);
+      // Validate all supplied fields before the move commits independently (R10 P2-7 fix: map validation errors to HTTP 400).
+      try {
+        applyProfileEdits({ ...profile }, set);
+      } catch (err) {
+        if (err instanceof CloudProfileEditorError) throw err;
+        throw new CloudProfileEditorError(err instanceof Error ? err.message : String(err), 400);
+      }
       const moved = await this.cloud.moveProfile(profileId, { destination, expectedVersion });
       updateVersion = moved.profile.version;
       authoritative = await this.cloud.getProfile(profileId);
@@ -225,7 +284,13 @@ export class CloudProfileEditor {
       profile = decodePortableProfile(authoritative.payload).profile;
       if (profile.id !== profileId) throw new Error("Cloud returned a mismatched profile payload");
     }
-    const proxyChanged = applyProfileEdits(profile, set);
+    let proxyChanged: boolean;
+    try {
+      proxyChanged = applyProfileEdits(profile, set);
+    } catch (err) {
+      if (err instanceof CloudProfileEditorError) throw err;
+      throw new CloudProfileEditorError(err instanceof Error ? err.message : String(err), 400);
+    }
     if (proxyChanged && profile.proxy && !("timezone" in set) && !profile.timezoneManual) {
       await attachTimezones([profile], this.timezoneFetch, !("locale" in set)).catch(() => {});
       syncFirefoxTimezone(profile);

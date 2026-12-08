@@ -4,8 +4,8 @@
  *   2. Local Clash (`proxy.mode === "local-clash"`): routes via the host's local
  *      Clash / Mihomo / v2rayN loopback proxy (e.g. http://127.0.0.1:7897).
  *   3. Proxy Node (`proxy != null && proxy.mode !== "local-clash"`): routes
- *      independent proxies (and chained pre-proxies) through `sing-box.exe` so
- *      a single Clash TUN DIRECT rule for `sing-box.exe` cleanly bypasses TUN
+ *      independent proxies (and chained pre-proxies) through embedded `mihomo`
+ *      so a single Clash TUN DIRECT rule for `mihomo` cleanly bypasses TUN
  *      without double-tunneling.
  */
 
@@ -13,21 +13,22 @@ import net from "node:net";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseProxySpec } from "./proxy.ts";
-import { defaultSingBoxRuntimeRoot, resolveSingBoxBinary } from "./singbox-runtime.ts";
+import { isLoopbackServerHost } from "./mihomo-uri.ts";
+import { defaultMihomoRuntimeRoot, resolveMihomoBinary } from "./mihomo-runtime.ts";
 import type { ProxySpec } from "./types.ts";
 
 export interface LocalNetworkSettings {
   /** Local Clash / Mihomo / v2rayN proxy URL (e.g. "http://127.0.0.1:7897"). */
   localClashUrl: string;
-  /** Route single-hop HTTP/SOCKS5 proxy nodes through sing-box.exe when installed so Clash TUN rules stay uniform. */
-  routeNodesViaSingBox: boolean;
+  /** Route single-hop HTTP/SOCKS5 proxy nodes through Mihomo when installed so Clash TUN rules stay uniform. */
+  routeNodesViaMihomo: boolean;
 }
 
 export const DEFAULT_LOCAL_CLASH_URL = "http://127.0.0.1:7897";
 
 export const DEFAULT_LOCAL_NETWORK_SETTINGS: LocalNetworkSettings = {
   localClashUrl: DEFAULT_LOCAL_CLASH_URL,
-  routeNodesViaSingBox: true,
+  routeNodesViaMihomo: true,
 };
 
 let configuredSettingsPath: string | null = null;
@@ -48,7 +49,7 @@ export function isLocalNetworkRuntimeConfigured(): boolean {
   return configuredSettingsPath !== null;
 }
 
-/** Normalize a local Clash / proxy URL (accepts `http://127.0.0.1:7897`, `socks5://127.0.0.1:10808`, or `127.0.0.1:7897`). */
+/** Normalize a local Clash / proxy URL (accepts loopback `http://127.0.0.1:7897`, `socks5://127.0.0.1:10808`, or `127.0.0.1:7897`). */
 export function normalizeLocalClashUrl(raw: unknown): string {
   const value = String(raw ?? "").trim();
   if (!value) return DEFAULT_LOCAL_CLASH_URL;
@@ -57,6 +58,9 @@ export function normalizeLocalClashUrl(raw: unknown): string {
   if (spec.type !== "http" && spec.type !== "socks5") {
     throw new Error("Local Clash proxy must use http or socks5");
   }
+  if (!isLoopbackServerHost(spec.host)) {
+    throw new Error("Local Clash proxy must point to a loopback address (127.0.0.1, ::1, or localhost)");
+  }
   const host = spec.host.includes(":") && !spec.host.startsWith("[") ? `[${spec.host}]` : spec.host;
   const auth = spec.user
     ? `${encodeURIComponent(spec.user)}:${encodeURIComponent(spec.pass)}@`
@@ -64,13 +68,32 @@ export function normalizeLocalClashUrl(raw: unknown): string {
   return `${spec.type}://${auth}${host}:${spec.port}`;
 }
 
+/** Redact embedded username:password from localClashUrl for UI display / API responses (preserving explicit port e.g. :80; P2-6 / P3-3 fix). */
+export function redactLocalNetworkSettings(settings: LocalNetworkSettings): LocalNetworkSettings {
+  try {
+    const parsed = new URL(settings.localClashUrl);
+    if (parsed.username || parsed.password) {
+      const scheme = parsed.protocol.replace(/:$/, "");
+      const port = parsed.port || (scheme === "https" ? "443" : scheme === "http" ? "80" : "");
+      const host = parsed.hostname.includes(":") && !parsed.hostname.startsWith("[")
+        ? `[${parsed.hostname}]`
+        : parsed.hostname;
+      return { ...settings, localClashUrl: port ? `${scheme}://${host}:${port}` : `${scheme}://${host}` };
+    }
+  } catch {}
+  return settings;
+}
+
 export function readLocalNetworkSettings(settingsPath: string | null = configuredSettingsPath): LocalNetworkSettings {
   if (!settingsPath || !existsSync(settingsPath)) return { ...DEFAULT_LOCAL_NETWORK_SETTINGS };
   try {
     const raw = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    const routeFlag = raw.routeNodesViaMihomo !== undefined
+      ? raw.routeNodesViaMihomo !== false
+      : raw.routeNodesViaSingBox !== false;
     return {
       localClashUrl: normalizeLocalClashUrl(raw.localClashUrl),
-      routeNodesViaSingBox: raw.routeNodesViaSingBox !== false,
+      routeNodesViaMihomo: routeFlag,
     };
   } catch {
     return { ...DEFAULT_LOCAL_NETWORK_SETTINGS };
@@ -78,13 +101,27 @@ export function readLocalNetworkSettings(settingsPath: string | null = configure
 }
 
 export function writeLocalNetworkSettings(
-  patch: Partial<LocalNetworkSettings>,
+  patch: Partial<LocalNetworkSettings> & { routeNodesViaSingBox?: boolean },
   settingsPath: string | null = configuredSettingsPath,
 ): LocalNetworkSettings {
   const current = readLocalNetworkSettings(settingsPath);
+  const patchedRoute = patch.routeNodesViaMihomo !== undefined
+    ? patch.routeNodesViaMihomo === true
+    : patch.routeNodesViaSingBox !== undefined
+      ? patch.routeNodesViaSingBox === true
+      : current.routeNodesViaMihomo;
+  let nextUrl = current.localClashUrl;
+  if (patch.localClashUrl !== undefined) {
+    const normalized = normalizeLocalClashUrl(patch.localClashUrl);
+    const currentRedacted = redactLocalNetworkSettings(current).localClashUrl;
+    // Preserve saved credentials when UI posts back the unchanged redacted URL (P2-4 fix).
+    nextUrl = normalized === currentRedacted && current.localClashUrl !== currentRedacted
+      ? current.localClashUrl
+      : normalized;
+  }
   const next: LocalNetworkSettings = {
-    localClashUrl: patch.localClashUrl !== undefined ? normalizeLocalClashUrl(patch.localClashUrl) : current.localClashUrl,
-    routeNodesViaSingBox: patch.routeNodesViaSingBox !== undefined ? patch.routeNodesViaSingBox === true : current.routeNodesViaSingBox,
+    localClashUrl: nextUrl,
+    routeNodesViaMihomo: patchedRoute,
   };
   if (settingsPath) {
     mkdirSync(dirname(settingsPath), { recursive: true });
@@ -136,16 +173,22 @@ export function resolveRuntimeProxy(
 
 /**
  * True when independent single-hop HTTP/SOCKS5 nodes should route through
- * `sing-box.exe` in this runtime (enabled by default in CLI/desktop runtime
- * whenever `sing-box` is installed).
+ * embedded `mihomo` in this runtime (enabled by default in CLI/desktop runtime
+ * whenever `mihomo` is installed).
  */
-export function shouldRouteNodesViaSingBox(proxy?: ProxySpec | null): boolean {
-  if (process.env.NODE_ENV === "test" && process.env.ALIASMODE_ENABLE_SINGBOX_IN_TESTS !== "1") return false;
+export function shouldRouteNodesViaMihomo(proxy?: ProxySpec | null): boolean {
+  if (
+    process.env.NODE_ENV === "test"
+    && process.env.ALIASMODE_ENABLE_MIHOMO_IN_TESTS !== "1"
+    && process.env.ALIASMODE_ENABLE_SINGBOX_IN_TESTS !== "1"
+  ) {
+    return false;
+  }
   if (!configuredSettingsPath || !configuredStateRoot || !existsSync(configuredStateRoot)) return false;
   if (proxy?.mode === "local-clash") return false;
   const settings = readLocalNetworkSettings();
-  if (!settings.routeNodesViaSingBox) return false;
-  return resolveSingBoxBinary() !== null;
+  if (!settings.routeNodesViaMihomo) return false;
+  return resolveMihomoBinary() !== null;
 }
 
 export interface DetectedLocalProxy {
@@ -231,6 +274,8 @@ export interface ClashTunRulesOptions {
   browserRoot?: string;
   runtimesRoot?: string;
   platform?: NodeJS.Platform;
+  /** Include active host external Mihomo binary rule when outside managed browserRoot (default true on matching platform). */
+  includeHostExternalBinary?: boolean;
 }
 
 /**
@@ -250,31 +295,37 @@ export function buildClashTunRuleList(
     platform === "win32" && process.platform !== "win32"
       ? `${root.replace(/[\\/]+$/, "")}\\${leaf}`
       : join(resolve(root), leaf);
-  const browserRoot = options.browserRoot
+  const browserRoot = (options.browserRoot
     ?? (configuredStateRoot && resolve(stateRoot) === configuredStateRoot
-      ? defaultSingBoxRuntimeRoot()
-      : joinTargetPath(stateRoot, "browser"));
-  const runtimesRoot = options.runtimesRoot ?? joinTargetPath(stateRoot, "runtimes");
-  if (platform === "win32") {
-    const singBoxRegex = `^${escapeWindowsRegexPath(browserRoot)}\\\\.*\\\\sing-box\\.exe$`;
-    const chromeRegex = `^${escapeWindowsRegexPath(runtimesRoot)}\\\\.*\\\\chrome\\.exe$`;
-    const firefoxRegex = `^${escapeWindowsRegexPath(runtimesRoot)}\\\\.*\\\\firefox\\.exe$`;
-    return [
-      `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${singBoxRegex})),DIRECT`,
-      `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${chromeRegex})),DIRECT`,
-      `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${firefoxRegex})),DIRECT`,
-    ];
+      ? defaultMihomoRuntimeRoot()
+      : joinTargetPath(stateRoot, "browser"))).replace(/[\\/]+$/, "");
+  const runtimesRoot = (options.runtimesRoot ?? joinTargetPath(stateRoot, "runtimes")).replace(/[\\/]+$/, "");
+  const rules = platform === "win32"
+    ? [
+        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeWindowsRegexPath(browserRoot)}\\\\.*\\\\mihomo\\.exe$)),DIRECT`,
+        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeWindowsRegexPath(runtimesRoot)}\\\\.*\\\\chrome\\.exe$)),DIRECT`,
+        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeWindowsRegexPath(runtimesRoot)}\\\\.*\\\\firefox\\.exe$)),DIRECT`,
+      ]
+    : [
+        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(browserRoot)}/.*/mihomo$)),DIRECT`,
+        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/chrome$)),DIRECT`,
+        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/Chromium$)),DIRECT`,
+        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/firefox$)),DIRECT`,
+      ];
+  // When an active external Mihomo binary is resolved on the current host (outside managed browserRoot),
+  // add a matching TUN bypass rule for it without nested parentheses (P2-1 / P1-5 fix).
+  if (platform === process.platform && options.includeHostExternalBinary !== false) {
+    const active = resolveMihomoBinary(browserRoot);
+    const resolvedBrowserPrefix = resolve(browserRoot).replace(/[\\/]+$/, "") + (platform === "win32" ? "\\" : "/");
+    if (active && active.source !== "managed" && !resolve(active.path).startsWith(resolvedBrowserPrefix)) {
+      const escaped = platform === "win32"
+        ? `^${escapeWindowsRegexPath(active.path)}$`
+        : `^${escapeRegexPath(active.path)}$`;
+      const externalRule = `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${escaped})),DIRECT`;
+      if (!rules.includes(externalRule)) rules.unshift(externalRule);
+    }
   }
-  const singBoxRegex = `^${escapeRegexPath(browserRoot)}/.*/sing-box$`;
-  const chromeRegex = `^${escapeRegexPath(runtimesRoot)}/.*/chrome$`;
-  const chromiumRegex = `^${escapeRegexPath(runtimesRoot)}/.*/Chromium$`;
-  const firefoxRegex = `^${escapeRegexPath(runtimesRoot)}/.*/firefox$`;
-  return [
-    `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${singBoxRegex})),DIRECT`,
-    `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${chromeRegex})),DIRECT`,
-    `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${chromiumRegex})),DIRECT`,
-    `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${firefoxRegex})),DIRECT`,
-  ];
+  return rules;
 }
 
 /** Ready-to-paste Clash / Mihomo YAML TUN rules matching this installation's real paths. */
@@ -292,7 +343,7 @@ export function buildClashTunRules(
   if (platform === "win32") {
     lines.push(
       "# Fallback if your client only supports PROCESS-NAME (still scoped to TUN):",
-      "# - AND,((IN-TYPE,TUN),(PROCESS-NAME,sing-box.exe)),DIRECT",
+      "# - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo.exe)),DIRECT",
     );
   }
   return lines.join("\n");

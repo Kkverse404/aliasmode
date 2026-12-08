@@ -584,3 +584,56 @@ test("MCP host re-checks protected Maitian profile busy state on attach and befo
   await client.close();
   await host.close();
 });
+
+test("all MCP tool schemas avoid empty enum strings for strict LLM clients", async () => {
+  const runtime = new FakeRuntime();
+  const playwright = new FakePlaywright();
+  const host = await createAliasModeMcp({ discovered: { client: runtime }, playwright });
+  const client = new Client({ name: "schema-test", version: "1.0.0" }, { capabilities: {} });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([host.server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const { tools } = await client.listTools();
+  expect(tools.length).toBeGreaterThan(0);
+
+  const violations: string[] = [];
+  const walk = (node: unknown, path: string) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      node.forEach((item, index) => walk(item, `${path}[${index}]`));
+      return;
+    }
+    const record = node as Record<string, unknown>;
+    if ("enum" in record) {
+      if (!Array.isArray(record.enum) || record.enum.length === 0) {
+        violations.push(`${path}.enum must be a non-empty array`);
+      } else {
+        record.enum.forEach((value, index) => {
+          if (typeof value === "string" && value.length === 0) {
+            violations.push(`${path}.enum[${index}] cannot be an empty string`);
+          }
+        });
+      }
+    }
+    for (const [key, value] of Object.entries(record)) {
+      if (key !== "enum") walk(value, `${path}.${key}`);
+    }
+  };
+
+  for (const tool of tools) {
+    walk(tool.inputSchema, `${tool.name}.inputSchema`);
+  }
+  expect(violations).toEqual([]);
+
+  const poolList = tools.find((tool) => tool.name === "aliasmode_proxy_pool_list");
+  expect((poolList?.inputSchema as any)?.properties?.status?.enum).toEqual([
+    "working",
+    "unstable",
+    "failed",
+    "unavailable",
+    "unchecked",
+  ]);
+
+  await client.close();
+  await host.close();
+});

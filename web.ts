@@ -39,6 +39,7 @@ import { BUILTIN_PLUGIN_DEFINITIONS, type MaitianOpsRuntime } from "./app-plugin
 import { MAITIAN_PLUGIN_ID } from "./app-plugins/maitian/types.ts";
 
 import { exitTimezoneForEdit, handleUserApi, profileWithEdits, type ProfileRoster } from "./adspower-users.ts";
+import { flattenProxyChain } from "./mihomo-config.ts";
 import { proxyDisplaySummary, proxyUrl } from "./proxy.ts";
 import { CloudProfileEditor } from "./cloud-profile-editor.ts";
 import {
@@ -90,6 +91,38 @@ export interface DashboardServerOptions {
 type AgentSocketData = {
   session: AgentControlSession;
 };
+
+function isAllowedLoopbackHostHeader(hostHeader: string | null): boolean {
+  if (!hostHeader) return true;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    if (end < 0) return false;
+    const ip = trimmed.slice(1, end);
+    const rest = trimmed.slice(end + 1);
+    if (rest && !/^:\d+$/.test(rest)) return false;
+    return ip === "::1" || ip === "0:0:0:0:0:0:0:1";
+  }
+  const colonIdx = trimmed.indexOf(":");
+  const host = colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+  const rest = colonIdx >= 0 ? trimmed.slice(colonIdx) : "";
+  if (rest && !/^:\d+$/.test(rest)) return false;
+  return host === "localhost" || host === "127.0.0.1";
+}
+
+/** Reject cross-site / cross-origin browser requests targeting local loopback automation APIs (P1-6 fix). */
+function rejectCrossSiteBrowserRequest(req: Request): Response | null {
+  const origin = req.headers.get("origin");
+  if (origin !== null && origin !== new URL(req.url).origin) {
+    return Response.json({ ok: false, error: "cross-origin requests are forbidden" }, { status: 403 });
+  }
+  const fetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    return Response.json({ ok: false, error: "cross-site requests are forbidden" }, { status: 403 });
+  }
+  return null;
+}
 
 function escapeHtml(s: unknown): string {
   return String(s ?? "").replace(/[&<>"]/g, (c) => (({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }) as Record<string, string>)[c]!);
@@ -199,10 +232,18 @@ async function handleAutomationRequest(
         createGroup: async (name) => {
           if (!(await listGroups()).includes(name)) await opts.cloudConnection!.client.createFolder(name);
         },
-        createProfile: (profile) => cloudBrowser.create(profile),
+        createProfile: (profile) => {
+          if (profile.proxy && flattenProxyChain(profile.proxy).some((hop) => hop.mode === "local-clash")) {
+            throw new Error("Local Clash proxy is only available in Local mode");
+          }
+          return cloudBrowser.create(profile);
+        },
         // Same paths as the Edit dialog: a profile open on this device is edited
         // live and its session sync carries the change; a closed one is saved to Cloud.
         updateProfile: async (id, edits) => {
+          if ("proxy" in edits && edits.proxy && flattenProxyChain(edits.proxy).some((hop) => hop.mode === "local-clash")) {
+            throw new Error("Local Clash proxy is only available in Local mode");
+          }
           if (cloudBrowser.canEditLive?.(id) === true) {
             const live = store.getProfile(id);
             if (!live) throw new Error(`no such profile: ${id}`);
@@ -250,6 +291,11 @@ export function serveAutomationApi(opts: Omit<DashboardServerOptions, "hostname"
       hostname,
       idleTimeout: 240,
       fetch: async (req, server) => {
+        if (!isAllowedLoopbackHostHeader(req.headers.get("host"))) {
+          return Response.json({ ok: false, error: "invalid Host header for loopback server" }, { status: 403 });
+        }
+        const crossSite = rejectCrossSiteBrowserRequest(req);
+        if (crossSite) return crossSite;
         const health = automationHealthResponse(req, server.requestIP(req)?.address, opts.remote);
         if (health) return health;
         return dispatchWithLifecycleAdmission(req, admission, async () => {
@@ -315,6 +361,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
     launcher,
     store,
     admission,
+    paths: opts.paths,
+    appConfig: opts.appConfig,
     remote: opts.remote,
     cloudBrowser: opts.cloudBrowser,
     cloudConnection: opts.cloudConnection,
@@ -415,6 +463,11 @@ export function serveDashboard(opts: DashboardServerOptions) {
       },
     },
     fetch: async (req, server) => {
+      // DNS-rebinding defense: when bound to loopback, reject Host headers for external domains.
+      const loopbackBound = isLoopbackAddress(hostname) || hostname.toLowerCase() === "localhost";
+      if (loopbackBound && !isAllowedLoopbackHostHeader(req.headers.get("host"))) {
+        return Response.json({ ok: false, error: "invalid Host header for loopback server" }, { status: 403 });
+      }
       const reqUrl = new URL(req.url);
       if ((reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
         || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/")
@@ -477,6 +530,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
         // Per-profile identity "card" (AdsPower-style landing page). Opened as a tab and
         // pointed to by the bookmark, so an operator can always see which account a window is.
         if (reqUrl.pathname === "/card") return renderProfileCard(store, reqUrl.searchParams.get("id") ?? "");
+        const crossSite = rejectCrossSiteBrowserRequest(req);
+        if (crossSite) return crossSite;
         return handleAutomationRequest(req, opts, lifecycle);
       });
     },

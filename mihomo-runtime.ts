@@ -1,0 +1,1709 @@
+/**
+ * Managed Mihomo (Clash Meta) sidecar runtime and isolated loopback relay lifecycle.
+ *
+ * GPL-3.0 Isolation:
+ *   Mihomo is GPL-3.0 third-party software and is NEVER committed or bundled into
+ *   Apache-2.0 AliasMode installers. AliasMode locates an existing verified binary or
+ *   downloads a pinned MetaCubeX/mihomo release asset on demand, verifies BOTH the
+ *   archive SHA-256 and unpacked executable SHA-256, and re-hashes the managed binary
+ *   before every spawn.
+ *
+ * Concurrency & Leak Safety:
+ *   - Each active relay runs in its own 0700 ephemeral directory under
+ *     `<tmpdir>/aliasmode-mihomo-runs/run-<pid>-<hex>` with an `owner.pid` marker and
+ *     `store-selected: false` / `store-fake-ip: false` (zero `cache.db` contention).
+ *   - `sweepStaleMihomoRuns()` ONLY scans `aliasmode-mihomo-runs/run-<pid>-*` and ONLY
+ *     removes directories whose owner PID is confirmed dead (`ESRCH`), never touching
+ *     live sibling processes or unrelated temp directories.
+ *   - Plaintext `config.json` (0600) is unlinked immediately after Mihomo finishes booting
+ *     and passes readiness verification.
+ *   - Stdout/stderr are line-buffered and scrubbed with `collectProxySecrets` + regex
+ *     redaction before forwarding to logs.
+ */
+
+import net from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { tmpdir } from "node:os";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { renameWhenUnlocked, sha256File, windowsSystemTool } from "./browser-install.ts";
+import { buildMihomoConfig, flattenProxyChain } from "./mihomo-config.ts";
+import {
+  decodeBase64Flexible,
+  isForbiddenRemoteServerHost,
+  isLoopbackServerHost,
+  isPrivateOrReservedHost,
+  isTunFakeIp,
+} from "./mihomo-uri.ts";
+import { extractZipTo } from "./unzip.ts";
+import type { ProxyRelay, RelayOptions } from "./proxy-relay.ts";
+import type { ProxySpec } from "./types.ts";
+
+const execFileAsync = promisify(execFile);
+
+export const MIHOMO_VERSION = "v1.19.34";
+const RELEASE_BASE = `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}`;
+const MAX_GUNZIP_BYTES = 128 * 1024 * 1024;
+const RUNS_SUBDIR_NAME = "aliasmode-mihomo-runs";
+const RUN_DIR_RE = /^run-(\d+)-[a-f0-9]+$/i;
+const MAX_PORT_BIND_RETRIES = 3;
+
+export interface MihomoBuildSpec {
+  version: string;
+  dir: string;
+  archiveKind: "gz" | "zip";
+  url: string;
+  archiveSha256: string;
+  size: number;
+  executable: string;
+  executableSha256: string;
+  executableSize: number;
+}
+
+export const MIHOMO_BUILD_SPECS: Record<string, MihomoBuildSpec> = {
+  "win32-x64": {
+    version: MIHOMO_VERSION,
+    dir: `mihomo-${MIHOMO_VERSION}`,
+    archiveKind: "zip",
+    url: `${RELEASE_BASE}/mihomo-windows-amd64-compatible-${MIHOMO_VERSION}.zip`,
+    archiveSha256: "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79",
+    size: 22_417_383,
+    executable: "mihomo.exe",
+    executableSha256: "5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147",
+    executableSize: 61_192_704,
+  },
+  "darwin-arm64": {
+    version: MIHOMO_VERSION,
+    dir: `mihomo-${MIHOMO_VERSION}`,
+    archiveKind: "gz",
+    url: `${RELEASE_BASE}/mihomo-darwin-arm64-${MIHOMO_VERSION}.gz`,
+    archiveSha256: "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c",
+    size: 20_649_699,
+    executable: "mihomo",
+    executableSha256: "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    executableSize: 56_698_738,
+  },
+  "darwin-x64": {
+    version: MIHOMO_VERSION,
+    dir: `mihomo-${MIHOMO_VERSION}`,
+    archiveKind: "gz",
+    url: `${RELEASE_BASE}/mihomo-darwin-amd64-compatible-${MIHOMO_VERSION}.gz`,
+    archiveSha256: "703bceaa494732fa456f47e6ac2f06bf0bc5593d4c927d5f61e10f1a31039c37",
+    size: 22_213_898,
+    executable: "mihomo",
+    executableSha256: "3be524b2d34da2caaaac35dec0de3aa8c793add9994a4140dbac048543f7202d",
+    executableSize: 60_839_648,
+  },
+  "linux-x64": {
+    version: MIHOMO_VERSION,
+    dir: `mihomo-${MIHOMO_VERSION}`,
+    archiveKind: "gz",
+    url: `${RELEASE_BASE}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz`,
+    archiveSha256: "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06",
+    size: 22_766_457,
+    executable: "mihomo",
+    executableSha256: "5b6644c487e5dffae86b0e0e9bb5cec445579a3a9d03977c09576fee2aeefc01",
+    executableSize: 61_948_030,
+  },
+};
+
+export function mihomoBuildSpec(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): MihomoBuildSpec | null {
+  return MIHOMO_BUILD_SPECS[`${platform}-${arch}`] ?? null;
+}
+
+let configuredRuntimeRoot: string | null = null;
+
+/** Configure the directory where downloaded Mihomo binaries live (usually `paths.browser`). */
+export function setMihomoRuntimeRoot(root: string): void {
+  configuredRuntimeRoot = resolve(root);
+}
+
+export function defaultMihomoRuntimeRoot(): string {
+  if (configuredRuntimeRoot) return configuredRuntimeRoot;
+  const stateRoot = process.env.ALIASMODE_STATE_ROOT;
+  return stateRoot ? resolve(stateRoot, "browser") : resolve("browser");
+}
+
+export interface MihomoKernelStatus {
+  installed: boolean;
+  version: string;
+  path: string | null;
+  source: "env" | "managed" | "path" | null;
+  supported: boolean;
+  installing: boolean;
+  verified: boolean;
+}
+
+const KNOWN_MACOS_MIHOMO_PATHS = [
+  "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo",
+  "/Applications/Mihomo Party.app/Contents/Resources/sidecar/mihomo",
+];
+
+function findInPath(name: string): string | null {
+  try {
+    return Bun.which(name) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
+  const st = statSync(candidate, { throwIfNoEntry: false });
+  if (!st || !st.isFile()) return false;
+  if (platform === "win32" || process.platform === "win32") return true;
+  return (st.mode & 0o111) !== 0;
+}
+
+export function resolveMihomoBinary(
+  runtimeRoot = defaultMihomoRuntimeRoot(),
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): { path: string; source: "env" | "managed" | "path" } | null {
+  const envPath = env.ALIASMODE_MIHOMO_PATH?.trim();
+  if (envPath) {
+    const resolvedEnv = resolve(envPath);
+    if (isExecutableFile(resolvedEnv, platform)) return { path: resolvedEnv, source: "env" };
+  }
+
+  const spec = mihomoBuildSpec(platform, arch);
+  if (spec) {
+    const managed = join(resolve(runtimeRoot), spec.dir, spec.executable);
+    if (isExecutableFile(managed, platform)) return { path: managed, source: "managed" };
+  }
+
+  if (env.ALIASMODE_MIHOMO_NO_SYSTEM !== "1") {
+    const onPath = findInPath(platform === "win32" ? "mihomo.exe" : "mihomo");
+    if (onPath && isExecutableFile(onPath, platform)) return { path: onPath, source: "path" };
+    if (platform === "darwin") {
+      for (const candidate of KNOWN_MACOS_MIHOMO_PATHS) {
+        if (isExecutableFile(candidate, platform)) return { path: candidate, source: "path" };
+      }
+    }
+  }
+  return null;
+}
+
+const installingByRoot = new Map<string, Promise<string>>();
+const verifiedManagedHashes = new Map<string, { sha256: string; size: number; mtimeMs: number }>();
+const externalBinaryChecks = new Map<string, { mtimeMs: number; size: number; version: string }>();
+
+/**
+ * Always hash the managed Mihomo executable and compare against the pinned SHA-256.
+ * Never skips hashing based on (mtimeMs, size) alone (P1-2 fix).
+ */
+export async function verifyManagedMihomoBinary(
+  executablePath: string,
+  spec: MihomoBuildSpec,
+  hashFile: (path: string) => Promise<string> = sha256File,
+): Promise<boolean> {
+  const st = statSync(executablePath, { throwIfNoEntry: false });
+  if (!st || !st.isFile() || st.size !== spec.executableSize) {
+    verifiedManagedHashes.delete(executablePath);
+    return false;
+  }
+  const actual = await hashFile(executablePath);
+  if (actual !== spec.executableSha256) {
+    verifiedManagedHashes.delete(executablePath);
+    return false;
+  }
+  verifiedManagedHashes.set(executablePath, { sha256: actual, size: st.size, mtimeMs: st.mtimeMs });
+  return true;
+}
+
+const MIHOMO_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "SYSTEMROOT",
+  "WINDIR",
+  "TZ",
+  "LANG",
+]);
+
+/** Build a strict minimal environment allowlist for Mihomo subprocesses (blocks CLASH_*, SAFE_PATHS, SKIP_SAFE_PATH_CHECK, DISABLE_SYSTEM_CA, HTTP_PROXY, etc.; R13 P1-4 fix). */
+export function buildMihomoSubprocessEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (typeof v !== "string") continue;
+    const upper = k.toUpperCase();
+    if (MIHOMO_ENV_ALLOWLIST.has(upper) || upper.startsWith("LC_")) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/** Verify an external (`env`/`path`) binary is actually Mihomo / Clash Meta before spawning. */
+export async function verifyExternalMihomoBinary(
+  executablePath: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<{ version: string }> {
+  if (!isExecutableFile(executablePath, platform)) {
+    throw new Error("Configured Mihomo binary is missing or not executable");
+  }
+  const st = statSync(executablePath);
+  const cached = externalBinaryChecks.get(executablePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return { version: cached.version };
+  }
+  const { stdout, stderr } = await execFileAsync(executablePath, ["-v"], {
+    timeout: 2_500,
+    env: buildMihomoSubprocessEnv(),
+  }).catch(() => {
+    throw new Error("Configured Mihomo binary failed version probe (-v)");
+  });
+  const banner = `${stdout}\n${stderr}`;
+  if (!/mihomo|clash\.?meta/i.test(banner)) {
+    throw new Error("Configured binary does not appear to be Mihomo / Clash Meta");
+  }
+  const versionMatch = banner.match(/\b(v\d+\.\d+\.\d+(?:-[\w.]+)?)\b/i);
+  const version = versionMatch?.[1] ?? "external";
+  externalBinaryChecks.set(executablePath, { mtimeMs: st.mtimeMs, size: st.size, version });
+  return { version };
+}
+
+function sha256FileSync(filePath: string): string {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+export function mihomoKernelStatus(
+  runtimeRoot = defaultMihomoRuntimeRoot(),
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  options: { redactPath?: boolean; specOverride?: MihomoBuildSpec } = {},
+): MihomoKernelStatus {
+  const spec = options.specOverride ?? mihomoBuildSpec(platform, arch);
+  const found = options.specOverride
+    ? (() => {
+        const managed = join(resolve(runtimeRoot), options.specOverride.dir, options.specOverride.executable);
+        return isExecutableFile(managed, platform) ? { path: managed, source: "managed" as const } : null;
+      })()
+    : resolveMihomoBinary(runtimeRoot, env, platform, arch);
+  let verified = false;
+  let version = spec?.version ?? MIHOMO_VERSION;
+  if (found?.source === "managed" && spec) {
+    // Fast size gate + synchronous SHA-256 verification on cold start, cached by (size, mtimeMs) (P1-4 fix).
+    const st = statSync(found.path, { throwIfNoEntry: false });
+    if (st && st.isFile() && st.size === spec.executableSize) {
+      const cached = verifiedManagedHashes.get(found.path);
+      if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && cached.sha256 === spec.executableSha256) {
+        verified = true;
+      } else {
+        try {
+          const actual = sha256FileSync(found.path);
+          if (actual === spec.executableSha256) {
+            verifiedManagedHashes.set(found.path, { sha256: actual, size: st.size, mtimeMs: st.mtimeMs });
+            verified = true;
+          } else {
+            verifiedManagedHashes.delete(found.path);
+            verified = false;
+          }
+        } catch {
+          verifiedManagedHashes.delete(found.path);
+          verified = false;
+        }
+      }
+    } else {
+      verifiedManagedHashes.delete(found.path);
+      verified = false;
+    }
+  } else if (found) {
+    verified = false;
+    const st = statSync(found.path, { throwIfNoEntry: false });
+    const cached = externalBinaryChecks.get(found.path);
+    version = st && cached && st.size === cached.size && st.mtimeMs === cached.mtimeMs
+      ? cached.version
+      : "external";
+  }
+  return {
+    installed: !!found,
+    version,
+    path: options.redactPath ? null : (found?.path ?? null),
+    source: found?.source ?? null,
+    supported: !!spec,
+    installing: installingByRoot.has(resolve(runtimeRoot)),
+    verified,
+  };
+}
+
+export interface EnsureMihomoDeps {
+  download?: (url: string, output: string) => Promise<void>;
+  extract?: (archive: string, directory: string, spec: MihomoBuildSpec) => Promise<void>;
+  hashFile?: (path: string) => Promise<string>;
+  /** When true, ignore external PATH/app binaries and ensure the SHA-256 verified managed binary is installed (P2-1 fix). */
+  forceManaged?: boolean;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
+}
+
+const INSTALL_LOCK_EMPTY_GRACE_MS = 5_000;
+
+function releaseOwnedInstallLock(lockPath: string): void {
+  try {
+    if (readFileSync(lockPath, "utf8").trim() === String(process.pid)) {
+      unlinkSync(lockPath);
+    }
+  } catch {}
+}
+
+async function acquireInstallLock(lockPath: string, timeoutMs = 30_000): Promise<() => void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const tmpLock = `${lockPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      // Populate PID before atomically linking into lockPath so peers never observe a 0-byte lock file (P1-4 fix).
+      writeFileSync(tmpLock, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
+      try {
+        linkSync(tmpLock, lockPath);
+        try { unlinkSync(tmpLock); } catch {}
+        return () => releaseOwnedInstallLock(lockPath);
+      } catch (linkErr) {
+        try { unlinkSync(tmpLock); } catch {}
+        const linkCode = (linkErr as NodeJS.ErrnoException | null)?.code;
+        if (linkCode === "EXDEV" || linkCode === "EPERM" || linkCode === "ENOTSUP" || linkCode === "ENOSYS") {
+          const fd = openSync(lockPath, "wx", 0o600);
+          try {
+            writeFileSync(fd, `${process.pid}\n`, "utf8");
+          } finally {
+            closeSync(fd);
+          }
+          return () => releaseOwnedInstallLock(lockPath);
+        }
+        throw linkErr;
+      }
+    } catch (error) {
+      try { unlinkSync(tmpLock); } catch {}
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "EEXIST") throw error;
+      // Recover stale lock only when owner PID is confirmed dead, or an unparseable/empty lock exceeds the grace period.
+      // Serialize stale recovery via a short-lived `.recover` lock and re-verify inode/mtime before atomic renameSync
+      // so concurrent peers can never steal a freshly acquired live lock (R8 P2-5 fix).
+      const recoverLock = `${lockPath}.recover`;
+      let recoverFd: number | null = null;
+      try {
+        try {
+          recoverFd = openSync(recoverLock, "wx", 0o600);
+        } catch (recErr) {
+          const recCode = (recErr as NodeJS.ErrnoException | null)?.code;
+          if (recCode === "EEXIST") {
+            const rst = statSync(recoverLock, { throwIfNoEntry: false });
+            if (rst && Date.now() - rst.mtimeMs >= 5_000) {
+              const rst2 = statSync(recoverLock, { throwIfNoEntry: false });
+              if (rst2 && rst2.ino === rst.ino && rst2.mtimeMs === rst.mtimeMs) {
+                const staleRecover = `${recoverLock}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+                try {
+                  renameSync(recoverLock, staleRecover);
+                  rmSync(staleRecover, { force: true });
+                } catch {}
+              }
+            }
+          }
+          await Bun.sleep(100);
+          continue;
+        }
+        const st1 = statSync(lockPath, { throwIfNoEntry: false });
+        if (!st1) continue;
+        const raw = readFileSync(lockPath, "utf8").trim();
+        const ownerPid = Number.parseInt(raw, 10);
+        const isStale = (Number.isInteger(ownerPid) && ownerPid > 0)
+          ? !isProcessAlive(ownerPid)
+          : Date.now() - st1.mtimeMs >= INSTALL_LOCK_EMPTY_GRACE_MS;
+        if (isStale) {
+          const st2 = statSync(lockPath, { throwIfNoEntry: false });
+          if (st2 && st2.ino === st1.ino && st2.mtimeMs === st1.mtimeMs) {
+            const staleTmp = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+            try {
+              renameSync(lockPath, staleTmp);
+              rmSync(staleTmp, { force: true });
+            } catch {}
+            continue;
+          }
+        }
+      } catch {} finally {
+        if (recoverFd !== null) {
+          try { closeSync(recoverFd); } catch {}
+          try { rmSync(recoverLock, { force: true }); } catch {}
+        }
+      }
+      await Bun.sleep(100);
+    }
+  }
+  throw new Error("Timed out waiting for concurrent Mihomo installation lock");
+}
+
+async function curlDownload(url: string, output: string, platform: NodeJS.Platform): Promise<void> {
+  const child = Bun.spawn([
+    platform === "win32" ? windowsSystemTool("curl.exe") : "curl",
+    "--fail", "--location", "--silent", "--show-error",
+    "--continue-at", "-", "--connect-timeout", "30",
+    "--output", output, url,
+  ], { stdout: "ignore", stderr: "pipe" });
+  const code = await child.exited;
+  if (code === 33) rmSync(output, { force: true });
+  if (code !== 0) {
+    const stderr = await new Response(child.stderr).text().catch(() => "");
+    throw new Error(`Mihomo download failed (curl ${code})${stderr ? `: ${stderr.trim()}` : ""}`);
+  }
+}
+
+function findExtractedExecutable(root: string, expectedName: string, depth = 0): string | null {
+  if (depth > 3) return null;
+  const direct = join(root, expectedName);
+  if (existsSync(direct) && statSync(direct).isFile()) return direct;
+  const entries = readdirSync(root, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = join(root, entry.name);
+    if (entry.isFile()) {
+      const lower = entry.name.toLowerCase();
+      if (expectedName.endsWith(".exe") ? lower.endsWith(".exe") && lower.includes("mihomo") : lower.startsWith("mihomo")) {
+        return full;
+      }
+    } else if (entry.isDirectory()) {
+      const nested = findExtractedExecutable(full, expectedName, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+async function defaultExtractMihomoArchive(
+  archive: string,
+  directory: string,
+  spec: MihomoBuildSpec,
+): Promise<void> {
+  mkdirSync(directory, { recursive: true });
+  if (spec.archiveKind === "gz") {
+    const compressed = readFileSync(archive);
+    const decompressed = gunzipSync(compressed, { maxOutputLength: MAX_GUNZIP_BYTES });
+    const outPath = join(directory, spec.executable);
+    writeFileSync(outPath, decompressed, { mode: 0o755 });
+    return;
+  }
+  await extractZipTo(readFileSync(archive), directory);
+  const found = findExtractedExecutable(directory, spec.executable);
+  if (!found) {
+    throw new Error("Mihomo zip archive did not contain an executable");
+  }
+  const extractedSize = statSync(found, { throwIfNoEntry: false })?.size ?? 0;
+  if (extractedSize > MAX_GUNZIP_BYTES) {
+    throw new Error("Mihomo extracted executable exceeds maximum safe size");
+  }
+  const dest = join(directory, spec.executable);
+  if (resolve(found) !== resolve(dest)) {
+    await renameWhenUnlocked(found, dest);
+  }
+}
+
+/** Ensure a verified Mihomo executable exists locally, downloading on demand if absent. */
+export async function ensureMihomoBinary(
+  runtimeRoot = defaultMihomoRuntimeRoot(),
+  deps: EnsureMihomoDeps = {},
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const hashFile = deps.hashFile ?? sha256File;
+  const spec = mihomoBuildSpec(platform, arch);
+  const existing = resolveMihomoBinary(
+    runtimeRoot,
+    deps.forceManaged ? { ...env, ALIASMODE_MIHOMO_NO_SYSTEM: "1", ALIASMODE_MIHOMO_PATH: "" } : env,
+    platform,
+    arch,
+  );
+  if (existing) {
+    if (existing.source === "managed" && spec) {
+      const valid = await verifyManagedMihomoBinary(existing.path, spec, hashFile);
+      if (valid) return existing.path;
+      // Do NOT unlink corrupted binary outside the install lock — handle recovery atomically inside acquireInstallLock (P1-4 fix).
+    } else if (!deps.forceManaged) {
+      await verifyExternalMihomoBinary(existing.path, platform);
+      return existing.path;
+    }
+  }
+
+  if (!spec) {
+    throw new Error(`Mihomo auto-download is unsupported on ${platform} ${arch}; set ALIASMODE_MIHOMO_PATH`);
+  }
+
+  const key = resolve(runtimeRoot);
+  const inflight = installingByRoot.get(key);
+  if (inflight) return inflight;
+
+  const promise = (async () => {
+    mkdirSync(key, { recursive: true });
+    const releaseLock = await acquireInstallLock(join(key, `.${spec.dir}.install.lock`));
+    const targetDir = join(key, spec.dir);
+    const executablePath = join(targetDir, spec.executable);
+    const uniqueTag = `${process.pid}-${randomBytes(4).toString("hex")}`;
+    const partial = join(key, `.${spec.dir}.${spec.archiveSha256.slice(0, 12)}.${uniqueTag}.part`);
+    const stageDir = join(key, `.${spec.dir}-stage-${uniqueTag}`);
+    const archivePath = join(stageDir, spec.archiveKind === "gz" ? "mihomo.gz" : "mihomo.zip");
+    const extractedDir = join(stageDir, "extracted");
+
+    try {
+      if (existsSync(executablePath)) {
+        if (await verifyManagedMihomoBinary(executablePath, spec, hashFile)) {
+          return executablePath;
+        }
+        rmSync(executablePath, { force: true });
+      }
+
+      await (deps.download ?? ((url, out) => curlDownload(url, out, platform)))(spec.url, partial);
+      const actualArchiveHash = await hashFile(partial);
+      if (actualArchiveHash !== spec.archiveSha256) {
+        rmSync(partial, { force: true });
+        throw new Error(`Mihomo archive SHA-256 mismatch (expected ${spec.archiveSha256}, got ${actualArchiveHash})`);
+      }
+
+      mkdirSync(extractedDir, { recursive: true });
+      await renameWhenUnlocked(partial, archivePath);
+      await (deps.extract ?? defaultExtractMihomoArchive)(archivePath, extractedDir, spec);
+
+      const stagedExe = join(extractedDir, spec.executable);
+      if (!existsSync(stagedExe)) {
+        throw new Error("Mihomo archive did not contain the expected executable");
+      }
+      if (platform !== "win32") {
+        chmodSync(stagedExe, 0o755);
+      }
+
+      if (!deps.extract) {
+        const exeHash = await hashFile(stagedExe);
+        if (exeHash !== spec.executableSha256) {
+          throw new Error(`Mihomo executable SHA-256 mismatch (expected ${spec.executableSha256}, got ${exeHash})`);
+        }
+      }
+
+      mkdirSync(targetDir, { recursive: true });
+      rmSync(executablePath, { force: true });
+      await renameWhenUnlocked(stagedExe, executablePath);
+      if (!deps.extract) {
+        const st = statSync(executablePath, { throwIfNoEntry: false });
+        if (st) verifiedManagedHashes.set(executablePath, { sha256: spec.executableSha256, size: st.size, mtimeMs: st.mtimeMs });
+      }
+      return executablePath;
+    } finally {
+      rmSync(partial, { force: true });
+      rmSync(stageDir, { recursive: true, force: true });
+      releaseLock();
+    }
+  })().finally(() => {
+    installingByRoot.delete(key);
+  });
+
+  installingByRoot.set(key, promise);
+  return promise;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform host TUN & physical interface detection (macOS / Linux / Windows)
+// ---------------------------------------------------------------------------
+
+export interface HostTunDetection {
+  tunActive: boolean;
+  physicalInterface?: string;
+}
+
+const TUN_CACHE_TTL_MS = 15_000;
+let cachedHostTun: { value: HostTunDetection; expiresAt: number } | null = null;
+let inflightHostTun: Promise<HostTunDetection> | null = null;
+
+export function invalidateHostTunCache(): void {
+  cachedHostTun = null;
+}
+
+function isVirtualTunInterface(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return /^(utun|tun|tap|wg|tailscale|clash|mihomo|sing|meta|wintun|ppp|ipsec)/i.test(lower);
+}
+
+/** Interfaces that must never be selected as a physical egress NIC (TUNs + loopback + container/bridge/VM vNICs; P2-6 fix). */
+function isNonPhysicalInterface(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return isVirtualTunInterface(lower)
+    || /^(lo\d*|docker\d*|br-|bridge\d*|vmnet\d*|virbr\d*|veth|podman|cni\d*|flannel|kube-|link#)/i.test(lower);
+}
+
+async function detectMacOsPhysicalInterface(): Promise<HostTunDetection> {
+  try {
+    // Check both a public IP route (catches Clash Verge / Mihomo auto-route split-TUN 0.0.0.0/1 + 128.0.0.0/1)
+    // and the default route (provides the underlying physical egress NIC such as en0) (P1-5 fix).
+    const [publicRouteRes, defaultRouteRes] = await Promise.all([
+      execFileAsync("/sbin/route", ["-n", "get", "1.1.1.1"], { timeout: 1_500 }).catch(() => ({ stdout: "" })),
+      execFileAsync("/sbin/route", ["-n", "get", "default"], { timeout: 1_500 }).catch(() => ({ stdout: "" })),
+    ]);
+    const publicIface = publicRouteRes.stdout.match(/interface:\s+(\S+)/)?.[1]?.trim() ?? "";
+    const defaultIface = defaultRouteRes.stdout.match(/interface:\s+(\S+)/)?.[1]?.trim() ?? "";
+    const tunActive = isVirtualTunInterface(publicIface) || isVirtualTunInterface(defaultIface);
+    if (defaultIface && !isNonPhysicalInterface(defaultIface)) {
+      return { tunActive, physicalInterface: defaultIface };
+    }
+    if (!tunActive && publicIface && !isNonPhysicalInterface(publicIface)) {
+      return { tunActive: false, physicalInterface: publicIface };
+    }
+    const { stdout: netstatOut } = await execFileAsync("/usr/sbin/netstat", ["-rn", "-f", "inet"], { timeout: 1_500 });
+    for (const line of netstatOut.split(/\r?\n/)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts[0] === "default" && parts.length >= 4) {
+        const candidate = parts[3]!;
+        if (candidate && !isNonPhysicalInterface(candidate)) {
+          return { tunActive, physicalInterface: candidate };
+        }
+      }
+    }
+    return { tunActive };
+  } catch {
+    return { tunActive: false };
+  }
+}
+
+async function detectLinuxPhysicalInterface(): Promise<HostTunDetection> {
+  // Prefer absolute system paths over PATH lookup (P3-1 fix).
+  const ipBin = existsSync("/sbin/ip") ? "/sbin/ip" : existsSync("/usr/sbin/ip") ? "/usr/sbin/ip" : "ip";
+  try {
+    // Query route to 1.1.1.1 to catch policy-routing / split-route TUNs (P1-5 fix).
+    const [probeRes, defaultRes] = await Promise.all([
+      execFileAsync(ipBin, ["-4", "route", "get", "1.1.1.1"], { timeout: 1_500 }).catch(() => ({ stdout: "" })),
+      execFileAsync(ipBin, ["-4", "route", "show", "default"], { timeout: 1_500 }),
+    ]);
+    const probeIface = probeRes.stdout.match(/\bdev\s+(\S+)/)?.[1]?.trim() ?? "";
+    let tunActive = Boolean(probeIface && isVirtualTunInterface(probeIface));
+    let physical: string | undefined;
+
+    const lines = defaultRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      if (/\blinkdown\b/i.test(line)) continue;
+      const m = line.match(/\bdev\s+(\S+)/);
+      const iface = m?.[1]?.trim();
+      if (!iface) continue;
+      if (isVirtualTunInterface(iface)) tunActive = true;
+      else if (!physical && !isNonPhysicalInterface(iface)) physical = iface;
+    }
+    // When Linux TUN replaces the default route completely, inspect all IPv4 routes / UP interfaces for a physical NIC (P1-8 / P1-5 fix).
+    if (tunActive && !physical) {
+      const { stdout: allRoutes } = await execFileAsync(ipBin, ["-4", "route", "show"], { timeout: 1_500 }).catch(() => ({ stdout: "" }));
+      for (const line of allRoutes.split(/\r?\n/)) {
+        if (/\blinkdown\b/i.test(line)) continue;
+        const m = line.match(/\bdev\s+(\S+)/);
+        const iface = m?.[1]?.trim();
+        if (iface && !isNonPhysicalInterface(iface)) {
+          physical = iface;
+          break;
+        }
+      }
+    }
+    if (tunActive && !physical) {
+      const { stdout: addrs } = await execFileAsync(ipBin, ["-o", "-4", "addr", "show", "up"], { timeout: 1_500 }).catch(() => ({ stdout: "" }));
+      for (const line of addrs.split(/\r?\n/)) {
+        const parts = line.trim().split(/\s+/);
+        const iface = parts[1]?.trim();
+        if (iface && !isNonPhysicalInterface(iface)) {
+          physical = iface;
+          break;
+        }
+      }
+    }
+    return { tunActive, ...(physical ? { physicalInterface: physical } : {}) };
+  } catch {
+    try {
+      const procRoute = readFileSync("/proc/net/route", "utf8");
+      let tunActive = false;
+      let physical: string | undefined;
+      let fallbackPhysical: string | undefined;
+      for (const line of procRoute.split(/\r?\n/).slice(1)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 3) continue;
+        const iface = parts[0]!;
+        if (parts[1] === "00000000") {
+          if (isVirtualTunInterface(iface)) tunActive = true;
+          else if (!physical && !isNonPhysicalInterface(iface)) physical = iface;
+        } else if (!fallbackPhysical && !isNonPhysicalInterface(iface)) {
+          fallbackPhysical = iface;
+        }
+      }
+      const chosen = physical ?? (tunActive ? fallbackPhysical : undefined);
+      return { tunActive, ...(chosen ? { physicalInterface: chosen } : {}) };
+    } catch {
+      return { tunActive: false };
+    }
+  }
+}
+
+async function detectWindowsPhysicalInterface(): Promise<HostTunDetection> {
+  try {
+    const ps = windowsSystemTool("WindowsPowerShell\\v1.0\\powershell.exe");
+    const script = [
+      "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Select-Object ifIndex,Name,InterfaceDescription,Status,Virtual;",
+      "$m = @{}; foreach ($x in $a) { $m[$x.ifIndex] = $x };",
+      "$probe = Find-NetRoute -RemoteIPAddress '1.1.1.1' -ErrorAction SilentlyContinue | Select-Object -First 1;",
+      "if ($probe -and $m[$probe.ifIndex]) { $px = $m[$probe.ifIndex]; \"PROBE|$($px.Name)|$($px.InterfaceDescription)|$($px.Status)|$($px.Virtual)\" };",
+      "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Sort-Object { $_.RouteMetric + $_.InterfaceMetric };",
+      "$r | ForEach-Object { $x = $m[$_.ifIndex]; if ($x) { \"DEFAULT|$($x.Name)|$($x.InterfaceDescription)|$($x.Status)|$($x.Virtual)\" } };",
+      "$a | Where-Object { $_.Status -eq 'Up' -and -not $_.Virtual } | ForEach-Object { \"UP|$($_.Name)|$($_.InterfaceDescription)|$($_.Status)|$($_.Virtual)\" }",
+    ].join(" ");
+    const { stdout } = await execFileAsync(ps, ["-NoProfile", "-NonInteractive", "-Command", script], { timeout: 4_000 });
+    const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let tunActive = false;
+    let physical: string | undefined;
+    let fallbackUp: string | undefined;
+    for (const line of lines) {
+      const [kind = "", name = "", desc = "", status = "", virtualFlag = ""] = line.split("|");
+      const combined = `${name} ${desc}`;
+      const isTun = /wintun|clash|mihomo|sing-box|wireguard|tailscale|vpn|tap-windows/i.test(combined);
+      const isVirtual = virtualFlag.toLowerCase() === "true" || /hyper-v|vethernet|vmware|virtualbox|loopback|teredo|isatap/i.test(combined);
+      const isUp = !status || status.toLowerCase() === "up";
+      if (isTun && (kind === "PROBE" || kind === "DEFAULT")) {
+        tunActive = true;
+      } else if (kind === "DEFAULT" && !physical && name.trim() && isUp && !isVirtual && !isTun) {
+        physical = name.trim();
+      } else if (kind === "UP" && !fallbackUp && name.trim() && isUp && !isVirtual && !isTun) {
+        fallbackUp = name.trim();
+      }
+    }
+    const chosen = physical ?? (tunActive ? fallbackUp : undefined);
+    return { tunActive, ...(chosen ? { physicalInterface: chosen } : {}) };
+  } catch {
+    return { tunActive: false };
+  }
+}
+
+/** Asynchronously detect host TUN state & physical egress interface (cached 15s). */
+export async function detectHostTunBypass(
+  platform: NodeJS.Platform = process.platform,
+): Promise<HostTunDetection> {
+  if (process.env.NODE_ENV === "test" && process.env.ALIASMODE_ENABLE_MIHOMO_TUN_DETECT_IN_TESTS !== "1") {
+    return { tunActive: false };
+  }
+  const now = Date.now();
+  if (cachedHostTun && cachedHostTun.expiresAt > now) return cachedHostTun.value;
+  if (inflightHostTun) return inflightHostTun;
+  inflightHostTun = (async () => {
+    const result = platform === "darwin"
+      ? await detectMacOsPhysicalInterface()
+      : platform === "linux"
+        ? await detectLinuxPhysicalInterface()
+        : platform === "win32"
+          ? await detectWindowsPhysicalInterface()
+          : { tunActive: false };
+    cachedHostTun = { value: result, expiresAt: Date.now() + TUN_CACHE_TTL_MS };
+    return result;
+  })().finally(() => {
+    inflightHostTun = null;
+  });
+  return inflightHostTun;
+}
+
+// ---------------------------------------------------------------------------
+// Loopback port allocation & DoH entry-hop pre-resolution
+// ---------------------------------------------------------------------------
+
+const LOOPBACK_PORT_MIN = 20_000;
+const LOOPBACK_PORT_MAX = 32_000;
+const reservedLoopbackPorts = new Set<number>();
+let loopbackPortCursor = LOOPBACK_PORT_MIN + (process.pid % 4_000);
+
+function tryBindLoopbackPort(port: number): Promise<number | null> {
+  return new Promise((resolvePort) => {
+    const server = net.createServer();
+    server.unref();
+    server.once("error", () => resolvePort(null));
+    server.listen(port, "127.0.0.1", () => {
+      const addr = server.address();
+      const bound = typeof addr === "object" && addr ? addr.port : 0;
+      server.close((err) => resolvePort(err || !bound ? null : bound));
+    });
+  });
+}
+
+async function allocateLoopbackPort(): Promise<number> {
+  const span = LOOPBACK_PORT_MAX - LOOPBACK_PORT_MIN;
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const candidate = LOOPBACK_PORT_MIN + ((loopbackPortCursor++ - LOOPBACK_PORT_MIN) % span);
+    if (reservedLoopbackPorts.has(candidate)) continue;
+    reservedLoopbackPorts.add(candidate);
+    const bound = await tryBindLoopbackPort(candidate);
+    if (bound !== null) return bound;
+    reservedLoopbackPorts.delete(candidate);
+  }
+  const fallback = await tryBindLoopbackPort(0);
+  if (fallback === null) throw new Error("failed to allocate loopback port for Mihomo");
+  reservedLoopbackPorts.add(fallback);
+  return fallback;
+}
+
+/**
+ * Verify a loopback port speaks SOCKS5 no-auth (Mihomo mixed-port replies exact `0x05 0x00`
+ * to a `[0x05, 0x01, 0x00]` greeting). Unlike a loose HTTP probe, plain HTTP servers never
+ * return `0x05 0x00`, and timeouts/silent EOFs strictly return `false` (P1-3 fix).
+ */
+function probeMihomoLoopbackPort(port: number, timeoutMs = 250): Promise<boolean> {
+  return new Promise((resolveReady) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolveReady(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once("connect", () => {
+      if (socket.localPort === port) {
+        clearTimeout(timer);
+        finish(false);
+        return;
+      }
+      socket.write(Buffer.from([0x05, 0x01, 0x00]));
+    });
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+      if (buf.length >= 2) {
+        clearTimeout(timer);
+        finish(buf[0] === 0x05 && buf[1] === 0x00);
+      }
+    });
+    socket.once("end", () => {
+      clearTimeout(timer);
+      finish(buf.length >= 2 && buf[0] === 0x05 && buf[1] === 0x00);
+    });
+    socket.once("error", () => { clearTimeout(timer); finish(false); });
+  });
+}
+
+const DOH_JSON_RESOLVERS = [
+  "https://223.5.5.5/resolve",
+  "https://223.6.6.6/resolve",
+  "https://1.12.12.12/resolve",
+  "https://1.1.1.1/dns-query",
+] as const;
+
+const DOH_CACHE_TTL_MS = 10 * 60_000;
+const dohHostCache = new Map<string, { ips: string[]; expiresAt: number }>();
+const dohInFlight = new Map<string, Promise<string[]>>();
+
+export function isUsableResolvedIpv4(ip: string): boolean {
+  const clean = ip.trim();
+  return net.isIP(clean) === 4 && !isForbiddenRemoteServerHost(clean) && !isPrivateOrReservedHost(clean);
+}
+
+export function isUsableResolvedIp(ip: string): boolean {
+  const clean = ip.trim();
+  const fam = net.isIP(clean);
+  return (fam === 4 || fam === 6) && !isForbiddenRemoteServerHost(clean) && !isPrivateOrReservedHost(clean);
+}
+
+class OutboundHostSsrfError extends Error {
+  constructor(reason = "outbound proxy host resolved to a forbidden or private IP address") {
+    super(reason);
+    this.name = "OutboundHostSsrfError";
+  }
+}
+
+function isSyntheticTestHost(clean: string, allowLoopbackTargets = false): boolean {
+  if (clean === "localhost") return true;
+  if (process.env.NODE_ENV !== "test" && !allowLoopbackTargets) return false;
+  return clean.endsWith(".test")
+    || clean.endsWith(".example")
+    || clean.endsWith(".example.com")
+    || clean.endsWith(".invalid");
+}
+
+/**
+ * Resolve a hostname via pure-IP DoH (bypasses host TUN Fake-IP DNS 198.18.0.0/15; P0-1 / P1-2 fix).
+ * Queries both A and AAAA across all resolvers with `Promise.allSettled` so any forbidden/private IP
+ * from any resolver immediately fails closed.
+ */
+export async function resolvePublicIpsViaDoh(
+  host: string,
+  options: { fetchFn?: typeof fetch; timeoutMs?: number } = {},
+): Promise<{ publicIps: string[]; sawForbidden: boolean }> {
+  const clean = host.trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!clean || net.isIP(clean) !== 0) return { publicIps: [], sawForbidden: false };
+  const now = Date.now();
+  if (!options.fetchFn) {
+    const cached = dohHostCache.get(clean);
+    if (cached && cached.expiresAt > now) return { publicIps: cached.ips, sawForbidden: false };
+  }
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 2_000;
+  let sawForbidden = false;
+  const ipv4Set = new Set<string>();
+  const ipv6Set = new Set<string>();
+
+  const queries = DOH_JSON_RESOLVERS.flatMap((endpoint) =>
+    (["A", "AAAA"] as const).map(async (qtype) => {
+      const url = `${endpoint}?name=${encodeURIComponent(clean)}&type=${qtype}`;
+      const res = await fetchFn(url, {
+        headers: { Accept: "application/dns-json" },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { Answer?: Array<{ type?: number; data?: string }> };
+      const allIps = (data.Answer ?? [])
+        .filter((ans) => (ans.type === 1 || ans.type === 28) && typeof ans.data === "string")
+        .map((ans) => ans.data!.trim())
+        .filter((ip) => net.isIP(ip) !== 0);
+      if (allIps.some((ip) => isForbiddenRemoteServerHost(ip) || isPrivateOrReservedHost(ip))) {
+        sawForbidden = true;
+        return;
+      }
+      for (const ip of allIps) {
+        if (!isUsableResolvedIp(ip)) continue;
+        if (net.isIP(ip) === 4) ipv4Set.add(ip);
+        else ipv6Set.add(ip);
+      }
+    }),
+  );
+
+  await Promise.allSettled(queries);
+  if (sawForbidden) {
+    return { publicIps: [], sawForbidden: true };
+  }
+  const ips = [...ipv4Set, ...ipv6Set];
+  if (ips.length && !options.fetchFn) {
+    dohHostCache.set(clean, { ips, expiresAt: Date.now() + DOH_CACHE_TTL_MS });
+  }
+  return { publicIps: ips, sawForbidden: false };
+}
+
+async function resolveProxyHostIps(
+  host: string,
+  options: {
+    allowPreResolve?: boolean;
+    allowLoopbackTargets?: boolean;
+    lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>;
+    dohFetchFn?: typeof fetch;
+  } = {},
+): Promise<string[]> {
+  const clean = host.trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!clean || isSyntheticTestHost(clean, options.allowLoopbackTargets) || net.isIP(clean) !== 0) {
+    return [];
+  }
+  const allowPreResolve = options.allowPreResolve !== false;
+  const now = Date.now();
+  if (allowPreResolve && !options.lookupFn && !options.dohFetchFn) {
+    const cached = dohHostCache.get(clean);
+    if (cached && cached.expiresAt > now) return cached.ips;
+    const existing = dohInFlight.get(clean);
+    if (existing) return existing;
+  }
+
+  const lookup = (async (): Promise<string[]> => {
+    let dohChecked = false;
+    let dohResult: { publicIps: string[]; sawForbidden: boolean } | null = null;
+
+    // 1. Primary path: pure-IP DoH (immune to host TUN Fake-IP 198.18.0.0/15).
+    if (allowPreResolve && !options.lookupFn) {
+      dohResult = await resolvePublicIpsViaDoh(clean, { fetchFn: options.dohFetchFn });
+      dohChecked = true;
+      if (dohResult.sawForbidden) throw new OutboundHostSsrfError();
+      if (dohResult.publicIps.length) return dohResult.publicIps;
+    }
+
+    // 2. Fallback / explicit OS DNS check: ignore Clash/Mihomo TUN Fake-IP (198.18.0.0/15) and verify via pure-IP DoH instead (P0-1 / R8 P1-2 fix).
+    try {
+      const records = options.lookupFn
+        ? await options.lookupFn(clean)
+        : await dnsLookup(clean, { all: true });
+      const nonFake = records.filter((rec) => !isTunFakeIp(rec.address));
+      for (const rec of nonFake) {
+        if (isForbiddenRemoteServerHost(rec.address) || isPrivateOrReservedHost(rec.address)) {
+          throw new OutboundHostSsrfError();
+        }
+      }
+      if (records.length > 0 && nonFake.length === 0) {
+        // Host OS returned only TUN Fake-IPs: verify real public IP via pure-IP DoH and fail closed if unresolvable (R8 P1-2 fix).
+        const doh = dohChecked && dohResult
+          ? dohResult
+          : await resolvePublicIpsViaDoh(clean, { fetchFn: options.dohFetchFn });
+        if (doh.sawForbidden) throw new OutboundHostSsrfError();
+        if (!doh.publicIps.length) {
+          throw new OutboundHostSsrfError("outbound proxy host could not be safely resolved to a non-private public IP");
+        }
+        return doh.publicIps;
+      }
+      const usable = [...new Set(nonFake.map((r) => r.address.trim()).filter(isUsableResolvedIp))];
+      if (usable.length) {
+        if (allowPreResolve && !options.lookupFn && !options.dohFetchFn) {
+          dohHostCache.set(clean, { ips: usable, expiresAt: Date.now() + DOH_CACHE_TTL_MS });
+        }
+        return usable;
+      }
+    } catch (error) {
+      if (error instanceof OutboundHostSsrfError) throw error;
+    }
+    throw new OutboundHostSsrfError("outbound proxy host could not be safely resolved to a non-private public IP");
+  })();
+
+  if (allowPreResolve && !options.lookupFn && !options.dohFetchFn) {
+    dohInFlight.set(clean, lookup);
+    // Use two-arg .then(cleanup, cleanup) instead of detached .finally() so rejected lookups never crash Bun with unhandledRejection (R10 P1-1 fix).
+    const cleanupInFlight = () => { dohInFlight.delete(clean); };
+    void lookup.then(cleanupInFlight, cleanupInFlight);
+  }
+  return lookup;
+}
+
+/**
+ * Pre-resolve ONLY the outermost non-loopback entry hop (including WireGuard `peers[].server`)
+ * so inner landing hostnames in chained proxies are never leaked to external DoH resolvers,
+ * while failing closed on any forbidden/loopback/metadata/private IP (P1-3 / P1-4 / P0-1 fix).
+ */
+export async function preResolveEntryHost(
+  proxy: ProxySpec,
+  options: {
+    allowLoopbackTargets?: boolean;
+    lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>;
+    dohFetchFn?: typeof fetch;
+  } = {},
+): Promise<Record<string, string[]>> {
+  const hops = flattenProxyChain(proxy);
+  const entry = hops[0];
+  if (!entry || options.allowLoopbackTargets) return {};
+  const allowPreResolve = !(
+    process.env.ALIASMODE_MIHOMO_PRERESOLVE === "0"
+    || process.env.ALIASMODE_SINGBOX_PRERESOLVE === "0"
+    || process.env.ALIASMODE_MIHOMO_DNS?.trim()
+    || process.env.ALIASMODE_SINGBOX_DNS?.trim()
+  );
+
+  const hostsToCheck = new Set<string>();
+  const addHost = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const h = raw.trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    if (!h || isLoopbackServerHost(h)) return;
+    // Defense-in-depth: reject forbidden literal IPs (e.g. fd00:ec2::254, 169.254.169.254, 198.18.0.1) even if caller bypassed normalizeProxySpec (R12 P3-3 fix).
+    if (isForbiddenRemoteServerHost(h)) {
+      throw new OutboundHostSsrfError();
+    }
+    if (net.isIP(h) !== 0) return;
+    hostsToCheck.add(h);
+  };
+  addHost(entry.host);
+  if (entry.type === "wireguard" && Array.isArray(entry.mihomo?.peers)) {
+    for (const peer of entry.mihomo.peers) {
+      if (peer && typeof peer === "object" && !Array.isArray(peer)) {
+        addHost((peer as Record<string, unknown>).server);
+      }
+    }
+  }
+
+  const out: Record<string, string[]> = {};
+  for (const host of hostsToCheck) {
+    const ips = await resolveProxyHostIps(host, {
+      allowPreResolve,
+      allowLoopbackTargets: options.allowLoopbackTargets,
+      lookupFn: options.lookupFn,
+      dohFetchFn: options.dohFetchFn,
+    });
+    if (ips.length) out[host] = ips;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Secret extraction & log/path redaction (P1-6 fix)
+// ---------------------------------------------------------------------------
+
+const PEM_BOUNDARY_LINE_RE = /^-----+(?:BEGIN|END)\b/i;
+const HAS_PEM_BOUNDARY_RE = /-----+(?:BEGIN|END)[^-]+-----+/i;
+const PEM_BOUNDARY_STRIP_RE = /-----+(?:BEGIN|END)[^-]+-----+/gi;
+
+export function collectProxySecrets(proxy: ProxySpec): string[] {
+  const secrets = new Set<string>();
+  const addHighEntropyVariants = (tok: string) => {
+    const cleanTok = tok.trim();
+    if (cleanTok.length < 12) return;
+    secrets.add(cleanTok);
+    const unpadded = cleanTok.replace(/=+$/, "");
+    if (unpadded.length >= 12) {
+      secrets.add(unpadded);
+      secrets.add(unpadded.replace(/\+/g, "-").replace(/\//g, "_"));
+      secrets.add(unpadded.replace(/-/g, "+").replace(/_/g, "/"));
+    }
+  };
+  const addScalar = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed.length >= 3) secrets.add(trimmed);
+    if (!HAS_PEM_BOUNDARY_RE.test(trimmed)) {
+      if (!trimmed.includes("\n") && !trimmed.includes("\r") && !/\s/.test(trimmed)) {
+        addHighEntropyVariants(trimmed);
+      } else {
+        // Split whitespace/semicolon header tokens (`Bearer <jwt>`, `sid=<tok>`) so sub-tokens are scrubbed (R14 P1-4 fix).
+        for (const piece of trimmed.split(/[\s;]+/)) {
+          addHighEntropyVariants(piece);
+          const eq = piece.indexOf("=");
+          if (eq > 0) addHighEntropyVariants(piece.slice(eq + 1));
+        }
+      }
+    }
+    // Split multiline AND single-line (spaced or compact) PEM private keys with precise RFC 1421 header stripping so single-line encrypted PEM bodies stay intact (R12 P1-4 / R13 P2-5 / R14 P1-4 fix).
+    if (trimmed.includes("\n") || trimmed.includes("\r") || HAS_PEM_BOUNDARY_RE.test(trimmed)) {
+      const stripped = trimmed
+        .replace(PEM_BOUNDARY_STRIP_RE, "\n")
+        .replace(/\bProc-Type:\s*\d+\s*,\s*ENCRYPTED\b/gi, "\n")
+        .replace(/\bDEK-Info:\s*[A-Za-z0-9-]+,\s*[0-9A-Fa-f]+\b/gi, "\n");
+      const pemCompact = stripped.replace(/\s+/g, "");
+      if (pemCompact.length >= 16) {
+        secrets.add(pemCompact);
+        for (let offset = 0; offset + 16 <= pemCompact.length; offset += 4) {
+          secrets.add(pemCompact.slice(offset, offset + 16));
+        }
+        secrets.add(pemCompact.slice(-16));
+      }
+      for (const token of stripped.split(/\s+/)) {
+        const part = token.trim();
+        if (part.length < 4 || PEM_BOUNDARY_LINE_RE.test(part)) continue;
+        secrets.add(part);
+        if (part.length >= 16) {
+          for (let offset = 0; offset + 16 <= part.length; offset += 4) {
+            secrets.add(part.slice(offset, offset + 16));
+          }
+          secrets.add(part.slice(-16));
+        }
+      }
+    }
+  };
+  const add = (val: unknown) => {
+    if (typeof val === "string") addScalar(val);
+    else if (typeof val === "number" && Number.isFinite(val)) addScalar(String(val));
+    else if (Array.isArray(val)) {
+      for (const item of val) add(item);
+    }
+  };
+  for (const hop of flattenProxyChain(proxy)) {
+    add(hop.pass);
+    add(hop.user);
+    if (hop.host && !isLoopbackServerHost(hop.host) && hop.host.length >= 4) add(hop.host);
+    if (hop.uri) {
+      add(hop.uri);
+      // Base64 VMess JSON payload: extract `id` + raw/unpadded/URL-safe base64 payload segments (P2-2 fix)
+      const addBase64Variants = (rawSeg: string) => {
+        const trimmed = rawSeg.trim();
+        if (trimmed.length < 6) return;
+        add(trimmed);
+        const unpadded = trimmed.replace(/=+$/, "");
+        if (unpadded.length >= 6) {
+          add(unpadded);
+          add(unpadded.replace(/\+/g, "-").replace(/\//g, "_"));
+          add(unpadded.replace(/-/g, "+").replace(/_/g, "/"));
+        }
+      };
+      if (/^vmess:\/\//i.test(hop.uri) && !hop.uri.slice(8).includes("@")) {
+        try {
+          const b64 = hop.uri.slice(8).split("#")[0] ?? "";
+          addBase64Variants(b64);
+          const parsed = JSON.parse(decodeBase64Flexible(b64)) as Record<string, unknown>;
+          add(parsed.id);
+        } catch {}
+      }
+      // Shadowsocks SIP002 or legacy base64 password + raw/unpadded/URL-safe base64 credential segment
+      if (/^(?:ss|shadowsocks):\/\//i.test(hop.uri)) {
+        try {
+          const body = hop.uri.replace(/^(?:ss|shadowsocks):\/\//i, "").split("#")[0]!.split("?")[0]!;
+          if (body.includes("@")) {
+            const rawInfo = body.slice(0, body.lastIndexOf("@"));
+            addBase64Variants(rawInfo);
+            const decodedRaw = decodeURIComponent(rawInfo);
+            addBase64Variants(decodedRaw);
+            const decoded = decodedRaw.includes(":") ? decodedRaw : decodeBase64Flexible(decodedRaw);
+            const idx = decoded.indexOf(":");
+            if (idx > 0) add(decoded.slice(idx + 1));
+          } else {
+            addBase64Variants(body);
+            const decoded = decodeBase64Flexible(body);
+            const creds = decoded.slice(0, decoded.lastIndexOf("@"));
+            const idx = creds.indexOf(":");
+            if (idx > 0) add(creds.slice(idx + 1));
+          }
+        } catch {}
+      }
+      try {
+        const u = new URL(hop.uri.replace(/^hy2:\/\//i, "hysteria2://").replace(/^wg:\/\//i, "wireguard://"));
+        if (u.username) add(decodeURIComponent(u.username));
+        if (u.password) add(decodeURIComponent(u.password));
+        for (const qk of ["obfs-password", "presharedkey", "pre_shared_key", "publickey", "public_key", "pubkey", "peer_public_key", "psk", "pbk", "sid", "password", "token", "key", "secret"]) {
+          add(u.searchParams.get(qk));
+        }
+        // Extract secrets embedded in SIP002 ?plugin=... semicolon parameters (P3-1 / P1-1 fix).
+        const pluginParam = u.searchParams.get("plugin");
+        if (pluginParam) {
+          for (const part of pluginParam.split(";")) {
+            const eq = part.indexOf("=");
+            if (eq <= 0) continue;
+            const pk = part.slice(0, eq).trim().toLowerCase();
+            if (pk === "password" || pk === "passwd" || pk === "psk" || pk === "token" || pk === "auth" || pk === "obfs-password" || pk === "key" || pk === "secret") {
+              add(part.slice(eq + 1));
+            }
+          }
+        }
+      } catch {}
+    }
+    if (hop.mihomo) {
+      const SECRET_MIHOMO_KEYS = new Set([
+        "password", "uuid", "private-key", "pre-shared-key", "preshared-key",
+        "public-key", "peer-public-key", "public_key", "pubkey", "short-id",
+        "token", "psk", "auth-str", "auth_str", "username", "obfs-password",
+        "private-key-passphrase", "protocol-param", "obfs-param",
+      ]);
+      const HEADER_SECRET_RE = /(?:auth|token|cookie|key|secret|pass)/i;
+      const walkMihomo = (node: unknown, depth = 0, parentKey = "") => {
+        if (depth > 6 || !node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          for (const item of node) walkMihomo(item, depth + 1, parentKey);
+          return;
+        }
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          const kl = k.toLowerCase();
+          if (SECRET_MIHOMO_KEYS.has(kl)) add(v);
+          else if (hop.type === "hysteria" && kl === "obfs") add(v);
+          else if ((parentKey === "peers" && kl === "server") || (hop.type === "tuic" && kl === "ip")) add(v);
+          else if (parentKey === "plugin-opts" && (kl === "key" || kl === "passwd" || kl === "auth" || kl === "secret")) add(v);
+          else if (parentKey === "headers" && HEADER_SECRET_RE.test(kl)) add(v);
+          else if (v && typeof v === "object") walkMihomo(v, depth + 1, kl);
+        }
+      };
+      walkMihomo(hop.mihomo);
+    }
+  }
+  return [...secrets].sort((a, b) => b.length - a.length);
+}
+
+export function sanitizeMihomoLogLine(line: string, secrets: readonly string[] = []): string {
+  let out = line;
+  const longBase64Secrets = secrets.filter((s) => s.length >= 24 && /^[A-Za-z0-9+/=_-]+$/.test(s));
+  if (longBase64Secrets.length) {
+    out = out.replace(/[A-Za-z0-9+/=_-]{16,}/g, (tok) => {
+      for (const sec of longBase64Secrets) {
+        if (sec.includes(tok)) return "[redacted]";
+        for (let off = 0; off + 16 <= tok.length; off += 1) {
+          if (sec.includes(tok.slice(off, off + 16))) return "[redacted]";
+        }
+      }
+      return tok;
+    });
+  }
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join("[redacted]");
+  }
+  out = out
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[redacted-pem]")
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*/gi, "[redacted-pem]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s"'<>\/\\]+@/gi, "$1[redacted]@")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s"'<>\\]+@(?=(?:\[[^\]]+\]|[A-Za-z0-9.-]+)(?::\d+)?(?:[/?#\s"'<>\\)\]},;]|$))/gi, "$1[redacted]@")
+    .replace(/\b((?:vmess|ss|shadowsocks):\/\/)[A-Za-z0-9+/_=-]{8,}/gi, "$1[redacted]")
+    .replace(/((?:\\?["'])?(?:password|passwd|uuid|private[-_]?key(?:[-_]?passphrase)?|preshared[-_]?key|pre[-_]?shared[-_]?key|obfs[-_]?password|auth[-_]?str|token|psk|short[-_]?id|username)(?:\\?["'])?\s*[:=]\s*)(?:\\"(?:\\\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\\]"']+)/gi, "$1[redacted]")
+    .replace(/\b(dial\s+(?:tcp|udp)\s+)(?:\[[^\]]+\]|[^\s:]+):\d+/gi, "$1[redacted]")
+    .replace(/(?:\/(?:Users|home|var|tmp|private|opt|etc|Applications|Library|Volumes|mnt|media|run|root)\/[^\r\n"'<>]*)/g, "[path]")
+    .replace(/[A-Za-z]:\\[^\r\n"'<>]*/g, "[path]");
+  return out.trim();
+}
+
+// ---------------------------------------------------------------------------
+// Active relay tracking, PID-aware stale run sweep & Windows-safe cleanup
+// ---------------------------------------------------------------------------
+
+interface ActiveRelayHandle {
+  tempDir: string;
+  close(syncExit?: boolean): void;
+}
+
+const activeRelays = new Set<ActiveRelayHandle>();
+let exitHooksInstalled = false;
+let staleSweepRan = false;
+
+export function mihomoRunsBaseDir(rootTmp: string = tmpdir()): string {
+  return join(rootTmp, RUNS_SUBDIR_NAME);
+}
+
+/**
+ * Sweep ONLY orphaned `run-<pid>-<hex>` directories inside `aliasmode-mihomo-runs/`
+ * whose owner PID is confirmed dead (`ESRCH`). Never deletes directories owned by
+ * live processes or unrelated temp directories (P0-1 fix).
+ */
+export function sweepStaleMihomoRuns(runsDir: string = mihomoRunsBaseDir()): number {
+  if (!existsSync(runsDir)) return 0;
+  const activeDirs = new Set([...activeRelays].map((r) => resolve(r.tempDir)));
+  let removed = 0;
+  try {
+    for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const match = entry.name.match(RUN_DIR_RE);
+      if (!match) continue;
+      const full = resolve(runsDir, entry.name);
+      if (activeDirs.has(full)) continue;
+
+      let ownerPid = Number.parseInt(match[1]!, 10);
+      const pidFile = join(full, "owner.pid");
+      try {
+        const raw = readFileSync(pidFile, "utf8").trim();
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isInteger(parsed) && parsed > 0) ownerPid = parsed;
+      } catch {}
+
+      if (ownerPid === process.pid || isProcessAlive(ownerPid)) continue;
+      // Also guard against a still-running Mihomo child process even if its launcher PID exited (P2-7 fix).
+      try {
+        const childPid = Number.parseInt(readFileSync(join(full, "mihomo.pid"), "utf8").trim(), 10);
+        if (Number.isInteger(childPid) && childPid > 0 && isProcessAlive(childPid)) continue;
+      } catch {}
+      try {
+        rmSync(full, { recursive: true, force: true });
+        removed++;
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
+
+function installExitHooks(): void {
+  if (exitHooksInstalled) return;
+  exitHooksInstalled = true;
+  process.once("exit", () => closeAllMihomoRelays(true));
+}
+
+function killProcessTree(
+  child: ReturnType<typeof Bun.spawn>,
+  syncExit: boolean,
+  exitPromise?: Promise<unknown>,
+): void {
+  const pid = child.pid;
+  try { child.kill("SIGTERM"); } catch {}
+  if (process.platform === "win32" && pid) {
+    try {
+      const taskkill = windowsSystemTool("taskkill.exe");
+      if (syncExit) {
+        execFileSync(taskkill, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 1_500 });
+      } else {
+        Bun.spawn([taskkill, "/PID", String(pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore" });
+      }
+    } catch {}
+    return;
+  }
+  if (syncExit) {
+    try { child.kill("SIGKILL"); } catch {}
+    return;
+  }
+  // POSIX async close: escalate SIGTERM -> SIGKILL after 1.5s if child refuses to exit (P1-3 fix).
+  const killTimer = setTimeout(() => {
+    try { child.kill("SIGKILL"); } catch {}
+  }, 1_500);
+  killTimer.unref?.();
+  void exitPromise?.finally(() => clearTimeout(killTimer));
+}
+
+/**
+ * Remove a temporary Mihomo instance directory safely after the child exits.
+ * On Windows, `rmSync` immediately after `child.kill()` races with open file
+ * handles and fails with EBUSY; waiting for `exitPromise` + retrying prevents
+ * temp dirs from leaking on disk.
+ */
+export function cleanupTempDirAfterExit(
+  tempDir: string,
+  exitPromise: Promise<unknown>,
+  retryDelaysMs: readonly number[] = [250, 800],
+): Promise<boolean> {
+  const tryRemove = (): boolean => {
+    try {
+      rmSync(tempDir, { recursive: true, force: true });
+      return !existsSync(tempDir);
+    } catch {
+      return false;
+    }
+  };
+  return Promise.race([
+    exitPromise.catch(() => {}),
+    new Promise<void>((r) => {
+      const t = setTimeout(r, 2_000);
+      t.unref?.();
+    }),
+  ]).then(async () => {
+    if (tryRemove()) return true;
+    for (const delay of retryDelaysMs) {
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, delay);
+        t.unref?.();
+      });
+      if (tryRemove()) return true;
+    }
+    return !existsSync(tempDir);
+  });
+}
+
+/** Terminate every live Mihomo sidecar child process and remove temp instance dirs. */
+export function closeAllMihomoRelays(syncExit = false): void {
+  for (const relay of [...activeRelays]) {
+    try { relay.close(syncExit); } catch {}
+  }
+  activeRelays.clear();
+}
+
+export interface MihomoRelayOptions extends RelayOptions {
+  runtimeRoot?: string;
+  binaryPath?: string;
+  startupTimeoutMs?: number;
+  interfaceName?: string;
+  allowLoopbackTargets?: boolean;
+  /** When false, fail fast if Mihomo is not already installed instead of triggering a network download. */
+  allowInstall?: boolean;
+}
+
+/**
+ * Start a managed, isolated Mihomo sidecar for `proxy` (supports all Mihomo protocols
+ * and multi-hop `preProxy` chains), exposing a local loopback HTTP+SOCKS5 port.
+ */
+export async function startMihomoRelay(
+  proxy: ProxySpec,
+  opts: MihomoRelayOptions = {},
+): Promise<ProxyRelay> {
+  const log = opts.log ?? (() => {});
+  if (!staleSweepRan) {
+    staleSweepRan = true;
+    sweepStaleMihomoRuns();
+  }
+
+  const runtimeRoot = opts.runtimeRoot ?? defaultMihomoRuntimeRoot();
+  let binaryPath: string;
+  if (opts.binaryPath) {
+    await verifyExternalMihomoBinary(opts.binaryPath);
+    binaryPath = opts.binaryPath;
+  } else {
+    const resolved = resolveMihomoBinary(runtimeRoot);
+    if (resolved && resolved.source !== "managed") {
+      await verifyExternalMihomoBinary(resolved.path);
+      binaryPath = resolved.path;
+    } else if (opts.allowInstall === false) {
+      const spec = mihomoBuildSpec();
+      if (!resolved || !spec || !(await verifyManagedMihomoBinary(resolved.path, spec))) {
+        throw new Error("Mihomo kernel is not installed");
+      }
+      binaryPath = resolved.path;
+    } else {
+      binaryPath = await ensureMihomoBinary(runtimeRoot);
+    }
+  }
+
+  const hops = flattenProxyChain(proxy);
+  const outermostIsLoopback = hops.length > 0 && isLoopbackServerHost(hops[0]!.host);
+  const [predefinedHosts, tunDetect] = await Promise.all([
+    preResolveEntryHost(proxy, { allowLoopbackTargets: opts.allowLoopbackTargets }),
+    opts.interfaceName || outermostIsLoopback
+      ? Promise.resolve<HostTunDetection>({ tunActive: false, physicalInterface: opts.interfaceName })
+      : detectHostTunBypass(),
+  ]);
+
+  const fixedPort = opts.port && opts.port > 0 ? opts.port : 0;
+  const maxAttempts = fixedPort > 0 ? 1 : MAX_PORT_BIND_RETRIES;
+  const secrets = collectProxySecrets(proxy);
+  const runsBase = mihomoRunsBaseDir();
+  mkdirSync(runsBase, { recursive: true });
+  if (process.platform !== "win32") {
+    try { chmodSync(runsBase, 0o700); } catch {}
+  }
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // Validate & build config BEFORE reserving a port or touching disk (P1-4 fix).
+    const baseConfig = buildMihomoConfig(proxy, fixedPort > 0 ? fixedPort : 1080, {
+      predefinedHosts,
+      interfaceName: opts.interfaceName ?? (tunDetect.tunActive ? tunDetect.physicalInterface : undefined),
+      allowLoopbackTargets: opts.allowLoopbackTargets,
+    });
+    let ownedPort = false;
+    let port: number;
+    if (fixedPort > 0) {
+      port = fixedPort;
+      if (!reservedLoopbackPorts.has(port)) {
+        reservedLoopbackPorts.add(port);
+        ownedPort = true;
+      }
+    } else {
+      port = await allocateLoopbackPort();
+      ownedPort = true;
+    }
+    const config = { ...baseConfig, "mixed-port": port };
+
+    let tempDir = "";
+    let configPath = "";
+    let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> | undefined;
+    try {
+      tempDir = join(runsBase, `run-${process.pid}-${randomBytes(6).toString("hex")}`);
+      mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        try { chmodSync(tempDir, 0o700); } catch {}
+      }
+      writeFileSync(join(tempDir, "owner.pid"), `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
+      configPath = join(tempDir, "config.json");
+      writeFileSync(configPath, JSON.stringify(config, null, 2), { encoding: "utf8", mode: 0o600 });
+
+      // Spawn Mihomo with a strict minimal env allowlist (blocks CLASH_OVERRIDE_EXTERNAL_CONTROLLER*, CLASH_CONFIG_STRING, SAFE_PATHS, SKIP_SAFE_PATH_CHECK, DISABLE_SYSTEM_CA, HTTP_PROXY, etc.; R13 P1-4 fix).
+      child = Bun.spawn([binaryPath, "-d", tempDir, "-f", configPath], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: buildMihomoSubprocessEnv(),
+      });
+      if (child.pid) {
+        writeFileSync(join(tempDir, "mihomo.pid"), `${child.pid}\n`, { encoding: "utf8", mode: 0o600 });
+      }
+    } catch (spawnErr) {
+      if (child) killProcessTree(child, true);
+      if (ownedPort) reservedLoopbackPorts.delete(port);
+      if (tempDir) {
+        try { rmSync(tempDir, { recursive: true, force: true }); } catch {}
+      }
+      throw spawnErr;
+    }
+
+    const stderrLines: string[] = [];
+    let bindError: string | null = null;
+    let wasBindError = false;
+    let listeningReady = false;
+    const listeningPortPattern = new RegExp(`Mixed\\([^)]*\\)\\s+proxy\\s+listening\\s+at:\\s*(?:127\\.0\\.0\\.1|\\[::1\\]|localhost):${port}\\b`, "i");
+    const collectStream = async (stream: ReadableStream<Uint8Array> | null) => {
+      if (!stream) return;
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      const emitLine = (rawLine: string) => {
+        // Only classify bind errors during startup before listeningReady is confirmed (P3-1 fix).
+        if (!listeningReady && !wasBindError && /start\s+mixed\([^)]*\)\s+server\s+error|address already in use|bind:\s+/i.test(rawLine)) {
+          wasBindError = true;
+          bindError = sanitizeMihomoLogLine(rawLine, secrets);
+        }
+        if (!listeningReady && listeningPortPattern.test(rawLine)) {
+          listeningReady = true;
+        }
+        // Suppress routine `level=info` lines (including traffic logs) while always forwarding warnings/errors/fatal.
+        if (/\blevel=info\b/i.test(rawLine) && !wasBindError) return;
+        const clean = sanitizeMihomoLogLine(rawLine, secrets);
+        if (!clean) return;
+        stderrLines.push(clean);
+        if (stderrLines.length > 20) stderrLines.shift();
+        log(`mihomo: ${clean}`);
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          pending += decoder.decode(value, { stream: true });
+          let nl = pending.indexOf("\n");
+          while (nl >= 0) {
+            emitLine(pending.slice(0, nl));
+            pending = pending.slice(nl + 1);
+            nl = pending.indexOf("\n");
+          }
+          if (pending.length > 8_192) {
+            emitLine(pending);
+            pending = "";
+          }
+        }
+        pending += decoder.decode();
+        if (pending.trim()) emitLine(pending);
+      } catch {} finally {
+        reader.releaseLock();
+      }
+    };
+    const stderrDone = collectStream(child.stderr);
+    const stdoutDone = collectStream(child.stdout);
+
+    let exited = false;
+    let exitCode: number | null = null;
+    const exitPromise = child.exited.then((code) => {
+      exited = true;
+      exitCode = code;
+      return code;
+    });
+
+    let closed = false;
+    const close = (syncExit = false) => {
+      if (closed) return;
+      closed = true;
+      // Synchronously unlink plaintext config.json immediately on close/failure (P3-1 fix).
+      if (configPath) {
+        try { unlinkSync(configPath); } catch {}
+      }
+      activeRelays.delete(handle);
+      if (ownedPort) reservedLoopbackPorts.delete(port);
+      killProcessTree(child, syncExit, exitPromise);
+      if (syncExit) {
+        try { rmSync(tempDir, { recursive: true, force: true }); } catch {}
+        return;
+      }
+      void cleanupTempDirAfterExit(tempDir, exitPromise);
+    };
+    const handle: ActiveRelayHandle = { tempDir, close };
+    installExitHooks();
+    activeRelays.add(handle);
+
+    const deadline = Date.now() + (opts.startupTimeoutMs ?? 8_000);
+    try {
+      await Promise.race([Bun.sleep(25), exitPromise]);
+      while (Date.now() < deadline) {
+        if (wasBindError) {
+          throw new Error(`Mihomo failed to bind 127.0.0.1:${port}: ${bindError ?? "address already in use"}`);
+        }
+        if (exited) {
+          // Briefly drain stdout/stderr so fast-crash diagnostics are captured (P3-2 fix).
+          await Promise.race([Promise.all([stderrDone, stdoutDone]), Bun.sleep(150)]);
+          const detail = stderrLines.join(" | ").trim().slice(0, 400);
+          throw new Error(`Mihomo exited prematurely (code ${exitCode})${detail ? `: ${detail}` : ""}`);
+        }
+        // Require THIS child instance to confirm listening on `port` before SOCKS5 probing or unlinking config.json (P1-4 fix).
+        if (listeningReady && await probeMihomoLoopbackPort(port) && !wasBindError && !exited && child.exitCode === null) {
+          try { unlinkSync(configPath); } catch {}
+          return { port, close };
+        }
+        await Promise.race([Bun.sleep(25), exitPromise]);
+      }
+      const detail = stderrLines.join(" | ").trim().slice(0, 400);
+      throw new Error(`Mihomo did not listen on 127.0.0.1:${port} in time${detail ? `: ${detail}` : ""}`);
+    } catch (error) {
+      close();
+      lastError = error;
+      if (attempt < maxAttempts && wasBindError) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Mihomo relay failed to start");
+}

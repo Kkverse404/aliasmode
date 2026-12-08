@@ -740,20 +740,23 @@ export interface ProxyCheckInput {
   preProxy?: ProxyCheckInput | null;
 }
 
-export interface SingBoxKernelStatusView {
+export interface MihomoKernelStatusView {
   installed: boolean;
   version: string;
   path: string | null;
   source: "env" | "managed" | "path" | null;
   supported: boolean;
   installing: boolean;
+  verified?: boolean;
 }
 
 export interface ProxySubscriptionView {
   id: string;
   name: string;
   url: string;
+  hasUrl?: boolean;
   nodeCount: number;
+  affectedProfiles?: number;
   lastUpdatedAt: number;
   lastError: string;
   userInfo?: { upload?: number; download?: number; total?: number; expire?: number };
@@ -769,8 +772,6 @@ export interface ProxyPoolNodeView {
   port: string;
   summary: string;
   hasChain: boolean;
-  value: string;
-  proxy: ProxyCheckInput;
   tags: string[];
   lastStatus: "" | "working" | "unstable" | "failed" | "unavailable";
   lastReason: string;
@@ -788,7 +789,7 @@ export interface ProxyPoolNodeView {
 }
 
 export interface ProxyPoolState {
-  kernel: SingBoxKernelStatusView;
+  kernel: MihomoKernelStatusView;
   subscriptions: ProxySubscriptionView[];
   nodes: ProxyPoolNodeView[];
 }
@@ -799,18 +800,18 @@ export async function fetchProxyPool(): Promise<ProxyPoolState> {
   const body = await apiJson(response, path);
   if (!response.ok || body.ok !== true) throw new Error(body.error || "Proxy pool is unavailable");
   return {
-    kernel: body.kernel as SingBoxKernelStatusView,
+    kernel: body.kernel as MihomoKernelStatusView,
     subscriptions: Array.isArray(body.subscriptions) ? body.subscriptions : [],
     nodes: Array.isArray(body.nodes) ? body.nodes : [],
   };
 }
 
-export async function installSingBoxKernel(): Promise<SingBoxKernelStatusView> {
+export async function installMihomoKernel(): Promise<MihomoKernelStatusView> {
   const path = "/ui/api/proxy-pool/kernel/install";
   const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   const body = await apiJson(response, path);
-  if (!response.ok || body.ok !== true) throw new Error(body.error || "sing-box install failed");
-  return body.kernel as SingBoxKernelStatusView;
+  if (!response.ok || body.ok !== true) throw new Error(body.error || "Mihomo install failed");
+  return body.kernel as MihomoKernelStatusView;
 }
 
 export async function addProxySubscription(input: { name?: string; url: string; useLocalClash?: boolean }): Promise<{
@@ -853,6 +854,21 @@ export async function deleteProxySubscription(id: string): Promise<void> {
   const response = await fetch(path, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: "{}" });
   const body = await apiJson(response, path);
   if (!response.ok || body.ok !== true) throw new Error(body.error || "Could not delete subscription");
+}
+
+export async function revealProxyPoolNode(id: string): Promise<{ value: string; type: string; label?: string; mihomo?: Record<string, unknown> }> {
+  const path = `/ui/api/proxy-pool/nodes/${encodeURIComponent(id)}/reveal`;
+  const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true || typeof body.value !== "string") {
+    throw new Error(body.error || "Could not reveal proxy node");
+  }
+  return {
+    value: body.value,
+    type: typeof body.type === "string" ? body.type : "http",
+    ...(typeof body.label === "string" && body.label.trim() ? { label: body.label.trim() } : {}),
+    ...(body.mihomo && typeof body.mihomo === "object" ? { mihomo: body.mihomo as Record<string, unknown> } : {}),
+  };
 }
 
 export async function importProxyPoolNodes(input: string, tags?: string[]): Promise<{
@@ -988,6 +1004,9 @@ export async function streamCheckProxyPoolNodes(
     }
     pending += decoder.decode();
     if (pending.trim()) accept(pending);
+    if (!done) {
+      throw new Error("Node check stream ended unexpectedly before completion");
+    }
   } finally {
     signal?.removeEventListener("abort", abort);
     if (!done) await reader.cancel().catch(() => {});
@@ -1120,6 +1139,23 @@ export async function checkProxy(proxy: ProxyCheckInput): Promise<ProxyCheckResu
   return proxyCheckResult(body);
 }
 
+export async function checkSavedProfileProxy(
+  id: string,
+  overrides: Record<string, unknown> = {},
+): Promise<ProxyCheckResult> {
+  const path = `/ui/api/profiles/${encodeURIComponent(id)}/check-proxy`;
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(overrides),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || body.ok !== true) {
+    throw new ProxyCheckError(response.status === 400 ? "invalid" : "unavailable");
+  }
+  return proxyCheckResult(body);
+}
+
 export interface NewProfileInput {
   name?: string;
   /** Browser family selected for a new Local profile. */
@@ -1168,11 +1204,11 @@ export interface EditProfile {
   platform: string;
   proxyMode?: "direct" | "local-clash" | "node";
   proxyType: string;
-  /** Full "host:port[:user:pass]" or sing-box share URI. */
+  /** Full "host:port[:user:pass]" or Mihomo share URI. */
   proxy: string;
   preProxyMode?: "none" | "local-clash" | "node";
   preProxyType?: string;
-  /** Optional upstream transit proxy ("host:port[:user:pass]" or sing-box share URI). */
+  /** Optional upstream transit proxy ("host:port[:user:pass]" or Mihomo share URI). */
   preProxy?: string;
   proxyError?: string;
   username: string;
@@ -1573,7 +1609,7 @@ export async function deleteAgentConversation(id: string): Promise<void> {
 
 export interface LocalNetworkSettingsView {
   localClashUrl: string;
-  routeNodesViaSingBox: boolean;
+  routeNodesViaMihomo: boolean;
 }
 
 export interface DetectedLocalProxyView {

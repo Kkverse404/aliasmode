@@ -201,11 +201,43 @@ function mergedResponse(
   };
 }
 
+function isLocalClashToken(value: unknown, depth = 0): boolean {
+  if (depth > 4 || value === null || value === undefined) return false;
+  if (typeof value === "string") {
+    const norm = value.trim().toLowerCase();
+    return norm === "local-clash" || norm === "local-clash://";
+  }
+  if (Array.isArray(value)) return value.some((item) => isLocalClashToken(item, depth + 1));
+  if (typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).some((item) => isLocalClashToken(item, depth + 1));
+  }
+  return false;
+}
+
+function isLocalClashProxyLike(proxy: unknown, depth = 0): boolean {
+  if (depth > 4 || proxy === null || proxy === undefined) return false;
+  if (isLocalClashToken(proxy)) return true;
+  if (typeof proxy !== "object" || Array.isArray(proxy)) return false;
+  const p = proxy as Record<string, unknown>;
+  if (isLocalClashToken(p.type) || isLocalClashToken(p.mode) || isLocalClashToken(p.uri)) {
+    return true;
+  }
+  if (p.mode !== undefined && typeof p.mode !== "string") {
+    return true;
+  }
+  return p.preProxy ? isLocalClashProxyLike(p.preProxy, depth + 1) : false;
+}
+
 export async function runProxyReplacements(
   client: ProxyReplacementCloudClient | Pick<CloudClient, "replaceProfileProxies">,
   input: unknown,
 ): Promise<ProxyReplacementsResponse> {
   const { dryRun, replacements } = normalizeInput(input);
+  for (const row of replacements) {
+    if (isObject(row) && isLocalClashProxyLike(row.proxy)) {
+      inputError("Local Clash proxy is only available in Local mode");
+    }
+  }
   const preflight = await client.replaceProfileProxies({ dryRun: true, replacements });
   const preflightResults = orderedResults(preflight, true, replacements.length);
   if (dryRun) return mergedResponse(true, preflightResults, missingUsernamesFor(preflightResults, replacements));

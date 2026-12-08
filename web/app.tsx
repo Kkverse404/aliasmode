@@ -17,7 +17,7 @@ import { CartIcon, ProxyProviderOffer, ProxyStoreContext, proxyOfferUrl, type Pr
 import { StorePage, useCloudStore } from "./store.tsx";
 import { trackStoreEvent, useStoreEvents } from "./store-events.ts";
 import { TrashPage } from "./trash.tsx";
-import { isSingBoxType, parsePastedProxy } from "./proxy-input.ts";
+import { isMihomoType, isMihomoUriType, parsePastedProxy } from "./proxy-input.ts";
 import { ScriptRunPanel, ScriptsPage } from "./scripts.tsx";
 import { I18nProvider, availableLanguages, languageNativeName, useTranslation } from "./i18n.tsx";
 import { localeTimezoneMismatch } from "../profile-locale.ts";
@@ -73,8 +73,10 @@ import {
   fetchLogs,
   fetchDiagnose,
   checkProxy,
+  checkSavedProfileProxy,
   fetchLocalNetwork,
   fetchProxyPool,
+  revealProxyPoolNode,
   fetchWebDavSync,
   ProxyCheckError,
   type LocalNetworkSettingsView,
@@ -1154,9 +1156,11 @@ async function storeDesktopCloudCredentials(
 const BLANK_FORM = {
   name: "", engine: "chromium" as "chromium" | "firefox", chromiumRuntime: "" as "" | "aliasmode", group: "", platform: "",
   proxyMode: "direct" as "direct" | "local-clash" | "node",
-  proxyType: "http", host: "", port: "", user: "", pass: "", uri: "",
+  proxyType: "http", host: "", port: "", user: "", pass: "", uri: "", proxyLabel: "",
+  mihomo: undefined as Record<string, unknown> | undefined,
   preProxyMode: "none" as "none" | "local-clash" | "node",
   preProxyType: "http", preProxy: "",
+  preProxyMihomo: undefined as { type: string; host: string; port: string; uri?: string; label?: string; mihomo: Record<string, unknown> } | undefined,
   screen: "", platformOs: "", customNo: "", username: "", password: "", email: "", emailPassword: "", twofa: "",
 };
 
@@ -1306,7 +1310,7 @@ function App() {
   // Edit stay dialogs: short forms, and a page felt like too much ceremony.
   const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent" | "sync" | "ops">("profiles");
   const [webdavConfig, setWebdavConfig] = useState<WebDavSyncPublicConfigView | null>(null);
-  const [localNetwork, setLocalNetwork] = useState<LocalNetworkSettingsView>({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaSingBox: true });
+  const [localNetwork, setLocalNetwork] = useState<LocalNetworkSettingsView>({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaMihomo: true });
   const [scriptRunOpen, setScriptRunOpen] = useState(false);
   const [scriptRunProfiles, setScriptRunProfiles] = useState<UiProfile[]>([]);
   const [showCreate, setShowCreate] = useState(false);
@@ -1423,6 +1427,12 @@ function App() {
   const [editHardware, setEditHardware] = useState<{ gpu?: string; cores?: number } | undefined>();
   const [timezoneBusy, setTimezoneBusy] = useState(false);
   const editFetchId = useRef<string | null>(null);
+  const createPrimaryRevealSeqRef = useRef(0);
+  const createPreRevealSeqRef = useRef(0);
+  const editPrimaryRevealSeqRef = useRef(0);
+  const editPreRevealSeqRef = useRef(0);
+  const [editProxyMihomo, setEditProxyMihomo] = useState<{ type: string; host: string; port: string; uri?: string; label?: string; mihomo: Record<string, unknown> } | null>(null);
+  const [editPreProxyMihomo, setEditPreProxyMihomo] = useState<{ type: string; host: string; port: string; uri?: string; label?: string; mihomo: Record<string, unknown> } | null>(null);
   const [editMobile, setEditMobile] = useState<NonNullable<EditProfile["desktopConversion"]> | null>(null);
   const [editTotp, setEditTotp] = useState<{ code: string; secs: number } | null>(null);
   const [twoFaFlash, setTwoFaFlash] = useState<{ id: string; code: string } | null>(null);
@@ -2447,15 +2457,24 @@ function App() {
   const editSerial = editId ? profiles.find((profile) => profile.id === editId)?.serial ?? null : null;
   const editRunning = editId ? profiles.find((profile) => profile.id === editId)?.running === true : false;
   const createHasProxy = form.proxyMode === "local-clash"
-    || (form.proxyMode === "node" && !!(form.uri.trim() || form.host.trim() || form.port.trim() || form.user.trim() || form.pass));
+    || (form.proxyMode === "node" && (
+      form.mihomo
+        ? !!form.host.trim()
+        : isMihomoType(form.proxyType)
+          ? !!form.uri.trim()
+          : !!(form.host.trim() || form.port.trim() || form.user.trim() || form.pass)
+    ));
   const editHasProxy = editForm.proxyMode === "local-clash"
     || (editForm.proxyMode !== "direct" && !!(editForm.proxy ?? "").trim());
-  const editProxyChanged = (editForm.proxyMode ?? "direct") !== editInitialProxy.proxyMode
+  const editPrimaryProxyChanged = (editForm.proxyMode ?? "direct") !== editInitialProxy.proxyMode
     || (editForm.proxy ?? "") !== editInitialProxy.proxy
     || (editHasProxy && editForm.proxyMode === "node" && editForm.proxyType !== editInitialProxy.proxyType)
-    || (editForm.preProxyMode ?? "none") !== editInitialProxy.preProxyMode
+    || editProxyMihomo !== null;
+  const editPreProxyChanged = (editForm.preProxyMode ?? "none") !== editInitialProxy.preProxyMode
     || (editForm.preProxy ?? "") !== editInitialProxy.preProxy
-    || (!!(editForm.preProxy ?? "").trim() && editForm.preProxyType !== editInitialProxy.preProxyType);
+    || (!!(editForm.preProxy ?? "").trim() && editForm.preProxyType !== editInitialProxy.preProxyType)
+    || editPreProxyMihomo !== null;
+  const editProxyChanged = editPrimaryProxyChanged || editPreProxyChanged;
 
   const pastedRecordCount = bulkText.trim() ? countPastedRecords(bulkText) : null;
 
@@ -2794,20 +2813,78 @@ function App() {
   const setF = (k: keyof typeof BLANK_FORM, v: string) => {
     if (k === "proxyType" || k === "host" || k === "port" || k === "user" || k === "pass") {
       resetCreateProxyCheck();
+      createPrimaryRevealSeqRef.current++;
     } else if (k === "uri" || k === "preProxy" || k === "preProxyType" || k === "proxyMode" || k === "preProxyMode") {
       resetCreateProxyCheck();
+      if (k === "uri" || k === "proxyMode") createPrimaryRevealSeqRef.current++;
+      if (k === "preProxy" || k === "preProxyType" || k === "preProxyMode" || k === "proxyMode") createPreRevealSeqRef.current++;
     }
-    setForm((f) => ({ ...f, [k]: v }));
+    setForm((f) => {
+      if (k === "proxyType") {
+        // Switching protocol clears stale URI / host / native mihomo fields (P1-2 & P2-3 fix).
+        const nextIsMihomo = isMihomoType(v);
+        const prevIsMihomo = isMihomoType(f.proxyType);
+        return {
+          ...f,
+          proxyType: v,
+          mihomo: undefined,
+          proxyLabel: "",
+          ...(nextIsMihomo || prevIsMihomo ? { uri: "", host: "", port: "", user: "", pass: "" } : {}),
+        };
+      }
+      if (k === "host" || k === "port") {
+        // Preserve native mihomo config (e.g. TUIC v4 / Snell) when editing host/port without silently falling back on invalid/empty port (P2-3 / P2-5 fix).
+        if (f.mihomo) {
+          const parsedPort = v.trim() !== "" && /^\d+$/.test(v.trim()) ? Number(v.trim()) : v;
+          const nextMihomo = {
+            ...f.mihomo,
+            ...(k === "host" ? { server: v } : { port: parsedPort }),
+          };
+          return { ...f, [k]: v, uri: "", mihomo: nextMihomo };
+        }
+        return { ...f, [k]: v, uri: "", mihomo: undefined };
+      }
+      if (k === "user" || k === "pass") {
+        return { ...f, [k]: v, uri: "", mihomo: undefined };
+      }
+      if (k === "uri") {
+        return { ...f, uri: v, mihomo: undefined, proxyLabel: "" };
+      }
+      if (k === "preProxy") {
+        const trimmed = v.trim();
+        const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+        const nextPreType = schemeMatch
+          ? schemeMatch[1]!.toLowerCase()
+          : (isMihomoType(f.preProxyType) ? "http" : f.preProxyType);
+        return { ...f, preProxy: v, preProxyType: nextPreType, preProxyMihomo: undefined };
+      }
+      if (k === "preProxyType") {
+        return { ...f, preProxyType: v, preProxyMihomo: undefined };
+      }
+      return { ...f, [k]: v };
+    });
   };
   const loadPoolNodesForPicker = () => {
-    if (appMode?.legacyRemote) return;
+    if (appMode?.legacyRemote || isCloudMode) {
+      setPoolPickerNodes([]);
+      return;
+    }
     fetchProxyPool().then((state) => setPoolPickerNodes(state.nodes)).catch(() => {});
     fetchLocalNetwork().then((res) => setLocalNetwork(res.settings)).catch(() => {});
   };
-  const sortedPickerNodes = useMemo(() => sortNodesForPicker(poolPickerNodes), [poolPickerNodes]);
+  const sortedPickerNodes = useMemo(
+    () => sortNodesForPicker(
+      isCloudMode
+        ? poolPickerNodes.filter((n) => !(isMihomoType(n.type) && !isMihomoUriType(n.type)))
+        : poolPickerNodes,
+    ),
+    [poolPickerNodes, isCloudMode],
+  );
   // Open prefilled with the folder you're browsing; close always resets so a
   // cancelled draft never leaks into the next open.
   const openCreate = () => {
+    createPrimaryRevealSeqRef.current++;
+    createPreRevealSeqRef.current++;
     resetCreateProxyCheck();
     loadPoolNodesForPicker();
     setForm({ ...BLANK_FORM, engine: appMode?.defaultEngine ?? "chromium", chromiumRuntime: appMode?.defaultChromiumRuntime ?? "", group: group !== "all" && (!isCloudMode || editableGroups.includes(group)) ? group : "" });
@@ -2820,27 +2897,40 @@ function App() {
   const closeCreate = () => {
     resetCreateProxyCheck();
     setShowCreate(false);
+    createPrimaryRevealSeqRef.current++;
+    createPreRevealSeqRef.current++;
     setForm(BLANK_FORM);
     setProxyPaste("");
     setProxyPasteOk(null);
     setCreateErr(null);
   };
-  const applyProxyPaste = (raw: string) => {
+  const applyProxyPaste = (
+    raw: string,
+    overrideType?: string,
+    mihomo?: Record<string, unknown>,
+    label?: string,
+    fromPoolPicker = false,
+  ) => {
     try {
-      const parsed = parsePastedProxy(raw, form.proxyType === "socks5" ? "socks5" : "http");
+      if (!fromPoolPicker) createPrimaryRevealSeqRef.current++;
+      const effectiveType = overrideType ?? form.proxyType;
+      const fallbackType = effectiveType === "https" ? "https" : effectiveType === "socks5" ? "socks5" : "http";
+      const parsed = parsePastedProxy(raw, fallbackType);
       resetCreateProxyCheck();
       setForm((current) => ({
         ...current,
         proxyMode: "node",
-        proxyType: parsed.type,
+        proxyType: mihomo && overrideType ? overrideType : parsed.type,
         host: parsed.host,
         port: parsed.port,
         user: parsed.user,
         pass: parsed.pass,
         uri: parsed.uri ?? "",
+        proxyLabel: label ?? parsed.label ?? "",
+        mihomo,
       }));
       setProxyPaste("");
-      setProxyPasteOk(`✓ ${parsed.type.toUpperCase()} proxy fields filled`);
+      setProxyPasteOk(`✓ ${(mihomo && overrideType ? overrideType : parsed.type).toUpperCase()} proxy fields filled`);
       setCreateErr(null);
     } catch (error) {
       setProxyPasteOk(null);
@@ -2849,14 +2939,44 @@ function App() {
   };
   const buildCreateProxyPayload = (): ProxyCheckInput | null => {
     if (form.proxyMode === "direct") return null;
-    if (form.proxyMode === "local-clash") return { mode: "local-clash" };
+    if (form.proxyMode === "local-clash") {
+      if (isCloudMode) throw new Error("Local Clash proxy is only available in Local mode");
+      return { mode: "local-clash" };
+    }
     const preRaw = form.preProxy.trim();
-    const preProxy: ProxyCheckInput | null = form.preProxyMode === "local-clash"
+    const preFallback = form.preProxyType === "https" ? "https" : form.preProxyType === "socks5" ? "socks5" : "http";
+    const preProxy: ProxyCheckInput | null = isCloudMode
+      ? null
+      : form.preProxyMode === "local-clash"
       ? { mode: "local-clash" }
-      : form.preProxyMode === "node" && preRaw
-        ? parsePastedProxy(preRaw, form.preProxyType === "socks5" ? "socks5" : "http")
-        : null;
-    if (isSingBoxType(form.proxyType) || form.uri.trim()) {
+      : form.preProxyMode === "node" && form.preProxyMihomo
+        ? ({
+            type: form.preProxyMihomo.type,
+            host: form.preProxyMihomo.host,
+            port: form.preProxyMihomo.port,
+            user: "",
+            pass: "",
+            ...(form.preProxyMihomo.uri ? { uri: form.preProxyMihomo.uri } : {}),
+            ...(form.preProxyMihomo.label ? { label: form.preProxyMihomo.label } : {}),
+            mihomo: form.preProxyMihomo.mihomo,
+          } as ProxyCheckInput)
+        : form.preProxyMode === "node" && preRaw
+          ? parsePastedProxy(preRaw, preFallback)
+          : null;
+    if (form.mihomo && form.host.trim()) {
+      return {
+        type: form.proxyType,
+        host: form.host,
+        port: form.port,
+        user: form.user,
+        pass: form.pass,
+        ...(form.uri.trim() ? { uri: form.uri.trim() } : {}),
+        ...(form.proxyLabel.trim() ? { label: form.proxyLabel.trim() } : {}),
+        mihomo: form.mihomo,
+        ...(preProxy ? { preProxy } : {}),
+      } as ProxyCheckInput;
+    }
+    if (isMihomoType(form.proxyType)) {
       const uri = form.uri.trim();
       if (!uri) return null;
       const parsed = parsePastedProxy(uri);
@@ -2874,10 +2994,6 @@ function App() {
   };
   const checkCreateProxy = async () => {
     const generation = ++createProxyCheckGeneration.current;
-    if (form.proxyMode === "node" && form.proxyType === "https" && form.preProxyMode === "none") {
-      setCreateProxyCheck({ checking: false, result: null, error: "unavailable" });
-      return;
-    }
     setCreateProxyCheck({ checking: true, result: null, error: null });
     let proxy: ProxyCheckInput | null;
     try {
@@ -2908,6 +3024,16 @@ function App() {
     setCreating(true);
     setCreateErr(null);
     try {
+      // Native URI-less protocols (snell, ssr, hysteria, ssh, mieru) require selecting from Node Pool rather than silently creating a direct profile (P2-5 / R8 P2-6 fix).
+      if (form.proxyMode === "node" && isMihomoType(form.proxyType) && !isMihomoUriType(form.proxyType) && !form.mihomo) {
+        setCreateErr(t("{type} requires selecting a saved node from the Node Pool or importing Clash YAML first.", { type: form.proxyType }));
+        return;
+      }
+      // Reject partial host/port/credential input (e.g. cleared Host with non-empty Port/User/Pass) instead of silently creating a direct profile (P3-3 / R8 P2-6 / P3-5 fix).
+      if (form.proxyMode === "node" && !form.uri.trim() && !form.host.trim() && (form.port.trim() || form.user.trim() || form.pass)) {
+        setCreateErr(t("Proxy host is required"));
+        return;
+      }
       const proxyPayload = createHasProxy ? buildCreateProxyPayload() : null;
       const r = await createProfile({
         name: form.name,
@@ -2947,21 +3073,53 @@ function App() {
     if (k === "proxy" || k === "proxyType") {
       resetEditProxyCheck();
       setTimezoneBusy(false);
+      editPrimaryRevealSeqRef.current++;
+      setEditProxyMihomo(null);
     } else if (k === "preProxy" || k === "preProxyType" || k === "proxyMode" || k === "preProxyMode") {
       resetEditProxyCheck();
       setTimezoneBusy(false);
+      if (k === "preProxy" || k === "preProxyType") {
+        editPreRevealSeqRef.current++;
+        setEditPreProxyMihomo(null);
+      }
+      if (k === "proxyMode") {
+        editPrimaryRevealSeqRef.current++;
+        editPreRevealSeqRef.current++;
+      }
+      if (k === "preProxyMode") {
+        editPreRevealSeqRef.current++;
+      }
     }
-    setEditForm((f) => ({ ...f, [k]: v }));
+    setEditForm((f) => {
+      if (k === "proxyType" && f.proxyType !== v && (isMihomoType(v) || isMihomoType(f.proxyType ?? ""))) {
+        return { ...f, proxyType: v, proxy: "" };
+      }
+      if (k === "preProxy") {
+        // When manually replacing a Mihomo preProxy with a plain host:port[:u:p] string, reset stale Mihomo preProxyType back to "http" (P1-6 fix).
+        const trimmed = v.trim();
+        const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+        const currentPreType = f.preProxyType ?? "http";
+        const nextPreType = schemeMatch
+          ? schemeMatch[1]!.toLowerCase()
+          : (isMihomoType(currentPreType) ? "http" : currentPreType);
+        return { ...f, preProxy: v, preProxyType: nextPreType };
+      }
+      return { ...f, [k]: v };
+    });
   };
   // The dialog opens on the click; the detail fetch fills it in when it lands.
   // The ref discards a stale response if the operator has moved on meanwhile.
   const openEdit = (id: string) => {
+    editPrimaryRevealSeqRef.current++;
+    editPreRevealSeqRef.current++;
     resetEditProxyCheck();
     loadPoolNodesForPicker();
     setActionErr(null);
     editFetchId.current = id;
     setEditId(id);
     setEditForm({});
+    setEditProxyMihomo(null);
+    setEditPreProxyMihomo(null);
     setEditInitialFingerprint({});
     setEditExts([]);
     setEditInitialExts([]);
@@ -2997,6 +3155,8 @@ function App() {
           cores: p.cores ?? "",
           fingerprintSeed: p.fingerprintSeed ?? "",
         });
+        setEditProxyMihomo(null);
+        setEditPreProxyMihomo(null);
         setEditInitialProxy({
           proxyMode: resolvedProxyMode,
           proxy: p.proxy,
@@ -3025,8 +3185,12 @@ function App() {
     })();
   };
   const closeEdit = () => {
+    editPrimaryRevealSeqRef.current++;
+    editPreRevealSeqRef.current++;
     resetEditProxyCheck();
     editFetchId.current = null;
+    setEditProxyMihomo(null);
+    setEditPreProxyMihomo(null);
     setEditId(null);
     setEditExpectedVersion(null);
     setEditLive(false);
@@ -3046,26 +3210,119 @@ function App() {
     const generation = ++editProxyCheckGeneration.current;
     const mode = editForm.proxyMode ?? "node";
     if (mode === "direct") return;
+    setEditProxyCheck({ checking: true, result: null, error: null });
+
+    const primaryChanged = (editForm.proxyMode ?? "direct") !== editInitialProxy.proxyMode
+      || (editForm.proxy ?? "") !== editInitialProxy.proxy
+      || (editHasProxy && editForm.proxyMode === "node" && editForm.proxyType !== editInitialProxy.proxyType)
+      || editProxyMihomo !== null;
+    const preChanged = (editForm.preProxyMode ?? "none") !== editInitialProxy.preProxyMode
+      || (editForm.preProxy ?? "") !== editInitialProxy.preProxy
+      || (!!(editForm.preProxy ?? "").trim() && editForm.preProxyType !== editInitialProxy.preProxyType)
+      || editPreProxyMihomo !== null;
+
+    // When either hop is unmodified on a saved profile, check server-side via /profiles/:id/check-proxy
+    // so saved URI-less native Mihomo configs are never downgraded or lost (P1-7 / P2-5 / P2-8 fix).
+    if (editId && (!primaryChanged || !preChanged)) {
+      const overrides: Record<string, unknown> = {};
+      if (primaryChanged) {
+        overrides.proxyMode = mode;
+        overrides.proxyType = editForm.proxyType ?? "http";
+        if (mode === "node") {
+          overrides.proxy = editProxyMihomo
+            ? {
+                type: editProxyMihomo.type,
+                host: editProxyMihomo.host,
+                port: editProxyMihomo.port,
+                user: "",
+                pass: "",
+                ...(editProxyMihomo.uri ? { uri: editProxyMihomo.uri } : {}),
+                ...(editProxyMihomo.label ? { label: editProxyMihomo.label } : {}),
+                mihomo: editProxyMihomo.mihomo,
+              }
+            : (editForm.proxy ?? "");
+        }
+      }
+      if (preChanged && !isCloudMode) {
+        const preMode = editForm.preProxyMode ?? "none";
+        overrides.preProxyMode = preMode;
+        overrides.preProxyType = editForm.preProxyType ?? "http";
+        if (preMode === "node") {
+          overrides.preProxy = editPreProxyMihomo
+            ? {
+                type: editPreProxyMihomo.type,
+                host: editPreProxyMihomo.host,
+                port: editPreProxyMihomo.port,
+                user: "",
+                pass: "",
+                ...(editPreProxyMihomo.uri ? { uri: editPreProxyMihomo.uri } : {}),
+                ...(editPreProxyMihomo.label ? { label: editPreProxyMihomo.label } : {}),
+                mihomo: editPreProxyMihomo.mihomo,
+              }
+            : (editForm.preProxy ?? "");
+        }
+      }
+      try {
+        const result = await checkSavedProfileProxy(editId, overrides);
+        if (generation === editProxyCheckGeneration.current) {
+          setEditProxyCheck({ checking: false, result, error: null });
+        }
+      } catch (error) {
+        if (generation === editProxyCheckGeneration.current) {
+          setEditProxyCheck({
+            checking: false,
+            result: null,
+            error: error instanceof ProxyCheckError ? error.kind : "unavailable",
+          });
+        }
+      }
+      return;
+    }
     const value = editForm.proxy ?? "";
     const preMode = editForm.preProxyMode ?? "none";
     const preValue = (editForm.preProxy ?? "").trim();
-    if (mode === "node" && preMode === "none" && (editForm.proxyType === "https" || /^\s*https:\/\//i.test(value))) {
-      setEditProxyCheck({ checking: false, result: null, error: "unavailable" });
-      return;
-    }
-    setEditProxyCheck({ checking: true, result: null, error: null });
     let proxy: ProxyCheckInput;
     try {
       if (mode === "local-clash") {
         proxy = { mode: "local-clash" };
       } else {
-        const parsed = parsePastedProxy(value, editForm.proxyType === "socks5" ? "socks5" : "http");
+        if (!editProxyMihomo && isMihomoType(editForm.proxyType ?? "") && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value.trim())) {
+          throw new Error("invalid");
+        }
+        const defaultType = editForm.proxyType === "https" ? "https" : editForm.proxyType === "socks5" ? "socks5" : "http";
+        const primary: ProxyCheckInput = editProxyMihomo
+          ? ({
+              type: editProxyMihomo.type,
+              host: editProxyMihomo.host,
+              port: editProxyMihomo.port,
+              user: "",
+              pass: "",
+              ...(editProxyMihomo.uri ? { uri: editProxyMihomo.uri } : {}),
+              ...(editProxyMihomo.label ? { label: editProxyMihomo.label } : {}),
+              mihomo: editProxyMihomo.mihomo,
+            } as ProxyCheckInput)
+          : parsePastedProxy(value, defaultType);
+        if (preMode === "node" && preValue && !editPreProxyMihomo && isMihomoType(editForm.preProxyType ?? "") && !/^[a-z][a-z0-9+.-]*:\/\//i.test(preValue)) {
+          throw new Error("invalid");
+        }
+        const preDefaultType = editForm.preProxyType === "https" ? "https" : editForm.preProxyType === "socks5" ? "socks5" : "http";
         const preProxy: ProxyCheckInput | null = preMode === "local-clash"
           ? { mode: "local-clash" }
-          : preMode === "node" && preValue
-            ? parsePastedProxy(preValue, editForm.preProxyType === "socks5" ? "socks5" : "http")
-            : null;
-        proxy = { ...parsed, ...(preProxy ? { preProxy } : {}) };
+          : preMode === "node" && editPreProxyMihomo
+            ? ({
+                type: editPreProxyMihomo.type,
+                host: editPreProxyMihomo.host,
+                port: editPreProxyMihomo.port,
+                user: "",
+                pass: "",
+                ...(editPreProxyMihomo.uri ? { uri: editPreProxyMihomo.uri } : {}),
+                ...(editPreProxyMihomo.label ? { label: editPreProxyMihomo.label } : {}),
+                mihomo: editPreProxyMihomo.mihomo,
+              } as ProxyCheckInput)
+            : preMode === "node" && preValue
+              ? parsePastedProxy(preValue, preDefaultType)
+              : null;
+        proxy = { ...primary, ...(preProxy ? { preProxy } : {}) };
       }
     } catch {
       if (generation === editProxyCheckGeneration.current) {
@@ -3112,18 +3369,96 @@ function App() {
       .filter(([key, value]) => editForm[key] !== value)
       .map(([key]) => [key, editForm[key] ?? ""]));
     if (Object.keys(fingerprintEdits).length && !confirm(t(FINGERPRINT_EDIT_WARNING))) return;
+    const nextProxyMode = editForm.proxyMode ?? "direct";
+    const nextProxyValue = (editForm.proxy ?? "").trim();
+    const nextPreProxyMode = nextProxyMode === "node" ? (editForm.preProxyMode ?? "none") : "none";
+    const nextPreProxyValue = nextPreProxyMode === "node" ? (editForm.preProxy ?? "").trim() : "";
+    const hadSavedProxy = (editInitialProxy.proxyMode === "node" && Boolean(editInitialProxy.proxy.trim()))
+      || editInitialProxy.proxyMode === "local-clash";
+    const removesSavedProxy = hadSavedProxy && (
+      nextProxyMode === "direct"
+      || (nextProxyMode === "node" && !nextProxyValue)
+      || (editInitialProxy.proxyMode === "node" && nextProxyMode === "local-clash")
+    );
+    const hadSavedPreProxy = (editInitialProxy.preProxyMode === "node" && Boolean(editInitialProxy.preProxy.trim()))
+      || editInitialProxy.preProxyMode === "local-clash";
+    const removesSavedPreProxy = hadSavedPreProxy && (
+      nextPreProxyMode === "none"
+      || (nextPreProxyMode === "node" && !nextPreProxyValue)
+      || (editInitialProxy.preProxyMode === "node" && nextPreProxyMode === "local-clash")
+    );
+    if ((removesSavedProxy || removesSavedPreProxy) && !confirm(t("This will remove the saved proxy configuration from this profile. Continue?"))) return;
+    // Native URI-less protocols (snell, ssr, hysteria, ssh, mieru) require selecting from Node Pool rather than hitting HTTP 500 on save (R13 P2-9 / R14 P2-6 fix: gate primary & pre-proxy independently).
+    if (
+      editPrimaryProxyChanged
+      && nextProxyMode === "node"
+      && isMihomoType(editForm.proxyType ?? "")
+      && !isMihomoUriType(editForm.proxyType ?? "")
+      && !editProxyMihomo
+    ) {
+      setEditErr(t("{type} requires selecting a saved node from the Node Pool or importing Clash YAML first.", { type: editForm.proxyType ?? "" }));
+      return;
+    }
+    if (
+      editPreProxyChanged
+      && !isCloudMode
+      && nextProxyMode === "node"
+      && nextPreProxyMode === "node"
+      && isMihomoType(editForm.preProxyType ?? "")
+      && !isMihomoUriType(editForm.preProxyType ?? "")
+      && !editPreProxyMihomo
+    ) {
+      setEditErr(t("{type} requires selecting a saved node from the Node Pool or importing Clash YAML first.", { type: editForm.preProxyType ?? "" }));
+      return;
+    }
     setEditSaving(true);
     setEditErr(null);
     try {
       if (isCloudMode && !editLive && editExpectedVersion === null) throw new Error("Cloud profile version is missing; close and reopen Edit");
+      const proxyPayloadFields = editProxyChanged
+        ? (isCloudMode
+            ? {
+                proxy: editForm.proxyMode === "node" ? (editForm.proxy ?? "") : "",
+                proxyType: editForm.proxyType ?? "http",
+              }
+            : {
+                proxyMode: editForm.proxyMode ?? "direct",
+                proxy: editForm.proxyMode === "node"
+                  ? (editProxyMihomo
+                      ? {
+                          type: editProxyMihomo.type,
+                          host: editProxyMihomo.host,
+                          port: editProxyMihomo.port,
+                          user: "",
+                          pass: "",
+                          ...(editProxyMihomo.uri ? { uri: editProxyMihomo.uri } : {}),
+                          ...(editProxyMihomo.label ? { label: editProxyMihomo.label } : {}),
+                          mihomo: editProxyMihomo.mihomo,
+                        }
+                      : (editForm.proxy ?? ""))
+                  : "",
+                proxyType: editForm.proxyType ?? "http",
+                preProxyMode: editForm.proxyMode === "node" ? (editForm.preProxyMode ?? "none") : "none",
+                preProxy: editForm.proxyMode === "node" && editForm.preProxyMode === "node"
+                  ? (editPreProxyMihomo
+                      ? {
+                          type: editPreProxyMihomo.type,
+                          host: editPreProxyMihomo.host,
+                          port: editPreProxyMihomo.port,
+                          user: "",
+                          pass: "",
+                          ...(editPreProxyMihomo.uri ? { uri: editPreProxyMihomo.uri } : {}),
+                          ...(editPreProxyMihomo.label ? { label: editPreProxyMihomo.label } : {}),
+                          mihomo: editPreProxyMihomo.mihomo,
+                        }
+                      : (editForm.preProxy ?? ""))
+                  : "",
+                preProxyType: editForm.preProxyType ?? "http",
+              })
+        : {};
       const r = await updateProfile(editId, {
         name: editForm.name ?? "", group: editForm.group ?? "", platform: editForm.platform ?? "",
-        proxyMode: editForm.proxyMode ?? "direct",
-        proxy: editForm.proxyMode === "node" ? (editForm.proxy ?? "") : "",
-        proxyType: editForm.proxyType ?? "http",
-        preProxyMode: editForm.proxyMode === "node" ? (editForm.preProxyMode ?? "none") : "none",
-        preProxy: editForm.proxyMode === "node" && editForm.preProxyMode === "node" ? (editForm.preProxy ?? "") : "",
-        preProxyType: editForm.preProxyType ?? "http",
+        ...proxyPayloadFields,
         username: editForm.username ?? "", password: editForm.password ?? "",
         email: editForm.email ?? "", emailPassword: editForm.emailPassword ?? "", twofa: editForm.twofa ?? "",
         tags: editForm.tags ?? "", ...fingerprintEdits,
@@ -4977,11 +5312,17 @@ function App() {
                 </summary>
                 <div className="proxy-settings">
                   <div className="segmented" role="radiogroup" aria-label={t("Network mode")}>
-                    {([
-                      { key: "direct", label: "Direct (no proxy)" },
-                      { key: "local-clash", label: "Local Clash" },
-                      { key: "node", label: "Proxy node" },
-                    ] as const).map((opt) => (
+                    {(isCloudMode
+                      ? ([
+                          { key: "direct", label: "Direct (no proxy)" },
+                          { key: "node", label: "Proxy node" },
+                        ] as const)
+                      : ([
+                          { key: "direct", label: "Direct (no proxy)" },
+                          { key: "local-clash", label: "Local Clash" },
+                          { key: "node", label: "Proxy node" },
+                        ] as const)
+                    ).map((opt) => (
                       <button
                         key={opt.key}
                         type="button"
@@ -5007,12 +5348,19 @@ function App() {
 
                   {form.proxyMode === "node" && (
                     <>
-                      {poolPickerNodes.length > 0 && (
+                      {sortedPickerNodes.length > 0 && (
                         <label className="fld">
                           <span>{t("Pick from node pool")}</span>
                           <select value="" onChange={(e) => {
                             const node = poolPickerNodes.find((n) => n.id === e.target.value);
-                            if (node) applyProxyPaste(node.value);
+                            if (!node) return;
+                            const seq = ++createPrimaryRevealSeqRef.current;
+                            void revealProxyPoolNode(node.id).then((revealed) => {
+                              if (createPrimaryRevealSeqRef.current !== seq) return;
+                              applyProxyPaste(revealed.value, revealed.type, revealed.mihomo, revealed.label, true);
+                            }).catch((err) => {
+                              if (createPrimaryRevealSeqRef.current === seq) setCreateErr(String(err));
+                            });
                           }}>
                             <option value="">{t("Select a saved node…")}</option>
                             {sortedPickerNodes.map((n) => (
@@ -5054,12 +5402,18 @@ function App() {
                             <option value="hysteria2">hysteria2</option>
                             <option value="tuic">tuic</option>
                             <option value="wireguard">wireguard</option>
+                            <option value="anytls">anytls</option>
+                            <option value="snell">snell</option>
+                            <option value="ssr">ssr</option>
+                            <option value="hysteria">hysteria</option>
+                            <option value="ssh">ssh</option>
+                            <option value="mieru">mieru</option>
                           </select>
                         </label>
-                        {isSingBoxType(form.proxyType) ? (
+                        {isMihomoUriType(form.proxyType) && !(form.mihomo && !form.uri.trim()) ? (
                           <label className="fld grow">
                             <span>{t("Share URI")}</span>
-                            <input value={form.uri} placeholder={t("Paste vless://, vmess://, trojan://, ss://, hy2://, tuic://, or wg://")} onChange={(e) => setF("uri", e.target.value)} />
+                            <input value={form.uri} placeholder={t("Paste vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, or anytls://")} onChange={(e) => setF("uri", e.target.value)} />
                           </label>
                         ) : (
                           <>
@@ -5074,13 +5428,13 @@ function App() {
                           </>
                         )}
                       </div>
-                      {!isSingBoxType(form.proxyType) && (
+                      {!isMihomoType(form.proxyType) && (
                         <div className="fld-row">
                           <label className="fld grow"><span>{t("Proxy user")}</span><input value={form.user} onChange={(e) => setF("user", e.target.value)} /></label>
                           <label className="fld grow"><span>{t("Proxy pass")}</span><input type="password" value={form.pass} onChange={(e) => setF("pass", e.target.value)} /></label>
                         </div>
                       )}
-                      <details className="fingerprint-settings" open={form.preProxyMode !== "none"}>
+                      {!isCloudMode && <details className="fingerprint-settings" open={form.preProxyMode !== "none"}>
                         <summary>
                           <span>{t("Pre-proxy (chain routing)")}</span>
                           <span className="automatic-badge">
@@ -5116,12 +5470,34 @@ function App() {
                           )}
                           {form.preProxyMode === "node" && (
                             <>
-                              {poolPickerNodes.length > 0 && (
+                              {sortedPickerNodes.length > 0 && (
                                 <label className="fld">
                                   <span>{t("Pick from node pool")}</span>
                                   <select value="" onChange={(e) => {
                                     const node = poolPickerNodes.find((n) => n.id === e.target.value);
-                                    if (node) { setF("preProxyType", node.type); setF("preProxy", node.value); }
+                                    if (!node) return;
+                                    const seq = ++createPreRevealSeqRef.current;
+                                    void revealProxyPoolNode(node.id).then((revealed) => {
+                                      if (createPreRevealSeqRef.current !== seq) return;
+                                      resetCreateProxyCheck();
+                                      setForm((f) => ({
+                                        ...f,
+                                        preProxyType: revealed.type,
+                                        preProxy: revealed.value,
+                                        preProxyMihomo: revealed.mihomo
+                                          ? {
+                                              type: revealed.type,
+                                              host: node.host,
+                                              port: node.port,
+                                              ...(/^[a-z][a-z0-9+.-]*:\/\//i.test(revealed.value) ? { uri: revealed.value } : {}),
+                                              ...(revealed.label ? { label: revealed.label } : {}),
+                                              mihomo: revealed.mihomo,
+                                            }
+                                          : undefined,
+                                      }));
+                                    }).catch((err) => {
+                                      if (createPreRevealSeqRef.current === seq) setCreateErr(String(err));
+                                    });
                                   }}>
                                     <option value="">{t("Select a saved node…")}</option>
                                     {sortedPickerNodes.map((n) => (
@@ -5142,7 +5518,7 @@ function App() {
                             </>
                           )}
                         </div>
-                      </details>
+                      </details>}
                     </>
                   )}
 
@@ -5267,11 +5643,17 @@ function App() {
                   <div className="fld">
                     <span>{t("Network & Proxy")}</span>
                     <div className="segmented" role="radiogroup" aria-label={t("Network mode")}>
-                      {([
-                        { key: "direct", label: "Direct (no proxy)" },
-                        { key: "local-clash", label: "Local Clash" },
-                        { key: "node", label: "Proxy node" },
-                      ] as const).map((opt) => (
+                      {(isCloudMode
+                        ? ([
+                            { key: "direct", label: "Direct (no proxy)" },
+                            { key: "node", label: "Proxy node" },
+                          ] as const)
+                        : ([
+                            { key: "direct", label: "Direct (no proxy)" },
+                            { key: "local-clash", label: "Local Clash" },
+                            { key: "node", label: "Proxy node" },
+                          ] as const)
+                      ).map((opt) => (
                         <button
                           key={opt.key}
                           type="button"
@@ -5293,12 +5675,32 @@ function App() {
                   )}
                   {(editForm.proxyMode ?? "direct") === "node" && (
                     <>
-                      {poolPickerNodes.length > 0 && (
+                      {sortedPickerNodes.length > 0 && (
                         <label className="fld">
                           <span>{t("Pick from node pool")}</span>
                           <select value="" onChange={(e) => {
                             const node = poolPickerNodes.find((n) => n.id === e.target.value);
-                            if (node) { setEF("proxyType", node.type); setEF("proxy", node.value); }
+                            if (!node) return;
+                            const targetEditId = editId;
+                            const seq = ++editPrimaryRevealSeqRef.current;
+                            void revealProxyPoolNode(node.id).then((revealed) => {
+                              if (editFetchId.current !== targetEditId || editPrimaryRevealSeqRef.current !== seq) return;
+                              resetEditProxyCheck();
+                              setTimezoneBusy(false);
+                              setEditForm((f) => ({ ...f, proxyType: revealed.type, proxy: revealed.value }));
+                              setEditProxyMihomo(revealed.mihomo
+                                ? {
+                                    type: revealed.type,
+                                    host: node.host,
+                                    port: node.port,
+                                    ...(/^[a-z][a-z0-9+.-]*:\/\//i.test(revealed.value) ? { uri: revealed.value } : {}),
+                                    ...(revealed.label ? { label: revealed.label } : {}),
+                                    mihomo: revealed.mihomo,
+                                  }
+                                : null);
+                            }).catch((err) => {
+                              if (editFetchId.current === targetEditId && editPrimaryRevealSeqRef.current === seq) setEditErr(String(err));
+                            });
                           }}>
                             <option value="">{t("Select a saved node…")}</option>
                             {sortedPickerNodes.map((n) => (
@@ -5321,15 +5723,21 @@ function App() {
                             <option value="hysteria2">hysteria2</option>
                             <option value="tuic">tuic</option>
                             <option value="wireguard">wireguard</option>
+                            <option value="anytls">anytls</option>
+                            <option value="snell">snell</option>
+                            <option value="ssr">ssr</option>
+                            <option value="hysteria">hysteria</option>
+                            <option value="ssh">ssh</option>
+                            <option value="mieru">mieru</option>
                           </select>
                         </label>
                         <label className="fld grow">
                           <span>Proxy</span>
                           <input value={editForm.proxy ?? ""} placeholder="host:port:username:password or vless://..." onChange={(e) => setEF("proxy", e.target.value)} />
-                          <small>{t("Independent proxy routed via sing-box.exe (bypasses Clash TUN when DIRECT rule is set).")}</small>
+                          <small>{t("Independent proxy routed via Mihomo (bypasses Clash TUN when DIRECT rule is set).")}</small>
                         </label>
                       </div>
-                      <details className="fingerprint-settings" open={(editForm.preProxyMode ?? "none") !== "none"}>
+                      {!isCloudMode && <details className="fingerprint-settings" open={(editForm.preProxyMode ?? "none") !== "none"}>
                         <summary>
                           <span>{t("Pre-proxy (chain routing)")}</span>
                           <span className="automatic-badge">
@@ -5365,12 +5773,32 @@ function App() {
                           )}
                           {editForm.preProxyMode === "node" && (
                             <>
-                              {poolPickerNodes.length > 0 && (
+                              {sortedPickerNodes.length > 0 && (
                                 <label className="fld">
                                   <span>{t("Pick from node pool")}</span>
                                   <select value="" onChange={(e) => {
                                     const node = poolPickerNodes.find((n) => n.id === e.target.value);
-                                    if (node) { setEF("preProxyType", node.type); setEF("preProxy", node.value); }
+                                    if (!node) return;
+                                    const targetEditId = editId;
+                                    const seq = ++editPreRevealSeqRef.current;
+                                    void revealProxyPoolNode(node.id).then((revealed) => {
+                                      if (editFetchId.current !== targetEditId || editPreRevealSeqRef.current !== seq) return;
+                                      resetEditProxyCheck();
+                                      setTimezoneBusy(false);
+                                      setEditForm((f) => ({ ...f, preProxyType: revealed.type, preProxy: revealed.value }));
+                                      setEditPreProxyMihomo(revealed.mihomo
+                                        ? {
+                                            type: revealed.type,
+                                            host: node.host,
+                                            port: node.port,
+                                            ...(/^[a-z][a-z0-9+.-]*:\/\//i.test(revealed.value) ? { uri: revealed.value } : {}),
+                                            ...(revealed.label ? { label: revealed.label } : {}),
+                                            mihomo: revealed.mihomo,
+                                          }
+                                        : null);
+                                    }).catch((err) => {
+                                      if (editFetchId.current === targetEditId && editPreRevealSeqRef.current === seq) setEditErr(String(err));
+                                    });
                                   }}>
                                     <option value="">{t("Select a saved node…")}</option>
                                     {sortedPickerNodes.map((n) => (
@@ -5391,7 +5819,7 @@ function App() {
                             </>
                           )}
                         </div>
-                      </details>
+                      </details>}
                     </>
                   )}
                   {(editForm.proxyMode ?? "direct") !== "direct" && (

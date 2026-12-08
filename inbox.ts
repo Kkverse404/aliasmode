@@ -16,6 +16,7 @@ import type { ParsedProfileImport } from "./parse.ts";
 import { parseImportFile } from "./import-formats.ts";
 import { FP_BLOCK_KEYS } from "./fingerprint-attestation.ts";
 import { attachTimezones, type FetchLike } from "./geoip.ts";
+import { flattenProxyChain } from "./mihomo-config.ts";
 import { proxyIdentityKey } from "./proxy.ts";
 import type { Profile } from "./types.ts";
 import type { ProfileStore } from "./store.ts";
@@ -163,6 +164,7 @@ export async function prepareImportBuffers(
   exists: (id: string) => boolean = () => false,
   timezoneFetch?: FetchLike,
   saved: (id: string) => Profile | null = () => null,
+  rejectLocalClash = false,
 ): Promise<PreparedImportBatch> {
   let cookiesStripped = 0;
   let skipped = 0;
@@ -187,6 +189,9 @@ export async function prepareImportBuffers(
   for (const entry of collected) {
     if (seen.has(entry.profile.id)) problems.push(`${entry.source}: duplicate profile id ${entry.profile.id}`);
     seen.add(entry.profile.id);
+    if (rejectLocalClash && entry.profile.proxy && flattenProxyChain(entry.profile.proxy).some((hop) => hop.mode === "local-clash")) {
+      problems.push(`${entry.source}: profile ${entry.profile.id}: Local Clash proxy is only available in Local mode`);
+    }
     for (const issue of entry.validationErrors) problems.push(`${entry.source}: profile ${entry.profile.id}: ${issue}`);
   }
   if (problems.length) throw unsafeImportError(problems);
