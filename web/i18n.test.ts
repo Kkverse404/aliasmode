@@ -17,7 +17,7 @@ const tables = {
 // source, or the translation is dead.
 test("every zh-CN and zh-TW key is an English string used in the web source and ru-RU covers all Mihomo keys", async () => {
   const sources = await Promise.all(
-    ["app.tsx", "proxies.tsx", "webdav-sync.tsx", "maitian-ops.tsx", "scripts.tsx", "trash.tsx", "proxy-offer.tsx", "store.tsx", "services.tsx", "agent.tsx", "support.tsx", "markdown.tsx", "desktop-update-result.ts", "team-access.tsx", "confirm.tsx", "community.tsx"]
+    ["app.tsx", "proxies.tsx", "proxy-helpers.ts", "webdav-sync.tsx", "maitian-ops.tsx", "scripts.tsx", "trash.tsx", "agent.tsx", "markdown.tsx", "desktop-update-result.ts", "confirm.tsx"]
       .map((file) => Bun.file(new URL(`./${file}`, import.meta.url)).text()),
   );
   const source = sources.join("\n").replaceAll("\r\n", "\n");
@@ -53,12 +53,20 @@ test("every zh-CN and zh-TW key is an English string used in the web source and 
   expect(staleSingBox).toEqual([]);
 });
 
-test("zh-TW has every zh-CN key and the same placeholders", () => {
+test("zh-TW has every zh-CN key, uses Traditional Chinese, and profile terminology is unified", () => {
   const placeholders = (text: string) => (text.match(/\{\{?\w+\}\}?/g) ?? []).sort().join();
   const missing = Object.keys(tables["zh-CN"]).filter((key) => !(key in tables["zh-TW"]));
   expect(missing).toEqual([]);
   const mismatched = Object.entries(tables["zh-TW"]).filter(([key, value]) => !key.startsWith("language.") && placeholders(key) !== placeholders(value));
   expect(mismatched).toEqual([]);
+  // Unified Chinese profile terminology: "环境" in zh-CN, "環境" in zh-TW.
+  expect(Object.values(tables["zh-CN"]).filter((value) => value.includes("配置文件"))).toEqual([]);
+  expect(Object.values(tables["zh-TW"]).filter((value) => /(配置文件|配置檔案|設定檔)/.test(value))).toEqual([]);
+  // Previously Simplified-Chinese Mihomo/WebDAV/Plugin entries are localized to Traditional Chinese.
+  expect(tables["zh-TW"]["Node pool & subscriptions"]).toBe("節點池與訂閱");
+  expect(tables["zh-TW"]["WebDAV Sync & Network"]).toBe("WebDAV 同步與網路");
+  expect(tables["zh-TW"]["Ops Center"]).toBe("營運中心");
+  expect(tables["zh-TW"]["Built-in Plugins"]).toBe("內建外掛中心");
 });
 
 test("t() returns the translation for the active language", () => {

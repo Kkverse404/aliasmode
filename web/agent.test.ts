@@ -1,15 +1,7 @@
 import { expect, test } from "bun:test";
-import { agentTurns, clip, describeStep, filterConversations, formatMicroUsd, groupConversations, toolLabel } from "./agent.tsx";
+import { agentTurns, clip, describeStep, filterConversations, groupConversations, toolLabel } from "./agent.tsx";
 import { translate } from "./i18n.tsx";
 import { parseInline, parseMarkdown, safeHref, type MdBlock } from "./markdown.tsx";
-
-test("micro-USD shows dollars and cents, and a tiny charge as <$0.01", () => {
-  expect(formatMicroUsd(500_000)).toBe("$0.50");
-  expect(formatMicroUsd(320_000)).toBe("$0.32");
-  expect(formatMicroUsd(0)).toBe("$0.00");
-  expect(formatMicroUsd(1_200)).toBe("<$0.01");
-  expect(formatMicroUsd(12_400_000)).toBe("$12.40");
-});
 
 test("tool names read as short words, and long step text is cut", () => {
   expect(toolLabel("browser_navigate")).toBe("Navigate");

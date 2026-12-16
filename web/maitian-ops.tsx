@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "./i18n.tsx";
+import { useConfirm } from "./confirm.tsx";
 import {
   closeProfile,
   createMaitianAccount,
@@ -216,6 +217,13 @@ function episodeNeedsAttention(ep: MaitianEpisodeView): boolean {
 // 1. Settings -> Plugin Center Panel (内置插件中心：一键安装 / 启用 / 卸载)
 // ============================================================================
 
+const MAITIAN_PLUGIN_HIGHLIGHTS = [
+  "Multi-account operations matrix dashboard with one-click drill-down into each account workspace",
+  "Isolated ops.sqlite multi-account storage with one-click legacy Maitian directory import",
+  "Per-account isolated short-lived CDP workers for automated publishing and form filling",
+  "Scheduled background keep-alive, cookie persistence, project scanning, and 72h traffic & follower analytics",
+] as const;
+
 export function PluginCenterPanel({
   installedPlugins,
   onInstalledPluginsChange,
@@ -290,11 +298,11 @@ export function PluginCenterPanel({
     <>
       <h2 className="sect-title">{t("Built-in Plugins")}</h2>
       <p className="formnote" style={{ marginBottom: 12 }}>
-        按需启用官方内置业务模块。未安装任何插件时，AliasMode 保持纯粹干净的指纹浏览器（零额外侧边栏入口、零后台定时任务、零插件数据库文件）。
+        {t("Enable official built-in modules on demand. When no plugins are installed, AliasMode stays a clean fingerprint browser (zero extra sidebar items, zero background schedulers, zero plugin database files).")}
       </p>
       {err && <div className="modal-err" role="alert">{err}</div>}
       {loading && plugins.length === 0 ? (
-        <div className="settings-card"><div className="card-body"><p className="muted">正在加载插件中心…</p></div></div>
+        <div className="settings-card"><div className="card-body"><p className="muted">{t("Loading plugin center…")}</p></div></div>
       ) : (
         plugins.map((plugin) => {
           const isInst = plugin.installed || installedPlugins.includes(plugin.id);
@@ -304,19 +312,23 @@ export function PluginCenterPanel({
               <div className="ops-card-head">
                 <div className="ops-card-title">
                   <h3>
-                    {plugin.name}
+                    {plugin.id === "maitian-ops" ? t("Maitian Multi-Account Ops Center") : plugin.name}
                     <span className="chip mono">v{plugin.version}</span>
                     <span className={`ops-state-pill ${isInst ? "published" : ""}`}>
-                      {isInst ? "已安装并启用" : "未安装"}
+                      {isInst ? t("Installed & Enabled") : t("Not installed")}
                     </span>
                   </h3>
-                  <span className="muted" style={{ fontSize: 13 }}>{plugin.description}</span>
+                  <span className="muted" style={{ fontSize: 13 }}>
+                    {plugin.id === "maitian-ops"
+                      ? t("Manage multi-platform content accounts, scheduled publishing, keep-alive, and traffic analytics.")
+                      : plugin.description}
+                  </span>
                 </div>
               </div>
 
               <ul className="ops-plugin-highlights">
-                {plugin.highlights.map((line, idx) => (
-                  <li key={idx}>{line}</li>
+                {(plugin.id === "maitian-ops" ? MAITIAN_PLUGIN_HIGHLIGHTS : plugin.highlights).map((line, idx) => (
+                  <li key={idx}>{t(line)}</li>
                 ))}
               </ul>
 
@@ -324,22 +336,22 @@ export function PluginCenterPanel({
                 <>
                   <div className="ops-banner" style={{ padding: "10px 12px" }}>
                     <div style={{ fontSize: 12 }}>
-                      <strong>外部 maitian-plugin 适配器：</strong>{" "}
+                      <strong>{t("External maitian-plugin adapter:")}</strong>{" "}
                       {summary?.adapterFound ? (
-                        <span className="ops-delta up">已就绪 (v{summary.adapterVersion}) · {summary.adapterDir}</span>
+                        <span className="ops-delta up">{t("Ready (v{version}) · {dir}", { version: String(summary.adapterVersion ?? ""), dir: String(summary.adapterDir ?? "") })}</span>
                       ) : (
-                        <span className="ops-delta down">未探测到（可在运营中心配置目录）</span>
+                        <span className="ops-delta down">{t("Not detected (configure directory in Ops Center)")}</span>
                       )}
                       {typeof plugin.summary?.accountCount === "number" && (
                         <span className="muted" style={{ marginLeft: 12 }}>
-                          已纳管账号：{plugin.summary.accountCount} 套
+                          {t("Managed accounts: {count}", { count: plugin.summary.accountCount })}
                         </span>
                       )}
                     </div>
                   </div>
                   <div className="ops-toolbar-group">
                     <button type="button" className="btn primary" onClick={onOpenOpsCenter}>
-                      进入运营中心
+                      {t("Open Ops Center")}
                     </button>
                     <button
                       type="button"
@@ -350,17 +362,17 @@ export function PluginCenterPanel({
                         setUninstallTarget(plugin);
                       }}
                     >
-                      卸载插件…
+                      {t("Uninstall plugin…")}
                     </button>
                   </div>
                 </>
               ) : (
                 <>
                   <label className="fld">
-                    <span>外部 maitian-plugin 适配器目录（可选，留空自动探测本地麦田扩展目录）</span>
+                    <span>{t("External maitian-plugin adapter directory (optional; leave blank to auto-detect)")}</span>
                     <input
                       className="input mono"
-                      placeholder="例如 /path/to/maitian-plugin/0.5.1_0 或 C:\path\to\maitian-plugin"
+                      placeholder={t("e.g. /path/to/maitian-plugin/0.5.1_0 or C:/path/to/maitian-plugin")}
                       value={pluginDirInput}
                       onChange={(e) => setPluginDirInput(e.target.value)}
                     />
@@ -372,7 +384,7 @@ export function PluginCenterPanel({
                       disabled={busyId === plugin.id}
                       onClick={() => void doInstall(plugin)}
                     >
-                      {busyId === plugin.id ? "正在安装启用…" : "一键安装并启用"}
+                      {busyId === plugin.id ? t("Installing & enabling…") : t("Install & Enable")}
                     </button>
                   </div>
                 </>
@@ -386,11 +398,11 @@ export function PluginCenterPanel({
         <div className="modal-backdrop">
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="uninstall-plugin-title">
             <div className="modal-head" id="uninstall-plugin-title">
-              卸载「{uninstallTarget.name}」
+              {t("Uninstall “{name}”", { name: uninstallTarget.id === "maitian-ops" ? t("Maitian Multi-Account Ops Center") : uninstallTarget.name })}
               <button
                 type="button"
                 className="modal-close"
-                aria-label="Close"
+                aria-label={t("Close")}
                 disabled={busyId !== null}
                 onClick={() => setUninstallTarget(null)}
               >
@@ -399,7 +411,7 @@ export function PluginCenterPanel({
             </div>
             <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <p className="hint">
-                卸载后将立即停止所有后台保活、自动采数调度器及运行中的账号任务，并从侧边栏移除「运营中心」入口。请选择如何处理插件历史数据：
+                {t("Uninstalling stops all background keep-alive and auto-collection schedulers and removes Ops Center from the sidebar. Choose how to handle plugin history:")}
               </p>
               <label className="ops-choice-card">
                 <input
@@ -409,9 +421,9 @@ export function PluginCenterPanel({
                   onChange={() => setPurgeData(false)}
                 />
                 <div>
-                  <strong>保留运营历史数据（推荐）</strong>
+                  <strong>{t("Keep plugin history data (recommended)")}</strong>
                   <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                    保留独立库 plugins/maitian/ops.sqlite 中的账号配置、历史期数、粉丝曲线与播放复盘数据，后续重新安装即可无损恢复。
+                    {t("Keeps account configs, episodes, follower trends, and analytics in plugins/maitian/ops.sqlite so reinstalling restores everything losslessly.")}
                   </div>
                 </div>
               </label>
@@ -423,16 +435,16 @@ export function PluginCenterPanel({
                   onChange={() => setPurgeData(true)}
                 />
                 <div>
-                  <strong>彻底清除插件数据库</strong>
+                  <strong>{t("Permanently erase plugin database")}</strong>
                   <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                    永久删除 plugins/maitian 目录及全部历史运营记录（不影响任何 AliasMode 浏览器环境与 Cookie）。
+                    {t("Permanently deletes plugins/maitian and all ops history (does not affect AliasMode browser profiles or cookies).")}
                   </div>
                 </div>
               </label>
             </div>
             <div className="modal-foot">
               <button type="button" className="btn ghost" disabled={busyId !== null} onClick={() => setUninstallTarget(null)}>
-                取消
+                {t("Cancel")}
               </button>
               <button
                 type="button"
@@ -440,7 +452,7 @@ export function PluginCenterPanel({
                 disabled={busyId !== null}
                 onClick={() => void confirmUninstall()}
               >
-                {busyId ? "正在卸载…" : purgeData ? "卸载并彻底清除数据" : "卸载（保留历史数据）"}
+                {busyId ? t("Uninstalling…") : purgeData ? t("Uninstall & erase data") : t("Uninstall (keep history)")}
               </button>
             </div>
           </div>
@@ -503,6 +515,8 @@ export function MaitianOpsPage({
   profiles: UiProfile[];
   onProfilesChanged: () => Promise<void> | void;
 }) {
+  const { t } = useTranslation();
+  const confirm = useConfirm();
   const [matrix, setMatrix] = useState<MaitianMatrixOverview | null>(null);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [accountView, setAccountView] = useState<MaitianAccountOverview | null>(null);
@@ -658,10 +672,19 @@ export function MaitianOpsPage({
   useEffect(() => {
     if (!active) return;
     const ms = hasRunningJob ? 1800 : 5000;
-    const timer = window.setInterval(() => {
+    const tick = () => {
+      if (document.hidden) return;
       if (loadInFlight.current === null) void loadAll();
-    }, ms);
-    return () => window.clearInterval(timer);
+    };
+    const timer = window.setInterval(tick, ms);
+    const onVisibility = () => {
+      if (!document.hidden && loadInFlight.current === null) void loadAll();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [active, hasRunningJob, loadAll]);
 
   // Decoupled on-demand analytics fetch: triggers ONLY on account change, metricsDay/fans update, or job completion
@@ -806,7 +829,13 @@ export function MaitianOpsPage({
   };
 
   const removeCurrentAccount = async (acct: MaitianAccountConfigView) => {
-    if (!confirm(`确定从运营中心移除账号「${acct.name}」吗？\n（仅移除麦田运营记录，不会删除绑定的 AliasMode 浏览器环境）`)) {
+    const ok = await confirm({
+      title: t("Remove operations account"),
+      message: t('Remove account "{name}" from Ops Center? This only removes Maitian ops records and will not delete the bound AliasMode browser profile.', { name: acct.name }),
+      confirmLabel: t("Remove"),
+      danger: true,
+    });
+    if (!ok) {
       return;
     }
     try {
@@ -1175,7 +1204,7 @@ export function MaitianOpsPage({
         </div>
       )}
       {accountLoadError && (
-        <div className="error" role="alert">账号看板刷新失败：{accountLoadError}。系统会继续刷新。</div>
+        <div className="error" role="alert">{t("Failed to refresh account dashboard: {error}. Retrying automatically.", { error: accountLoadError })}</div>
       )}
       {bannerMsg && (
         <div className="notice" role="status" onClick={() => setBannerMsg(null)}>
@@ -1192,8 +1221,8 @@ export function MaitianOpsPage({
             <div className="ops-banner warn">
               <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", fontSize: 13 }}>
                 <span>
-                  <strong>外部发布适配器未就绪：</strong>
-                  {matrix.adapter.error || "请指定包含 manifest.json 的 maitian-plugin 目录"}
+                  <strong>{t("External publishing adapter not ready:")}</strong>{" "}
+                  {matrix.adapter.error || t("Specify the maitian-plugin directory containing manifest.json")}
                 </span>
                 <button
                   type="button"
@@ -1203,7 +1232,7 @@ export function MaitianOpsPage({
                     setShowPluginModal(true);
                   }}
                 >
-                  立即配置插件路径
+                  {t("Configure plugin path")}
                 </button>
               </div>
             </div>
@@ -1216,53 +1245,53 @@ export function MaitianOpsPage({
                 type="button"
                 className="btn"
                 disabled={busyAction !== null}
-                onClick={() => void runMatrixBatch("scan", "扫描新工程")}
+                onClick={() => void runMatrixBatch("scan", t("Scan new projects"))}
               >
-                全部扫新
+                {t("Scan all")}
               </button>
               <button
                 type="button"
                 className="btn"
                 disabled={busyAction !== null}
-                onClick={() => void runMatrixBatch("metrics", "全账号采集支持平台流量")}
+                onClick={() => void runMatrixBatch("metrics", t("Collect platform traffic"))}
               >
-                全量采流量
+                {t("Collect traffic")}
               </button>
               <button
                 type="button"
                 className="btn"
                 disabled={busyAction !== null}
-                onClick={() => void runMatrixBatch("followers", "全账号采粉丝")}
+                onClick={() => void runMatrixBatch("followers", t("Collect followers"))}
               >
-                全量采粉丝
+                {t("Collect followers")}
               </button>
               <button
                 type="button"
                 className="btn"
                 disabled={busyAction !== null}
-                onClick={() => void runMatrixBatch("keepalive", "全矩阵保活")}
+                onClick={() => void runMatrixBatch("keepalive", t("Matrix keep-alive"))}
               >
-                立即保活
+                {t("Keep-alive now")}
               </button>
               <button
                 type="button"
                 className="btn"
                 disabled={busyAction !== null}
-                onClick={() => void runMatrixBatch("doctor", "全账号登录体检")}
+                onClick={() => void runMatrixBatch("doctor", t("Login health check"))}
               >
-                登录体检
+                {t("Login check")}
               </button>
               <button
                 type="button"
                 className="btn"
                 disabled={busyAction !== null || (matrix?.kpi.idleBrowserCount ?? 0) === 0}
-                title="对所有无在途任务的浏览器清理冗余/已发布标签、保存 Cookie 并优雅关闭窗口"
-                onClick={() => void runMatrixBatch("close-idle-browsers", "清理标签并关闭空闲窗口")}
+                title={t("Clean redundant tabs, save cookies, and close idle browser windows with no active tasks")}
+                onClick={() => void runMatrixBatch("close-idle-browsers", t("Close idle browsers"))}
               >
-                关闭空闲窗口{(matrix?.kpi.idleBrowserCount ?? 0) > 0 ? ` (${matrix?.kpi.idleBrowserCount})` : ""}
+                {t("Close idle windows")}{(matrix?.kpi.idleBrowserCount ?? 0) > 0 ? ` (${matrix?.kpi.idleBrowserCount})` : ""}
               </button>
               <button type="button" className="btn ghost" disabled={loading} onClick={() => void loadAll()}>
-                刷新
+                {t("Refresh")}
               </button>
             </div>
             <div className="ops-toolbar-group">
@@ -1270,9 +1299,9 @@ export function MaitianOpsPage({
                 type="button"
                 className="btn"
                 onClick={() => setShowOpsSettingsModal(true)}
-                title="管理后台保活调度、凌晨禁发保护、空闲关窗与多号错峰"
+                title={t("Manage background keep-alive schedules, quiet hours, idle closing, and account staggering")}
               >
-                ⚙ 运营设置
+                {t("Ops settings")}
               </button>
               <button
                 type="button"
@@ -1282,10 +1311,10 @@ export function MaitianOpsPage({
                   setShowImportModal(true);
                 }}
               >
-                导入旧麦田
+                {t("Import legacy")}
               </button>
               <button type="button" className="btn primary" onClick={openNewAccountModal}>
-                + 新增运营账号
+                {t("+ Add account")}
               </button>
             </div>
           </div>
