@@ -7,11 +7,6 @@
  * uses — e.g. the Python profile-create-login tool — so that tool migrates to
  * aliasmode by repointing its base URL alone, no client rewrite.
  *
- * Served in BOTH modes. Standalone: against the local store. Remote (HUB_URL set):
- * create/list/delete/group route through the hub coordinator — the same central
- * roster the dashboard and automation use — so a hub-connected box stays the single
- * source of truth (creating against the local launch cache would silently diverge).
- *
  * Shapes are dictated by what the Python client (adspower_api.py) parses:
  *   group/list  -> data.list[].{group_id, group_name}
  *   user/list   -> data.list[].{user_id, name, created_time, last_open_time, serial_number}
@@ -22,13 +17,11 @@
 
 import type { Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
-import type { RemoteCoordinator } from "./remote.ts";
 import type { Profile, ProxySpec } from "./types.ts";
 import { buildNewProfile, type NewProfileInput } from "./create.ts";
 import { waitForHostGpu } from "./host-gpu.ts";
 import { attachTimezones, lookupExitLocation, type ExitLocation } from "./geoip.ts";
 import { localeAfterProxyExit } from "./profile-locale.ts";
-import { flattenProxyChain } from "./mihomo-config.ts";
 import { normalizeProxySpec, proxyIdentityKey } from "./proxy.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
 import { isValidProfileName } from "./profile-validation.ts";
@@ -43,23 +36,14 @@ function fail(msg: string) {
   return Response.json({ code: -1, msg, data: {} });
 }
 
+/** Fields `user/update` may change: the browser name, saved account credentials and the proxy. */
+export type ProfileEdits = Partial<Pick<Profile, "name" | "username" | "password" | "email" | "emailPassword" | "twofa" | "proxy">>;
+
 /**
  * AdsPower's default/un-grouped bucket is id "0"; aliasmode stores ungrouped
  * profiles with an empty label. Map both "0" and "" to "" on the way in/out so
  * create→list round-trips and group filtering stay symmetric.
  */
-/** Authoritative roster, with optional Cloud folder and profile creation operations. */
-export interface ProfileRoster {
-  listProfiles(): Promise<Array<{ id: string; name: string; group: string }>>;
-  listGroups?(): Promise<string[]>;
-  createGroup?(name: string): Promise<void>;
-  createProfile?(profile: Profile): Promise<{ id: string }>;
-  updateProfile?(id: string, edits: ProfileEdits): Promise<void>;
-}
-
-/** Fields `user/update` may change: the browser name, saved account credentials and the proxy. */
-export type ProfileEdits = Partial<Pick<Profile, "name" | "username" | "password" | "email" | "emailPassword" | "twofa" | "proxy">>;
-
 function normalizeGroup(g: unknown): string {
   const s = String(g ?? "").trim();
   return s === "0" ? "" : s;
@@ -104,11 +88,6 @@ function inputFromCreateBody(body: any): NewProfileInput {
     engine: body?.engine || "chromium",
     ...(body?.chromium_runtime ? { chromiumRuntime: body.chromium_runtime } : {}),
   };
-}
-
-function hasCredentialUpdate(body: any): boolean {
-  return ["username", "password", "email", "email_password", "emailPassword", "fakey", "twofa"]
-    .some((field) => typeof body?.[field] === "string");
 }
 
 /** AdsPower `user_proxy_config` on update. `proxy_soft: "no_proxy"` removes the proxy. */
@@ -156,17 +135,14 @@ export function profileWithEdits(profile: Profile, edits: ProfileEdits, timezone
 }
 
 /**
- * Handle an AdsPower profile-management request. Returns null for any path this
- * module doesn't own, so web.ts falls through to the browser-control handler.
- * When `remote` is set, central edits route through the hub coordinator.
+ * Handle an AdsPower profile-management request against the local store. Returns null for any path
+ * this module doesn't own, so web.ts falls through to the browser-control handler.
  */
 export async function handleUserApi(
   req: Request,
   launcher: Launcher,
   store: ProfileStore,
-  remote?: RemoteCoordinator | null,
   geoipFetch?: GeoipFetch,
-  roster: ProfileRoster | null = remote ?? null,
 ): Promise<Response | null> {
   const { pathname, searchParams } = new URL(req.url);
 
@@ -174,13 +150,7 @@ export async function handleUserApi(
   if (pathname === "/api/v1/group/list" && req.method === "GET") {
     const page = intParam(searchParams.get("page"), 1);
     const pageSize = intParam(searchParams.get("page_size"), 100);
-    // Cloud: authoritative folders, including empty ones. Remote: profile labels.
-    // Standalone: registry ∪ profile labels.
-    const names = roster?.listGroups
-      ? (await roster.listGroups()).sort()
-      : roster
-        ? [...new Set((await roster.listProfiles()).map((p) => normalizeGroup(p.group)).filter((g) => g))].sort()
-        : store.listGroups();
+    const names = store.listGroups();
     const list = names.slice((page - 1) * pageSize, page * pageSize).map((g) => ({ group_id: g, group_name: g }));
     return ok({ list, page, page_size: pageSize });
   }
@@ -195,13 +165,7 @@ export async function handleUserApi(
     }
     const name = String(body?.group_name ?? "").trim();
     if (!name) return fail("missing group_name");
-    // Remote: the hub has no empty-group registry; the folder materializes when a
-    // profile is created/moved into it (id == name, so this is enough for the
-    // create flow). Standalone: persist it so empty folders list immediately.
-    if (!remote) {
-      if (roster?.createGroup) await roster.createGroup(name);
-      else store.registerGroup(name);
-    }
+    store.registerGroup(name);
     return ok({ group_id: name });
   }
 
@@ -209,12 +173,7 @@ export async function handleUserApi(
   if (pathname === "/api/v1/user/list" && req.method === "GET") {
     const page = intParam(searchParams.get("page"), 1);
     const pageSize = intParam(searchParams.get("page_size"), 100);
-    // Remote/Cloud: map the roster (no timestamps → 0). Standalone: the local store.
-    let rows = roster
-      // A roster carries no local measurement, so its rows report no
-      // verdict rather than a misleading empty-means-verified one.
-      ? (await roster.listProfiles()).map((p, i) => ({ id: p.id, name: p.name, group: p.group, createdAt: 0, lastOpenAt: 0, serial: i + 1, fpVerdict: "", fpCapturedAt: "" }))
-      : store.listUserRecords();
+    let rows = store.listUserRecords();
 
     const groupId = searchParams.get("group_id");
     if (groupId != null) {
@@ -226,7 +185,6 @@ export async function handleUserApi(
     if (userId) rows = rows.filter((r) => r.id === userId);
 
     // Honor AdsPower's user_sort={"created_time"|"last_open_time":"asc"|"desc"}.
-    // (No-op on the remote roster, which carries no timestamps.)
     const sortRaw = searchParams.get("user_sort");
     if (sortRaw) {
       try {
@@ -267,25 +225,14 @@ export async function handleUserApi(
     }
     const input = inputFromCreateBody(body);
     try {
-      if (remote && input.chromiumRuntime) throw new Error("AliasMode Chromium is unavailable in legacy Remote mode");
-      if (remote) {
-        // Hub owns id generation, fingerprint seed, and geoip timezone.
-        const { id } = await remote.createProfile(input);
-        return ok({ id });
-      }
       await waitForHostGpu();
       const profile = buildNewProfile(input, (id) => !!store.getProfile(id));
-      // Reject Cloud-forbidden local-clash BEFORE GeoIP lookup so no local 127.0.0.1 probe fires (R8 P1-6 fix).
-      if (roster?.createProfile && profile.proxy && flattenProxyChain(profile.proxy).some((hop) => hop.mode === "local-clash")) {
-        throw new Error("Local Clash proxy is only available in Local mode");
-      }
       // Match the browser clock to the proxy's geo, exactly as /ui/api create and
       // AdsPower's automatic_timezone do. Best-effort: never fail create on geoip.
       if (profile.proxy) {
         await attachTimezones([profile], geoipFetch, true).catch(() => {});
         syncFirefoxTimezone(profile);
       }
-      if (roster?.createProfile) return ok(await roster.createProfile(profile));
       store.upsertProfile(profile);
       return ok({ id: profile.id });
     } catch (e) {
@@ -302,11 +249,6 @@ export async function handleUserApi(
       return fail("invalid JSON body");
     }
     const ids = Array.isArray(body?.user_ids) ? body.user_ids.map(String) : [];
-    if (remote) {
-      const r = await remote.deleteProfiles(ids); // hub deletes centrally (respects locks)
-      return ok({ deleted: r.deleted, locked: r.locked });
-    }
-    // Standalone: stop, remove the persistent user-data dir, drop the row.
     let deleted = 0;
     const locked: string[] = [];
     for (const id of ids) {
@@ -346,28 +288,6 @@ export async function handleUserApi(
       return fail(e instanceof Error ? e.message : String(e));
     }
     if (!Object.keys(edits).length) return fail("nothing to update: send name, account fields or user_proxy_config");
-    if (roster?.updateProfile) {
-      try {
-        await roster.updateProfile(id, edits);
-        return ok({});
-      } catch (e) {
-        return fail(e instanceof Error ? e.message : String(e));
-      }
-    }
-    if (remote) {
-      if ("proxy" in edits) return fail("proxy updates are unavailable in legacy Remote mode");
-      try {
-        if (!hasCredentialUpdate(body)) {
-          await remote.renameProfile(id, body.name);
-        } else {
-          const profile = await remote.getProfile(id);
-          await remote.saveProfile(profileWithEdits(profile, edits));
-        }
-        return ok({});
-      } catch (e) {
-        return fail(e instanceof Error ? e.message : String(e));
-      }
-    }
     try {
       const profile = store.getProfile(id);
       if (!profile) return fail(`no such profile: ${id}`);

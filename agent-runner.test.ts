@@ -8,7 +8,6 @@ import {
   AgentRunner,
   McpHelperSession,
   TOOL_RESULT_MAX_CHARS,
-  cloudChat,
   compact,
   ownModelChat,
   pruneFiles,
@@ -18,7 +17,6 @@ import {
   type AgentRunnerOptions,
   type AgentToolSession,
 } from "./agent-runner.ts";
-import { CloudApiError } from "./cloud-client.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -45,7 +43,7 @@ function toolCall(id: string, name: string, args: unknown = {}): AgentMessage {
   return { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }] };
 }
 
-function runner(chat: AgentChat, overrides: Partial<AgentRunnerOptions> = {}) {
+function runner(chat: AgentChat, overrides: Partial<AgentRunnerOptions> = {}, configure = true) {
   const root = mkdtempSync(join(tmpdir(), "aliasmode-agent-"));
   roots.push(root);
   const tools = fakeTools();
@@ -53,10 +51,13 @@ function runner(chat: AgentChat, overrides: Partial<AgentRunnerOptions> = {}) {
     root,
     scope: () => "local",
     openTools: () => tools.session,
-    cloudChat: () => chat,
+    ownChat: () => chat,
     trash: async (operation, ids) => ({ operation, ids }),
     ...overrides,
   });
+  if (configure) {
+    agent.saveSettings({ source: "own", baseUrl: "http://localhost:11434/v1", model: "qwen3" });
+  }
   return { agent, tools, root };
 }
 
@@ -80,14 +81,13 @@ describe("AgentRunner", () => {
     ];
     const { agent, tools } = runner(async (request) => {
       requests.push(structuredClone(request));
-      return { message: answers.shift()!, billedMicro: 1_000 };
+      return { message: answers.shift()! };
     });
     const started = agent.start("  List my profiles  ");
     expect(started.status).toBe("running");
     expect(started.title).toBe("List my profiles");
     const done = await settled(agent, started.id);
     expect(done.status).toBe("idle");
-    expect(done.billedMicro).toBe(4_000);
     expect(done.messages.at(-1)).toEqual({ role: "assistant", content: "Done: 2 profiles found." });
     expect(tools.calls.map((call) => call.name)).toEqual(["aliasmode_profiles_list", "big"]);
     const results = done.messages.filter((message) => message.role === "tool");
@@ -101,27 +101,6 @@ describe("AgentRunner", () => {
     expect(names).toContain("aliasmode_trash_restore");
     expect(names).not.toContain("browser_take_screenshot");
     expect(agent.list().map((item) => item.id)).toEqual([started.id]);
-  });
-
-  test("pauses when credits run out and continues the same transcript", async () => {
-    let fail = true;
-    const { agent } = runner(async () => ({ message: { role: "assistant", content: "" } }), {
-      cloudChat: () => cloudChat(async () => {
-        if (fail) throw new CloudApiError("Not enough credits", "insufficient_credits", 402);
-        return { choices: [{ message: { role: "assistant", content: "Finished." } }], aliasmode: { billedMicro: 250 } };
-      }),
-    });
-    const started = agent.start("Do it");
-    const paused = await settled(agent, started.id);
-    expect(paused.status).toBe("paused");
-    expect(paused.pauseReason).toBe("credits");
-    fail = false;
-    agent.resume(started.id);
-    const done = await settled(agent, started.id);
-    expect(done.status).toBe("idle");
-    expect(done.pauseReason).toBeUndefined();
-    expect(done.billedMicro).toBe(250);
-    expect(done.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
   });
 
   test("stop answers pending tool calls so the transcript stays valid", async () => {
@@ -340,28 +319,26 @@ describe("AgentRunner", () => {
     expect(existsSync(join(files, "sub", "new.bin"))).toBe(true);
   });
 
-  test("own model settings are validated and the key is kept private", async () => {
-    const { agent, root } = runner(async () => ({ message: { role: "assistant", content: "ok" } }));
+  test("own model settings are validated, legacy cloud settings fall back to own, and the key is kept private", async () => {
+    const { agent, root } = runner(async () => ({ message: { role: "assistant", content: "ok" } }), {}, false);
     expect(() => agent.saveSettings({ source: "own", baseUrl: "localhost:11434", model: "qwen" })).toThrow("model server URL");
     const view = agent.saveSettings({ source: "own", baseUrl: "http://localhost:11434/v1/", model: "qwen3", apiKey: "secret" });
     expect(view).toEqual({ source: "own", baseUrl: "http://localhost:11434/v1", model: "qwen3", hasKey: true });
     expect(JSON.stringify(view)).not.toContain("secret");
     if (process.platform !== "win32") expect(statSync(join(root, "agent", "settings.json")).mode & 0o777).toBe(0o600);
-    expect(agent.saveSettings({ source: "aliasmode" }).hasKey).toBe(true);
-    expect(agent.saveSettings({ source: "aliasmode", apiKey: "" }).hasKey).toBe(false);
+    expect(() => agent.saveSettings({ source: "aliasmode" })).toThrow("OpenAI-compatible");
+    expect(agent.saveSettings({ source: "own", baseUrl: "http://localhost:11434/v1", model: "qwen3", apiKey: "" }).hasKey).toBe(false);
+    // Legacy settings.json saved with source:"aliasmode" degrades silently to source:"own".
+    writeFileSync(join(root, "agent", "settings.json"), JSON.stringify({ source: "aliasmode", baseUrl: "http://localhost:11434/v1", model: "qwen3" }));
+    expect(agent.settingsView()).toEqual({ source: "own", baseUrl: "http://localhost:11434/v1", model: "qwen3", hasKey: false });
   });
 
-  test("AliasMode credits need a Cloud account", () => {
-    const { agent } = runner(async () => ({ message: { role: "assistant", content: "" } }), { cloudChat: () => undefined });
-    expect(() => agent.start("hi")).toThrow("Sign in to AliasMode Cloud");
+  test("starting without own model configuration asks the user to configure it", () => {
+    const { agent } = runner(async () => ({ message: { role: "assistant", content: "" } }), {}, false);
+    expect(() => agent.start("hi")).toThrow("Set up your own model in Agent settings");
   });
 
-  test("a signed-out Cloud scope refuses access", () => {
-    const { agent } = runner(async () => ({ message: { role: "assistant", content: "" } }), { scope: () => undefined });
-    expect(() => agent.list()).toThrow("Sign in");
-  });
-
-  test("account changes pause new runs", () => {
+  test("pause blocks new runs until resumed", () => {
     const { agent } = runner(async () => ({ message: { role: "assistant", content: "" } }));
     const resume = agent.pause();
     expect(() => agent.start("hi")).toThrow("paused");
@@ -429,7 +406,7 @@ describe("agent UI routes", () => {
     const { agent } = runner(async () => ({ message: { role: "assistant", content: "Hello." } }));
     const nonce = "b".repeat(64);
     const options = { scripts: { nonce } as any, agent };
-    for (const [method, path] of [["GET", ""], ["GET", "/usage"], ["POST", "/settings"], ["POST", "/conversations"], ["GET", "/conversations/x"], ["POST", "/conversations/x/stop"], ["DELETE", "/conversations/x"]]) {
+    for (const [method, path] of [["GET", ""], ["POST", "/settings"], ["POST", "/conversations"], ["GET", "/conversations/x"], ["POST", "/conversations/x/stop"], ["DELETE", "/conversations/x"]]) {
       const response = await handleUiRequest(new Request(`http://127.0.0.1/ui/api/agent${path}`, { method }), {} as any, {} as any, null, options);
       expect(response?.status).toBe(401);
     }

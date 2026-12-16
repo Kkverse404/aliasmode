@@ -6,9 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createAliasModeMcp } from "./agent/mcp-host.mjs";
 import { AGENT_CONTROL_PROTOCOL, AgentControlSession, type AgentControlDeps } from "./agent-control.ts";
-import { AppConfigStore } from "./app-config.ts";
 import { buildNewProfile } from "./create.ts";
-import { encodePortableProfile } from "./portable-profile.ts";
 import { normalizeProxySpec, parseProxySpec } from "./proxy.ts";
 import { LifecycleAdmissionController } from "./lifecycle-admission.ts";
 import { ProfileStore } from "./store.ts";
@@ -86,9 +84,9 @@ describe("Mihomo & Proxy Pool MCP tools", () => {
       const { tools } = await h.client.listTools();
       const aliasTools = tools.filter((t) => !t.name.startsWith("maitian_"));
       const maitianTools = tools.filter((t) => t.name.startsWith("maitian_"));
-      expect(aliasTools.length).toBe(30);
+      expect(aliasTools.length).toBe(29);
       expect(maitianTools.length).toBe(8);
-      expect(tools.length).toBe(38);
+      expect(tools.length).toBe(37);
       const byName = new Map(tools.map((t) => [t.name, t]));
       expect(byName.get("aliasmode_mihomo_status")?.annotations?.readOnlyHint).toBe(true);
       expect(byName.get("aliasmode_proxy_subscriptions_list")?.annotations?.readOnlyHint).toBe(true);
@@ -575,48 +573,7 @@ describe("Mihomo & Proxy Pool MCP tools", () => {
     }
   });
 
-  test("rejects proxy pool / Mihomo tools and bindings in Cloud mode and rejects local file paths", async () => {
-    const h = await createMcpHarness({
-      cloudBrowser: {} as any,
-    });
-    try {
-      const statusRes = await h.client.callTool({ name: "aliasmode_mihomo_status", arguments: {} });
-      expect(statusRes.isError).toBe(true);
-
-      const subRes = await h.client.callTool({ name: "aliasmode_proxy_subscriptions_list", arguments: {} });
-      expect(subRes.isError).toBe(true);
-
-      const bindRes = await h.client.callTool({
-        name: "aliasmode_profile_create",
-        arguments: { name: "CloudBlocked", proxyUri: VLESS_SECRET },
-      });
-      expect(bindRes.isError).toBe(true);
-
-      // P1-5 & P3-4: Cloud mode blocks all local-clash variants in both profiles.update and profiles.create
-      const cloudLocalClashUpdate = await h.rawCall("profiles.update", {
-        profileId: "prof_1",
-        expectedVersion: 1,
-        set: { proxy: "local-clash://" },
-      });
-      expect(cloudLocalClashUpdate.ok).toBe(false);
-      expect(cloudLocalClashUpdate.error?.code).toBe("invalid_request");
-
-      for (const badCloudProxy of [
-        { uri: "local-clash://" },
-        { type: "local-clash" },
-        { mode: "LOCAL-CLASH" },
-        { type: "socks5", host: "203.0.113.10", port: "1080", preProxy: { mode: "local-clash" } },
-      ]) {
-        const res = await h.rawCall("profiles.create", {
-          input: { name: "CloudLocalClashBypass", proxy: badCloudProxy },
-        });
-        expect(res.ok).toBe(false);
-        expect(res.error?.code).toBe("invalid_request");
-      }
-    } finally {
-      await h.cleanup();
-    }
-
+  test("rejects local filesystem paths and self-loop proxy pool checks", async () => {
     // P3-4: Local mode MCP subscription & import tools strictly reject local filesystem paths and file:// URLs
     const localH = await createMcpHarness();
     try {
@@ -662,147 +619,9 @@ describe("Mihomo & Proxy Pool MCP tools", () => {
     } finally {
       await localH.cleanup();
     }
-
-    // R8 P3-3: Cloud listProfiles redacts unnamed Mihomo host:port strings
-    const cloudListH = await createMcpHarness({
-      cloudBrowser: {
-        listRoster: async () => ({
-          profiles: [{
-            id: "cloud_m1",
-            name: "Cloud Mihomo",
-            group: "g",
-            platform: "",
-            tags: [],
-            proxy: "vless://203.0.113.199:443",
-            version: 1,
-            permission: "edit",
-          }],
-        }),
-      } as any,
-    });
-    try {
-      const listRes = await cloudListH.rawCall("profiles.list", {});
-      expect(listRes.ok).toBe(true);
-      const proxyStr = String((listRes.result as any).profiles[0].proxy);
-      expect(proxyStr).toMatch(/^vless-[a-f0-9]{8}$/);
-      expect(proxyStr).not.toContain("203.0.113.199");
-    } finally {
-      await cloudListH.cleanup();
-    }
   });
 
-  test("Round 9 MCP regressions: unauth Cloud appConfig isolation (P1-6), Cloud listProfiles cache/alias redaction (P1-7), 0-node refresh preserve (P2-2), cross-ID pool check self-loop (P3-3) & Cloud create proxyFrom guard (P3-4)", async () => {
-    // P1-6: unauthenticated Cloud mode (appConfig.mode === "cloud", no cloudBrowser) blocks local-clash & local pool tools
-    const cfgDir = mkdtempSync(join(tmpdir(), "aliasmode-r9-appcfg-"));
-    try {
-      const appConfig = new AppConfigStore(join(cfgDir, "config.json"));
-      appConfig.setMode("cloud", "https://cloud.aliasmode.com");
-      const unauthCloudH = await createMcpHarness({ appConfig });
-      try {
-        const st = await unauthCloudH.rawCall("proxy.mihomo.status", {});
-        expect(st.ok).toBe(false);
-        expect(st.error?.code).toBe("invalid_request");
-
-        const pl = await unauthCloudH.rawCall("proxy.pool.list", {});
-        expect(pl.ok).toBe(false);
-        expect(pl.error?.code).toBe("invalid_request");
-
-        const cr = await unauthCloudH.rawCall("profiles.create", {
-          proxyMode: "local-clash",
-          input: { name: "UnauthCloudLocalClash" },
-        });
-        expect(cr.ok).toBe(false);
-        expect(cr.error?.code).toBe("invalid_request");
-
-        const crObj = await unauthCloudH.rawCall("profiles.create", {
-          input: { name: "UnauthCloudLocalClashObj", proxy: { mode: "local-clash" } },
-        });
-        expect(crObj.ok).toBe(false);
-        expect(crObj.error?.code).toBe("invalid_request");
-
-        // R10 P1-4: unauthenticated Cloud profiles.update(proxyFrom) rejects local-clash without mutating store or calling GeoIP
-        const lcSrc = buildNewProfile({ name: "LocalClashSrc", group: "g" }, () => false);
-        lcSrc.id = "lc_src_1";
-        lcSrc.proxy = { type: "http", host: "127.0.0.1", port: "7897", user: "", pass: "", mode: "local-clash", label: "Local Clash" };
-        const targetProf = buildNewProfile({ name: "TargetProf", group: "g" }, () => false);
-        targetProf.id = "target_prof_1";
-        unauthCloudH.store.upsertProfile(lcSrc);
-        unauthCloudH.store.upsertProfile(targetProf);
-        const updFromLc = await unauthCloudH.rawCall("profiles.update", {
-          profileId: "target_prof_1",
-          proxyFrom: "lc_src_1",
-        });
-        expect(updFromLc.ok).toBe(false);
-        expect(updFromLc.error?.code).toBe("invalid_request");
-        expect(unauthCloudH.store.getProfile("target_prof_1")?.proxy).toBeNull();
-      } finally {
-        await unauthCloudH.cleanup();
-      }
-    } finally {
-      rmSync(cfgDir, { recursive: true, force: true });
-    }
-
-    // P1-7 & P3-4: Cloud listProfiles redacts cached Mihomo host:port + hy2/wg/shadowsocks aliases; Cloud create proxyFrom blocks chained/URI-less Mihomo
-    const cachedMihomo = buildNewProfile({ name: "Cached", group: "g" }, () => false);
-    cachedMihomo.id = "cloud_cached_1";
-    cachedMihomo.proxy = parseProxySpec("trojan", UNNAMED_TROJAN)!;
-
-    const chainedSource = buildNewProfile({ name: "ChainedSrc", group: "g" }, () => false);
-    chainedSource.id = "cloud_chain_src";
-    chainedSource.proxy = {
-      type: "socks5",
-      host: "203.0.113.55",
-      port: "1080",
-      user: "u",
-      pass: "p",
-      preProxy: parseProxySpec("vless", VLESS_SECRET)!,
-    };
-
-    const cloudH = await createMcpHarness({
-      cloudBrowser: {
-        listRoster: async () => ({
-          profiles: [
-            { id: "cloud_cached_1", name: "Cached Mihomo", group: "g", platform: "", tags: [], proxy: "hidden-origin.example.com:443", version: 1, permission: "edit" },
-            { id: "cloud_hy2", name: "HY2 Alias", group: "g", platform: "", tags: [], proxy: "hy2://203.0.113.101:443", version: 1, permission: "edit" },
-            { id: "cloud_wg", name: "WG Alias", group: "g", platform: "", tags: [], proxy: "wg://203.0.113.102:51820", version: 1, permission: "edit" },
-            { id: "cloud_ss", name: "SS Alias", group: "g", platform: "", tags: [], proxy: "shadowsocks://203.0.113.103:8388", version: 1, permission: "edit" },
-          ],
-        }),
-      } as any,
-      cloudConnection: {
-        deviceId: () => "dev_r9",
-        client: {
-          getProfile: async () => ({
-            profile: { id: "cloud_chain_src", version: 1, activeOpens: [] },
-            payload: encodePortableProfile(chainedSource, JSON.stringify({ cookies: [] })),
-          }),
-        },
-      } as any,
-    });
-    try {
-      cloudH.store.upsertProfile(cachedMihomo);
-      const listed = await cloudH.rawCall("profiles.list", {});
-      expect(listed.ok).toBe(true);
-      const profs = (listed.result as any).profiles as Array<{ id: string; proxy: string }>;
-      expect(profs[0]!.proxy).toMatch(/^trojan-[a-f0-9]{8}$/);
-      expect(profs[0]!.proxy).not.toContain("hidden-origin.example.com");
-      expect(profs[1]!.proxy).toMatch(/^hysteria2-[a-f0-9]{8}$/);
-      expect(profs[1]!.proxy).not.toContain("203.0.113.101");
-      expect(profs[2]!.proxy).toMatch(/^wireguard-[a-f0-9]{8}$/);
-      expect(profs[2]!.proxy).not.toContain("203.0.113.102");
-      expect(profs[3]!.proxy).toMatch(/^ss-[a-f0-9]{8}$/);
-      expect(profs[3]!.proxy).not.toContain("203.0.113.103");
-
-      const badCopy = await cloudH.rawCall("profiles.create", {
-        proxyFrom: "cloud_chain_src",
-        input: { name: "BadCloudCopy" },
-      });
-      expect(badCopy.ok).toBe(false);
-      expect(badCopy.error?.code).toBe("invalid_request");
-    } finally {
-      await cloudH.cleanup();
-    }
-
+  test("Round 9 MCP regressions: 0-node refresh preserve (P2-2), cross-ID pool check self-loop (P3-3), and local profile proxy edits", async () => {
     // P2-2: proxy.subscriptions.refresh preserves existing nodes when upstream returns 0 valid nodes
     let feedBody = VLESS_SECRET;
     const refreshH = await createMcpHarness({

@@ -7,7 +7,6 @@
 import { expect, test } from "bun:test";
 import { firefoxLaunchConfig } from "./firefox-config.ts";
 import { Launcher } from "./launcher.ts";
-import { encodePortableProfile } from "./portable-profile.ts";
 import { ProfileStore } from "./store.ts";
 import type { Profile } from "./types.ts";
 
@@ -59,17 +58,6 @@ test("old profiles launch with byte-identical arguments", () => {
     store.close();
   }
   expect(result).toMatchSnapshot();
-});
-
-test("old profiles keep their Cloud payload", () => {
-  const store = new ProfileStore(":memory:");
-  const payloads = PROFILES.map((profile) => {
-    store.upsertProfile(profile);
-    const { schemaVersion, profile: encoded } = encodePortableProfile(store.getProfile(profile.id)!);
-    return { schemaVersion, profile: encoded };
-  });
-  store.close();
-  expect(payloads).toMatchSnapshot();
 });
 
 test("old Firefox profiles launch with an identical config", () => {

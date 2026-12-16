@@ -3,12 +3,12 @@
   "productVersion": "0.1.0-beta.80",
   "openapi": {
     "path": "local-api.openapi.json",
-    "sha256": "2e41ba819ddeab8c8dc5e71c97827162d83ff88cecc7872eff893a858e25248e"
+    "sha256": "1c66f2f1016e611b6989decdcf47a3d48e65fb2c4e3630f5af0267bb06cefa85"
   },
   "mcpCatalogs": {
     "current-source": {
       "path": "mcp-tools/current-source.json",
-      "sha256": "c5ab895b45b8c9112a9deef531385fdbdd38be226cbd43a32ec5eb7006d622b6"
+      "sha256": "8ef540d0af5b9440b19afe813f33daaf708ba52556e7af306555bd2938d91f35"
     },
     "0.1.0-beta.42": {
       "path": "mcp-tools/0.1.0-beta.42.json",

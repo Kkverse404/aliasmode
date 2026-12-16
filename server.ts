@@ -12,17 +12,13 @@
 
 import type { Launcher } from "./launcher.ts";
 import { callFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
-import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
 import type { ProfileStore } from "./store.ts";
-import type { RemoteCoordinator } from "./remote.ts";
 import {
   normalizeProfileIds,
   type LifecycleAdmissionController,
   type LifecycleState,
 } from "./lifecycle-admission.ts";
 import { harvestCookies, keepUnreadableOrigins, parseCapturedSessionBundle, sessionCaptureSeed, workerCaptureSeed } from "./session.ts";
-import { isSafeProfileId } from "./profile-id.ts";
-import type { AutomationHealthEntry } from "./remote-types.ts";
 import { startNewIdentity, type NewIdentityDeps } from "./new-identity.ts";
 
 function ok(data?: unknown) {
@@ -83,17 +79,10 @@ async function captureFirefoxSession(store: ProfileStore, profileId: string, own
 
 export interface BrowserLifecycleContext {
   admission?: LifecycleAdmissionController;
-  remote?: Pick<RemoteCoordinator, "lifecycleState" | "publishAutomationHealthSnapshot">;
 }
 
 function currentLifecycle(profileId: string, lifecycle?: BrowserLifecycleContext): LifecycleState | null {
-  const states = [
-    lifecycle?.admission?.lifecycleState(profileId),
-    lifecycle?.remote?.lifecycleState(profileId),
-  ];
-  if (states.includes("stopping")) return "stopping";
-  if (states.includes("uncertain")) return "uncertain";
-  return states.includes("starting") ? "starting" : null;
+  return lifecycle?.admission?.lifecycleState(profileId) ?? null;
 }
 
 async function activeResponse(
@@ -136,28 +125,6 @@ function parseLaunchArgs(raw: string | null): string[] {
   }
 }
 
-function exactKeys(value: Record<string, unknown>, expected: string[]): boolean {
-  const keys = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  return keys.length === sortedExpected.length && keys.every((key, index) => key === sortedExpected[index]);
-}
-
-function healthSnapshotEntries(value: unknown): AutomationHealthEntry[] | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const body = value as Record<string, unknown>;
-  if (!exactKeys(body, ["profiles"]) || !Array.isArray(body.profiles)) return null;
-  const profiles: AutomationHealthEntry[] = [];
-  for (const value of body.profiles) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-    const profile = value as Record<string, unknown>;
-    if (!exactKeys(profile, ["profileId", "suspended"])) return null;
-    if (typeof profile.profileId !== "string" || !isSafeProfileId(profile.profileId)) return null;
-    if (typeof profile.suspended !== "boolean") return null;
-    profiles.push({ profileId: profile.profileId, suspended: profile.suspended });
-  }
-  return profiles;
-}
-
 export function isLoopbackAddress(address: string | null | undefined): boolean {
   return !!address && (address.startsWith("127.") || address === "::1" || address.startsWith("::ffff:127."));
 }
@@ -174,38 +141,6 @@ export function isAllowedHealthOrigin(origin: string | null): boolean {
   }
 }
 
-export async function handleAutomationHealthSnapshot(
-  req: Request,
-  remote: Pick<RemoteCoordinator, "publishAutomationHealthSnapshot">,
-): Promise<Response> {
-  if (req.method !== "POST") {
-    return Response.json({ ok: false, error: "method not allowed" }, { status: 405 });
-  }
-  const contentType = (req.headers.get("content-type") ?? "").split(";", 1)[0]!.trim().toLowerCase();
-  if (contentType !== "application/json") {
-    return Response.json({ ok: false, error: "content-type must be application/json" }, { status: 415 });
-  }
-  if (!isAllowedHealthOrigin(req.headers.get("origin"))) {
-    return Response.json({ ok: false, error: "non-local origin forbidden" }, { status: 403 });
-  }
-  const profiles = healthSnapshotEntries(await req.json().catch(() => null));
-  if (!profiles) {
-    return Response.json(
-      { ok: false, error: "body must be exactly { profiles: [{ profileId, suspended }] }" },
-      { status: 400 },
-    );
-  }
-  try {
-    const counts = await remote.publishAutomationHealthSnapshot(profiles);
-    return Response.json({ ok: true, ...counts });
-  } catch (error) {
-    return Response.json(
-      { ok: false, error: error instanceof Error ? error.message : String(error) },
-      { status: 502 },
-    );
-  }
-}
-
 /** Handle one request. Exposed so the dashboard server (web.ts) and tests can call it directly. */
 export async function handleRequest(
   req: Request,
@@ -216,13 +151,6 @@ export async function handleRequest(
   const url = new URL(req.url);
   const { pathname, searchParams } = url;
   const userId = searchParams.get("user_id") ?? "";
-
-  if (pathname === "/api/xactions/health-snapshot") {
-    if (!lifecycle?.remote) {
-      return Response.json({ ok: false, error: "remote hub is not configured" }, { status: 503 });
-    }
-    return handleAutomationHealthSnapshot(req, lifecycle.remote);
-  }
 
   // `/status` is the path AdsPower's own local API serves; `/api/v1/status`
   // is accepted for compatibility, so any AdsPower REST client is a base-URL flip.
@@ -327,104 +255,6 @@ export async function handleNewIdentityRequest(req: Request, deps: NewIdentityDe
   try {
     const { reopened, warning } = await startNewIdentity(deps, profileId);
     return ok({ profile_id: profileId, reopened, ...(warning ? { warning } : {}) });
-  } catch (err) {
-    return fail(err instanceof Error ? err.message : String(err));
-  }
-}
-
-/**
- * True for the AdsPower browser-control routes that remote mode must NOT serve
- * locally — doing so would bypass hub session roaming and writer coordination.
- * `status` and `delete-cache` are intentionally excluded (safe to pass through).
- */
-export function isAdsPowerBrowserControl(pathname: string): boolean {
-  return /^\/api\/v1\/browser\/(start|stop|active)$/.test(pathname);
-}
-
-/**
- * Remote-mode AdsPower control: serve compatible start/stop/active calls through
- * the coordinator so launches restore the roamed session. A competing writer
- * produces a successful launch with a warning; only the lease owner checkpoints
- * the session. Same wire shapes as handleRequest, so clients work unchanged.
- */
-export async function handleRemoteBrowserControl(
-  req: Request,
-  coord: RemoteCoordinator,
-  launcher: Launcher,
-  store: ProfileStore,
-  lifecycle?: BrowserLifecycleContext,
-): Promise<Response> {
-  const { pathname, searchParams } = new URL(req.url);
-  const userId = searchParams.get("user_id") ?? "";
-  if (!userId) return fail("missing user_id");
-
-  // A thrown error here (hub unreachable, token revoked, unknown profile —
-  // coord.open() throws on a failed hub call before it can return {ok:false})
-  // must NOT bubble as a 500/non-JSON: startAdsPowerProfile() parses the body
-  // and code unconditionally, so it has to be a clean AdsPower {code:-1}.
-  try {
-    if (pathname === "/api/v1/browser/start") {
-      const r = await coord.open(userId, parseLaunchArgs(searchParams.get("launch_args")));
-      if (r.ok && r.ws?.startsWith("firefox://")) {
-        return ok({ ...await firefoxConnectFields(store.getLaunch(userId)), ...(r.warning ? { warning: r.warning } : {}) });
-      }
-      if (r.ok) {
-        return ok({
-          ws: { puppeteer: r.ws, selenium: "" },
-          debug_port: String(r.port),
-          webdriver: "",
-          ...(r.warning ? { warning: r.warning } : {}),
-        });
-      }
-      return fail(r.lockedBy ? `in use by ${r.lockedBy}` : (r.error ?? "open failed"));
-    }
-    if (pathname === "/api/v1/browser/stop") {
-      return (await coord.close(userId))
-        ? ok()
-        : fail(`browser teardown unconfirmed: ${userId}`);
-    }
-    return activeResponse(userId, launcher, store, {
-      ...lifecycle,
-      remote: coord,
-    });
-  } catch (err) {
-    return fail(err instanceof Error ? err.message : String(err));
-  }
-}
-
-/** Cloud-mode AdsPower control backed by the same lifecycle used by the dashboard. */
-export async function handleCloudBrowserControl(
-  req: Request,
-  cloudBrowser: CloudBrowserLifecycle,
-  launcher: Launcher,
-  store: ProfileStore,
-  lifecycle?: BrowserLifecycleContext,
-): Promise<Response> {
-  const { pathname, searchParams } = new URL(req.url);
-  const userId = searchParams.get("user_id") ?? "";
-  if (!userId) return fail("missing user_id");
-
-  try {
-    if (pathname === "/api/v1/browser/start") {
-      const result = await cloudBrowser.open(userId, parseLaunchArgs(searchParams.get("launch_args")));
-      if (!result.ok) return fail(result.error ?? "open failed");
-      if (!result.ws || result.port === undefined) return fail("open returned no browser connection");
-      if (result.ws.startsWith("firefox://")) {
-        return ok({ ...await firefoxConnectFields(store.getLaunch(userId)), ...(result.warning ? { warning: result.warning } : {}) });
-      }
-      return ok({
-        ws: { puppeteer: result.ws, selenium: "" },
-        debug_port: String(result.port),
-        webdriver: "",
-        ...(result.warning ? { warning: result.warning } : {}),
-      });
-    }
-    if (pathname === "/api/v1/browser/stop") {
-      return (await cloudBrowser.close(userId)).closed
-        ? ok()
-        : fail(`browser teardown unconfirmed: ${userId}`);
-    }
-    return activeResponse(userId, launcher, store, lifecycle);
   } catch (err) {
     return fail(err instanceof Error ? err.message : String(err));
   }

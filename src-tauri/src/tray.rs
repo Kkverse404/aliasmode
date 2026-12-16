@@ -1,4 +1,4 @@
-use crate::{credentials::CredentialOrigin, shutdown, sidecar::SidecarSupervisor};
+use crate::{origin::UiOrigin, shutdown, sidecar::SidecarSupervisor};
 use std::{
     fs,
     path::PathBuf,
@@ -161,21 +161,21 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
 #[tauri::command]
 pub fn get_close_to_tray(
     window: WebviewWindow,
-    origin: tauri::State<'_, CredentialOrigin>,
+    origin: tauri::State<'_, UiOrigin>,
     state: tauri::State<'_, TrayState>,
 ) -> Result<Option<bool>, String> {
-    crate::credentials::authorize(&window, &origin)?;
+    crate::origin::authorize(&window, &origin)?;
     Ok(state.preference())
 }
 
 #[tauri::command]
 pub fn set_close_to_tray(
     window: WebviewWindow,
-    origin: tauri::State<'_, CredentialOrigin>,
+    origin: tauri::State<'_, UiOrigin>,
     state: tauri::State<'_, TrayState>,
     value: Option<bool>,
 ) -> Result<(), String> {
-    crate::credentials::authorize(&window, &origin)?;
+    crate::origin::authorize(&window, &origin)?;
     state.save_preference(value)
 }
 
@@ -213,7 +213,7 @@ static LAST_BLUR: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mute
 fn toggle_panel(tray: &tauri::tray::TrayIcon) -> tauri::Result<()> {
     use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
     let app = tray.app_handle();
-    let origin = &app.state::<CredentialOrigin>().0;
+    let origin = &app.state::<UiOrigin>().0;
     let panel_url = url::Url::parse(&format!("{origin}/tray-panel")).expect("local dashboard URL");
     let panel = match app.get_webview_window("tray-panel") {
         Some(panel) => {
@@ -291,7 +291,7 @@ fn toggle_panel(tray: &tauri::tray::TrayIcon) -> tauri::Result<()> {
 #[tauri::command]
 pub fn tray_panel_action(
     window: WebviewWindow,
-    origin: tauri::State<'_, CredentialOrigin>,
+    origin: tauri::State<'_, UiOrigin>,
     action: String,
     browser_pid: Option<i32>,
 ) -> Result<(), String> {
@@ -448,7 +448,7 @@ use panel_geometry::PANEL_LAYOUT;
 #[tauri::command]
 pub fn tray_panel_size(
     window: WebviewWindow,
-    origin: tauri::State<'_, CredentialOrigin>,
+    origin: tauri::State<'_, UiOrigin>,
     heights: [u32; 2],
 ) -> Result<(), String> {
     if window.label() != "tray-panel"

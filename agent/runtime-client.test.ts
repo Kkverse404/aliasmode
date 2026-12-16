@@ -31,6 +31,10 @@ test("runtime descriptor validation binds protocol, version, process, and nonce"
     .toThrow("did not match");
   expect(() => validateRuntimeDescriptor({ ...descriptor(), readiness: "starting" }))
     .toThrow("did not match");
+  expect(() => validateRuntimeDescriptor({ ...descriptor(), readiness: "cloud_authenticated" }))
+    .toThrow("did not match");
+  expect(() => validateRuntimeDescriptor({ ...descriptor(), readiness: "sign_in_required" }))
+    .toThrow("did not match");
   expect(() => validateRuntimeDescriptor({ ...descriptor(), desktopStartedAt: "" }))
     .toThrow("did not match");
 });

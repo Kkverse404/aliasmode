@@ -4,7 +4,6 @@ import {
   hostPersonaOs, intelMacGraphicsVendor, setFirefoxScreen,
 } from "./firefox-config.ts";
 import macVoiceLists from "./firefox-data/mac-voices.json";
-import { encodePortableProfile, decodePortableProfile } from "./portable-profile.ts";
 import type { FirefoxProfileConfig, JsonValue, Profile } from "./types.ts";
 
 function profile(fingerprintSeed: number, config: Record<string, JsonValue> = {}, runtimeVersion = "156.0.1-beta.36"): Profile {
@@ -304,12 +303,6 @@ test("a Firefox profile saved for engine 152 moves to the current engine like a 
     .toEqual({ ...unchanged.firefox!.config, "navigator.userAgent": "", "headers.User-Agent": "" });
   expect({ ...current, ua: "", firefox: undefined }).toEqual({ ...unchanged, ua: "", firefox: undefined });
   expect(completeProfileFingerprint(current)).toEqual(current);
-  // Cloud and export payloads carry the same shape with the new runtime.
-  const payload = encodePortableProfile(completeProfileFingerprint(legacy) as Profile & { engine: "firefox"; firefox: FirefoxProfileConfig });
-  expect(payload.schemaVersion).toBe(2);
-  expect(Object.keys(payload.profile.firefox).sort()).toEqual(["config", "runtimeVersion", "version"]);
-  expect(payload.profile.firefox.runtimeVersion).toBe("159.0-beta.43");
-  expect(decodePortableProfile(payload).profile.firefox).toEqual(current.firefox);
   // A profile from a newer engine is left for the launcher to refuse.
   const newer = { ...legacy, firefox: { ...legacy.firefox!, runtimeVersion: "160.0-beta.1" } };
   expect(completeProfileFingerprint(newer).firefox!.runtimeVersion).toBe("160.0-beta.1");

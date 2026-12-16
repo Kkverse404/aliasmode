@@ -147,7 +147,7 @@ export class Scheduler {
   }
 
   private write(scope: string, state: ScheduleState): void {
-    if (this.options.scope() !== scope) throw new ScriptError("The signed-in account changed", 409);
+    if (this.options.scope() !== scope) throw new ScriptError("The script workspace changed", 409);
     mkdirSync(this.directory, { recursive: true });
     const path = join(this.directory, `${scope}.json`);
     const temporary = `${path}.${randomUUID()}.tmp`;

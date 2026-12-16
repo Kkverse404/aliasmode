@@ -109,7 +109,7 @@ test("migration preserves all database values and session-bearing Chromium bytes
   expect(migrated.query("SELECT * FROM groups").get()).toEqual({ name: "Imported", future_group_value: "unknown-group-value" });
   expect(migrated.query("SELECT * FROM extensions").get()).toEqual({ id: "ext1", name: "Extension", load_dir: join(destination.extensions, "ext1"), future_extension_value: "unknown-extension-value" });
   migrated.close();
-  expect(readFileSync(destination.operatorId, "utf8")).toBe("legacy-device\n");
+  expect(readFileSync(join(destination.root, ".operator-id"), "utf8")).toBe("legacy-device\n");
   expect(JSON.parse(readFileSync(destination.config, "utf8")).mode).toBe("local");
   await expect(migrateLegacyState(source, destination, stopped)).rejects.toThrow("already contains imported local profile data");
 });
@@ -168,9 +168,10 @@ test("initialized-empty local destination is accepted and harmless files are pre
   mkdirSync(destination.inbox, { recursive: true });
   mkdirSync(destination.reports, { recursive: true });
   mkdirSync(join(destination.root, "logs"), { recursive: true });
+  const pendingSyncKeyPath = join(destination.root, "pending-sync.key");
   const pendingSyncKey = Buffer.alloc(32, 7).toString("base64");
-  const stalePendingSyncKey = `${destination.pendingSyncKey}.123.00000000-0000-4000-8000-000000000000.tmp`;
-  writeFileSync(destination.pendingSyncKey, `${pendingSyncKey}\n`, { mode: 0o600 });
+  const stalePendingSyncKey = `${pendingSyncKeyPath}.123.00000000-0000-4000-8000-000000000000.tmp`;
+  writeFileSync(pendingSyncKeyPath, `${pendingSyncKey}\n`, { mode: 0o600 });
   writeFileSync(stalePendingSyncKey, `${pendingSyncKey}\n`, { mode: 0o600 });
   writeFileSync(join(destination.inbox, "keep.txt"), "keep");
   writeFileSync(join(destination.reports, "keep.txt"), "keep");
@@ -181,7 +182,7 @@ test("initialized-empty local destination is accepted and harmless files are pre
   expect(readFileSync(join(destination.inbox, "keep.txt"), "utf8")).toBe("keep");
   expect(readFileSync(join(destination.reports, "keep.txt"), "utf8")).toBe("keep");
   expect(readFileSync(join(destination.root, "logs", "keep.log"), "utf8")).toBe("keep");
-  expect(readFileSync(destination.pendingSyncKey, "utf8").trim()).toBe(pendingSyncKey);
+  expect(readFileSync(pendingSyncKeyPath, "utf8").trim()).toBe(pendingSyncKey);
   expect(existsSync(stalePendingSyncKey)).toBe(false);
   expect(readFileSync(destination.config, "utf8")).toContain('"mode":"local"');
 });
@@ -200,8 +201,8 @@ test("a Cloud-mode destination without Cloud state imports as Local", async () =
 test("nonempty, Cloud cache, pending-sync, launch, remote, live, and inconclusive states reject", async () => {
   const cases: Array<[string, (source: string, destination: ReturnType<typeof statePaths>) => void, Pick<MigrationOptions, "scanProcesses"> | undefined, string]> = [
     ["profiles", (_s, d) => { mkdirSync(join(d.profiles, "old"), { recursive: true }); writeFileSync(join(d.profiles, "old", "Cookies"), "x"); }, stopped, "destination"],
-    ["cloud cache", (_s, d) => { mkdirSync(join(d.root, "cloud-cache"), { recursive: true }); writeFileSync(d.cloudDatabase, "state"); }, stopped, "Cloud"],
-    ["pending", (_s, d) => { mkdirSync(d.root); writeFileSync(d.pendingSync, "state"); }, stopped, "pending"],
+    ["cloud cache", (_s, d) => { mkdirSync(join(d.root, "cloud-cache"), { recursive: true }); writeFileSync(join(d.root, "cloud-cache", "profiles.sqlite"), "state"); }, stopped, "Cloud"],
+    ["pending", (_s, d) => { mkdirSync(d.root); writeFileSync(join(d.root, "pending-sync.sqlite"), "state"); }, stopped, "pending"],
     ["launch", (s) => { const db = new Database(join(s, "profiles.sqlite")); db.query("INSERT INTO launches VALUES (?,?)").run("legacy1", 1); db.close(); }, stopped, "launch"],
     ["remote", (s) => { const db = new Database(join(s, "hub.sqlite")); db.exec("CREATE TABLE sessions (profile_id TEXT); INSERT INTO sessions VALUES ('legacy1')"); db.close(); }, stopped, "remote"],
     ["live", () => {}, { scanProcesses: async () => ({ records: [{ pid: 10, executablePath: "C:/Cloakpit/cloakbrowser.exe", commandLine: '--user-data-dir="C:/Cloakpit/profiles/legacy1"' }], incomplete: false }) }, "running"],
