@@ -7,7 +7,6 @@ import { chromiumGpuArgs, chromiumHasExitSwitches, chromiumMediaArgs, deriveFing
 import { createFirefoxProfileConfig } from "./firefox-config.ts";
 import { detectHostGpu, hostGpuVendor, linuxGpuVendor, resetHostGpuForTest, spawnText, waitForHostGpu, windowsGpuVendor } from "./host-gpu.ts";
 import { parseExport, serializeAdsTxt, serializeXlsxRows } from "./parse.ts";
-import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
 import { ProfileStore } from "./store.ts";
 
 test("Windows takes the GPU that drives a display, and skips virtual adapters", () => {
@@ -198,7 +197,7 @@ test("new Firefox profiles get a card of the host GPU vendor where their system 
   // 160 generated configs take more than the default 5 seconds on slower computers.
 }, 30_000);
 
-test("a stored identity stays through edits, travels in Cloud schema V5, and older payloads must not carry one", () => {
+test("a stored identity stays through edits and rejects unsupported shapes", () => {
   const store = new ProfileStore(":memory:");
   const identity = { gpu: { vendor: "intel", anchor: "windows-d3d11-intel-79dfeb5b4f99" }, mediaCatalogue: 2 };
   const profile = { ...buildNewProfile({ chromiumRuntime: "aliasmode", platformOs: "windows" }, () => false, undefined, ""), identity };
@@ -207,27 +206,6 @@ test("a stored identity stays through edits, travels in Cloud schema V5, and old
   store.upsertProfile({ ...edited, name: "renamed" });
   expect(store.getProfile(profile.id)).toMatchObject({ name: "renamed", identity });
 
-  const payload = encodePortableProfile(store.getProfile(profile.id)!);
-  expect(payload.schemaVersion).toBe(5);
-  expect(payload.profile).toMatchObject({ chromiumRuntime: "aliasmode", identity });
-  expect(decodePortableProfile(payload).profile.identity).toEqual(identity);
-  // A newer client's values, and the reserved text bucket, are kept unchanged.
-  const newer = { ...payload, profile: { ...payload.profile, identity: { gpu: { vendor: "moore-threads" }, textBucket: "win.smoothing-off" } } };
-  expect(encodePortableProfile(decodePortableProfile(newer as any).profile).profile).toMatchObject({ identity: newer.profile.identity });
-
-  for (const invalid of [
-    { ...payload, schemaVersion: 3 },
-    { ...payload, profile: { ...payload.profile, identity: { gpu: { vendor: "NVIDIA" } } } },
-    { ...payload, profile: { ...payload.profile, identity: { gpu: { vendor: "nvidia", model: "x" } } } },
-    { ...payload, profile: { ...payload.profile, identity: {} } },
-    { ...payload, profile: { ...payload.profile, identity: { mediaCatalogue: 0 } } },
-    { ...payload, profile: { ...payload.profile, identity: { mediaCatalogue: 2.5 } } },
-    { ...payload, profile: { ...payload.profile, identity: { mediaCatalogue: "2" } } },
-  ]) {
-    expect(() => decodePortableProfile(invalid as any)).toThrow("unsupported portable profile payload");
-  }
-  const { identity: _dropped, ...v3 } = payload.profile as any;
-  expect(() => decodePortableProfile({ ...payload, profile: v3 } as any)).toThrow("unsupported portable profile payload");
   expect(() => normalizeProfileIdentity({ gpu: { vendor: "nvidia" }, noise: true })).toThrow("unsupported profile identity");
   expect(() => store.upsertProfile({ ...buildNewProfile({ chromiumRuntime: "cloakbrowser" }, () => false), identity: { gpu: { vendor: "nvidia" } } }))
     .toThrow("only AliasMode Chromium profiles store an identity");

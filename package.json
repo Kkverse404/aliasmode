@@ -1,7 +1,7 @@
 {
   "name": "aliasmode",
   "version": "0.1.0-beta.80",
-  "description": "Local-first browser profile manager with optional cloud synchronization",
+  "description": "Local-first antidetect browser profile manager with self-hosted WebDAV sync",
   "module": "cli.ts",
   "type": "module",
   "private": true,

@@ -1,16 +1,30 @@
 import { spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AgentControlSession, AGENT_CONTROL_PROTOCOL, type AgentControlDeps } from "./agent-control.ts";
 import { callFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
-import type { CloudConnectionRuntime } from "./cloud-connection.ts";
-import { CloudClient } from "./cloud-client.ts";
-import { systemProxyFetch } from "./system-proxy.ts";
-import type { ScriptInput, ScriptLanguage, ScriptRecord, ScriptSummary, PublishedScript, PublishScriptInput, PublishedScriptsQuery, ListPublishedScriptsResponse } from "./contracts/cloud-v1.ts";
 import { resolvePlaywrightRuntime, type PlaywrightRuntimeLayout } from "./playwright-runtime.ts";
 import { PYTHON_RUNTIME_FAILED, type PythonRuntime } from "./python-runtime.ts";
 import { CREDENTIAL_FIELDS, LOG_READ_BYTES } from "./script-secrets.ts";
+
+export type ScriptLanguage = "javascript" | "python";
+
+export interface ScriptInput {
+  name: string;
+  description: string;
+  language: ScriptLanguage;
+  source: string;
+}
+
+export interface ScriptRecord extends ScriptInput {
+  id: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ScriptSummary = Omit<ScriptRecord, "source">;
 
 export class ScriptError extends Error {
   constructor(message: string, readonly status = 400) { super(message); }
@@ -31,21 +45,16 @@ function revision(value: unknown): asserts value is number {
 
 export class ScriptLibrary {
   readonly directory: string;
-  private readonly catalog?: CloudClient;
-  constructor(root: string, readonly cloudMode: boolean, private readonly cloud?: CloudConnectionRuntime, catalogUrl?: string) {
+  constructor(root: string) {
     this.directory = join(root, "custom-scripts");
-    this.catalog = cloud?.client ?? (catalogUrl ? new CloudClient({ baseUrl: catalogUrl, accessToken: () => undefined, fetchFn: systemProxyFetch }) : undefined);
   }
 
   scope(): string {
-    if (!this.cloudMode) return "local";
-    const account = this.cloud?.accountId();
-    if (!account) throw new ScriptError("Sign in to AliasMode Cloud first", 401);
-    return `account-${createHash("sha256").update(account).digest("hex")}`;
+    return "local";
   }
 
   assertScope(scope: string): void {
-    if (this.scope() !== scope) throw new ScriptError("The signed-in account changed", 409);
+    if (this.scope() !== scope) throw new ScriptError("The script workspace changed", 409);
   }
 
   private cached(scope: string): ScriptRecord[] {
@@ -71,52 +80,14 @@ export class ScriptLibrary {
     return (await this.info()).scripts;
   }
 
-  async info(): Promise<{ scripts: ScriptSummary[]; canPublish: boolean; publicationDefaults?: { authorName: string } }> {
+  async info(): Promise<{ scripts: ScriptSummary[] }> {
     const scope = this.scope();
-    const response = this.cloudMode ? await this.cloud!.client.listScripts() : { scripts: this.cached(scope), publicationDefaults: undefined };
-    this.assertScope(scope);
-    return {
-      scripts: response.scripts.map(({ source: _source, ...summary }: ScriptRecord | (ScriptSummary & { source?: string })) => summary),
-      canPublish: this.cloudMode && !!this.cloud?.accountId(),
-      ...(response.publicationDefaults ? { publicationDefaults: response.publicationDefaults } : {}),
-    };
-  }
-
-  async browse(query: PublishedScriptsQuery = {}): Promise<ListPublishedScriptsResponse> {
-    if (!this.catalog) throw new ScriptError("The public library URL is unavailable", 503);
-    return this.catalog.listPublishedScripts(query);
-  }
-
-  async viewPublished(id: string): Promise<PublishedScript> {
-    if (!this.catalog) throw new ScriptError("The public library URL is unavailable", 503);
-    return (await this.catalog.getPublishedScript(id)).script;
-  }
-
-  async importPublished(id: string): Promise<ScriptRecord> {
-    const scope = this.scope();
-    const script = await this.viewPublished(id);
-    this.assertScope(scope);
-    return this.save(scriptInput(script));
-  }
-
-  async publish(id: string, input: PublishScriptInput): Promise<PublishedScript> {
-    if (!this.cloudMode) throw new ScriptError("Sign in using Cloud mode to publish scripts", 403);
-    const scope = this.scope();
-    const response = await this.cloud!.client.publishScript(id, input);
-    this.assertScope(scope);
-    return response.script;
-  }
-
-  async unpublish(id: string): Promise<void> {
-    if (!this.cloudMode) throw new ScriptError("Sign in using Cloud mode to publish scripts", 403);
-    const scope = this.scope();
-    await this.cloud!.client.unpublishScript(id);
-    this.assertScope(scope);
+    const scripts = this.cached(scope).map(({ source: _source, ...summary }: ScriptRecord) => summary);
+    return { scripts };
   }
 
   async get(id: string): Promise<ScriptRecord> {
     const scope = this.scope();
-    if (this.cloudMode) return this.cache(scope, (await this.cloud!.client.getScript(id)).script);
     const script = this.cached(scope).find((item) => item.id === id);
     if (!script) throw new ScriptError("Script not found", 404);
     return script;
@@ -126,12 +97,6 @@ export class ScriptLibrary {
     const input = scriptInput(value);
     const scope = this.scope();
     if (id) revision(expectedRevision);
-    if (this.cloudMode) {
-      const response = id
-        ? await this.cloud!.client.updateScript(id, { ...input, expectedRevision: expectedRevision! })
-        : await this.cloud!.client.createScript(input);
-      return this.cache(scope, response.script);
-    }
     const previous = id ? this.cached(scope).find((item) => item.id === id) : undefined;
     if (id && !previous) throw new ScriptError("Script not found", 404);
     if (previous && previous.revision !== expectedRevision) throw new ScriptError("Script changed; reload before saving", 409);
@@ -142,12 +107,9 @@ export class ScriptLibrary {
   async delete(id: string, expectedRevision: number): Promise<void> {
     revision(expectedRevision);
     const scope = this.scope();
-    if (this.cloudMode) await this.cloud!.client.deleteScript(id, expectedRevision);
-    else {
-      const script = this.cached(scope).find((item) => item.id === id);
-      if (!script) throw new ScriptError("Script not found", 404);
-      if (script.revision !== expectedRevision) throw new ScriptError("Script changed; reload before deleting", 409);
-    }
+    const script = this.cached(scope).find((item) => item.id === id);
+    if (!script) throw new ScriptError("Script not found", 404);
+    if (script.revision !== expectedRevision) throw new ScriptError("Script changed; reload before deleting", 409);
     this.write(scope, this.cached(scope).filter((script) => script.id !== id));
   }
 }
@@ -330,7 +292,7 @@ export class ScriptSupervisor {
   }
 
   start(request: RunRequest): ScriptRun {
-    if (this.closing || this.pauses) throw new ScriptError("Script execution is paused while AliasMode changes accounts or shuts down", 409);
+    if (this.closing || this.pauses) throw new ScriptError("Script execution is paused while AliasMode shuts down", 409);
     if (this.active && this.active.view.status !== "finished") throw new ScriptError("A script is already running", 409);
     if (!request || typeof request.scriptId !== "string" || !request.scriptId
       || !Array.isArray(request.profileIds) || !request.profileIds.length || !request.profileIds.every((id) => typeof id === "string" && id)
@@ -485,12 +447,6 @@ export class ScriptSupervisor {
         };
         try {
           this.options.library.assertScope(run.scope);
-          let cloudProfile;
-          if (this.options.library.cloudMode) {
-            const response = await this.options.cloudConnection!.client.getProfile(item.id);
-            if (response.profile.permission !== "edit") throw new ScriptError("Profile edit access is required", 403);
-            cloudProfile = response.payload.profile;
-          }
           signal.throwIfAborted();
           this.options.library.assertScope(run.scope);
           item.status = "running";
@@ -501,7 +457,7 @@ export class ScriptSupervisor {
           if (opened.warning) warn(opened.warning);
           signal.throwIfAborted();
           this.options.library.assertScope(run.scope);
-          const profile = this.options.store.getProfile(item.id) ?? cloudProfile;
+          const profile = this.options.store.getProfile(item.id);
           if (!profile) throw new ScriptError("Profile not found", 404);
           for (const key of CREDENTIAL_FIELDS) {
             const value = (profile as unknown as Record<string, unknown>)[key];

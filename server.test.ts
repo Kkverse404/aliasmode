@@ -6,8 +6,6 @@ import { Launcher, type SpawnFn, type FetchFn, type CookieEnsurer } from "./laun
 import {
   handleRequest,
   handleNewIdentityRequest,
-  handleAutomationHealthSnapshot,
-  isAdsPowerBrowserControl,
   isAllowedHealthOrigin,
   isLoopbackAddress,
 } from "./server.ts";
@@ -206,90 +204,6 @@ test("Local API stop does not kill a replacement generation during capture", asy
     expect(h.gracefulCloses).toEqual([]);
     expect(h.killed).toEqual([]);
   } finally { await h.launcher.stop("k1d0cd11"); h.store.close(); }
-});
-
-test("isAdsPowerBrowserControl matches only the lifecycle routes remote mode routes through the hub", () => {
-  expect(isAdsPowerBrowserControl("/api/v1/browser/start")).toBe(true);
-  expect(isAdsPowerBrowserControl("/api/v1/browser/stop")).toBe(true);
-  expect(isAdsPowerBrowserControl("/api/v1/browser/active")).toBe(true);
-  expect(isAdsPowerBrowserControl("/api/v1/status")).toBe(false); // health passes through
-  expect(isAdsPowerBrowserControl("/api/v2/browser-profile/delete-cache")).toBe(false); // cache trim passes
-  expect(isAdsPowerBrowserControl("/ui/api/profiles")).toBe(false);
-});
-
-test("automation health endpoint validates and relays the complete snapshot", async () => {
-  let relayed: unknown;
-  const remote = {
-    publishAutomationHealthSnapshot: async (profiles: unknown) => {
-      relayed = profiles;
-      return { profiles: 2, alive: 1, suspended: 1 };
-    },
-  };
-  const res = await handleAutomationHealthSnapshot(new Request("http://127.0.0.1/api/xactions/health-snapshot", {
-    method: "POST",
-    headers: { "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify({ profiles: [
-      { profileId: "p1", suspended: false },
-      { profileId: "p2", suspended: true },
-    ] }),
-  }), remote);
-  expect(res.status).toBe(200);
-  expect(await res.json()).toEqual({ ok: true, profiles: 2, alive: 1, suspended: 1 });
-  expect(relayed).toEqual([
-    { profileId: "p1", suspended: false },
-    { profileId: "p2", suspended: true },
-  ]);
-});
-
-test("automation health relay rejects invalid bodies and reports hub failures", async () => {
-  let calls = 0;
-  const remote = {
-    publishAutomationHealthSnapshot: async () => {
-      calls++;
-      throw new Error("hub unavailable");
-    },
-  };
-  const invalid = await handleAutomationHealthSnapshot(new Request("http://127.0.0.1/api/xactions/health-snapshot", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ profiles: [{ profileId: "p1", suspended: false, extra: true }] }),
-  }), remote);
-  expect(invalid.status).toBe(400);
-  expect(calls).toBe(0);
-
-  const failed = await handleAutomationHealthSnapshot(new Request("http://127.0.0.1/api/xactions/health-snapshot", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ profiles: [] }),
-  }), remote);
-  expect(failed.status).toBe(502);
-  expect((await failed.json()).error).toBe("hub unavailable");
-});
-
-test("health relay blocks simple cross-origin posts before publishing", async () => {
-  let calls = 0;
-  const remote = {
-    publishAutomationHealthSnapshot: async () => {
-      calls++;
-      return { profiles: 1, alive: 0, suspended: 1 };
-    },
-  };
-  const body = JSON.stringify({ profiles: [{ profileId: "p1", suspended: true }] });
-
-  const simplePost = await handleAutomationHealthSnapshot(new Request("http://127.0.0.1/api/xactions/health-snapshot", {
-    method: "POST",
-    headers: { "content-type": "text/plain", origin: "https://attacker.example" },
-    body,
-  }), remote);
-  expect(simplePost.status).toBe(415);
-
-  const crossOriginJson = await handleAutomationHealthSnapshot(new Request("http://127.0.0.1/api/xactions/health-snapshot", {
-    method: "POST",
-    headers: { "content-type": "application/json", origin: "https://attacker.example" },
-    body,
-  }), remote);
-  expect(crossOriginJson.status).toBe(403);
-  expect(calls).toBe(0);
 });
 
 test("health origin validation allows automation and loopback pages only", () => {

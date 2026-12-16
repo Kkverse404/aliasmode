@@ -32,8 +32,6 @@ import {
 } from "./playwright-runtime.ts";
 import { serveDashboard, serveDesktopAutomationApi } from "./web.ts";
 import { LifecycleAdmissionController, type LifecycleAdmissionOptions } from "./lifecycle-admission.ts";
-import { HubClient } from "./hub-client.ts";
-import { RemoteCoordinator } from "./remote.ts";
 import {
   playwrightTransportAttribution,
   parseCapturedSessionBundle,
@@ -42,7 +40,6 @@ import {
   READ_SESSION_WORKER_ARG,
   runReadSessionWorker,
   writeSession,
-  applySessionToEndpoint,
   canonicalUserPageUrl,
 } from "./session.ts";
 import { importBuffers, importInbox, watchInbox } from "./inbox.ts";
@@ -50,43 +47,20 @@ import { ensureStateDirectories, profileDataPaths, resolveStateRoot, statePaths,
 import { closeAllMihomoRelays, setMihomoRuntimeRoot, sweepStaleMihomoRuns } from "./mihomo-runtime.ts";
 import { setLocalNetworkStateRoot } from "./local-network.ts";
 import { migrateLegacyState, type LegacyMigrationResult, type MigrationOptions } from "./migration.ts";
-import {
-  AppConfigStore,
-  legacyHubUrl,
-  normalizeSecureServiceUrl,
-  type AppConfig,
-} from "./app-config.ts";
-import { CloudAuthRuntime } from "./cloud-auth.ts";
-import { CloudConnectionRuntime } from "./cloud-connection.ts";
-import {
-  CloudBrowserCoordinator,
-  type CloudBrowserCloseResult,
-  type CloudBrowserOptions,
-} from "./cloud-browser.ts";
-import { McpTunnelRuntime } from "./mcp-tunnel.ts";
-import { PendingSyncQueue, PendingSyncRuntime } from "./pending-sync.ts";
-import { encodePortableProfile } from "./portable-profile.ts";
-import { createFirefoxProfileConfig } from "./firefox-config.ts";
-import type { Profile, ProfileEngine } from "./types.ts";
-import { SupabaseAuthClient } from "./supabase-auth.ts";
-import { systemProxyFetch } from "./system-proxy.ts";
+import { AppConfigStore, type AppConfig } from "./app-config.ts";
+import type { Profile } from "./types.ts";
 import { runDiagnostics } from "./diagnose.ts";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { hostname } from "node:os";
-import net from "node:net";
-import { defaultOperatorName } from "./operator.ts";
 import { ensureDuckDuckGoDefault, type SearchProviderSetupResult } from "./search-provider.ts";
 import { installCloakBrowser } from "./browser-install.ts";
 import { installFirefox } from "./firefox-install.ts";
 import { applySourceRuntime, setupSourceRuntime } from "./source-runtime.ts";
-import { resolveEgressEndpoints } from "./egress.ts";
 import { ALIASMODE_VERSION } from "./version.ts";
 import { waitForHostGpu } from "./host-gpu.ts";
 import { probeRenderer, softwareRendering } from "./software-host.ts";
 import {
   DESKTOP_PROTOCOL,
-  DesktopCredentialBridge,
   ManagedDesktopRuntime,
   agentControlNonce,
   uiCapabilityNonce,
@@ -130,69 +104,47 @@ export async function runCloakpitImportCommand(
   }
 }
 
-export const OFFICIAL_CLOUD_URL = "https://cloud.aliasmode.com";
-export const OFFICIAL_CLOUD_ANON_KEY = "aliasmode-direct-gotrue";
-
-export interface CloudRuntimeConfiguration {
-  apiUrl: string;
-  authUrl: string;
-  anonKey: string;
-}
-
-function nonblank(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed || undefined;
-}
-
-export function selectedCloudUrl(
-  config: AppConfig,
-  env: Record<string, string | undefined> = process.env,
-): string {
-  return nonblank(env.ALIASMODE_CLOUD_URL) ?? config.cloudUrl ?? OFFICIAL_CLOUD_URL;
-}
-
-/** Desktop first run starts directly in Local mode (with self-hosted WebDAV sync). */
-export function desktopFirstRunMode(
-  desktop: boolean,
-  _env: Record<string, string | undefined> = process.env,
-): "local" | "cloud" | null {
-  if (!desktop) return null;
-  return "local";
-}
-
 /**
- * In this WebDAV-first fork, desktop builds always open in Local mode — including
- * when upgrading over an existing upstream installation that previously wrote
- * `mode: "cloud"` to `config.json`. Set `ALIASMODE_ALLOW_OFFICIAL_CLOUD=1` to opt out.
+ * Normalize any legacy config.json (e.g. from an earlier Cloud or unconfigured install)
+ * silently to Local mode while preserving installedPlugins and localAnalytics.
  */
-export function resolveDesktopStartupMode(
-  savedMode: AppConfig,
-  desktop: boolean,
-  env: Record<string, string | undefined> = process.env,
-): "local" | "cloud" | null {
-  if (!desktop) return null;
-  if (savedMode.mode === "unconfigured") return desktopFirstRunMode(desktop, env);
-  if (savedMode.mode === "cloud" && env.ALIASMODE_ALLOW_OFFICIAL_CLOUD !== "1") return "local";
-  return null;
-}
-
-export function cloudRuntimeConfiguration(
-  config: AppConfig,
-  env: Record<string, string | undefined> = process.env,
-): CloudRuntimeConfiguration | null {
-  if (config.mode !== "cloud") return null;
-  const cloudUrl = normalizeSecureServiceUrl(
-    selectedCloudUrl(config, env),
-    "AliasMode Cloud",
-  );
-  return {
-    apiUrl: cloudUrl,
-    authUrl: normalizeSecureServiceUrl(
-      nonblank(env.ALIASMODE_SUPABASE_URL) ?? cloudUrl,
-      "AliasMode Auth",
-    ),
-    anonKey: nonblank(env.ALIASMODE_SUPABASE_ANON_KEY) ?? OFFICIAL_CLOUD_ANON_KEY,
-  };
+export function ensureLocalAppConfig(appConfig: AppConfigStore): AppConfig {
+  try {
+    const current = appConfig.read();
+    if (current.mode === "local" && !current.cloudUrl && current.servicesHidden === undefined) {
+      return current;
+    }
+    return appConfig.write({
+      version: 1,
+      mode: "local",
+      localAnalytics: current.localAnalytics === true,
+      ...(current.installedPlugins?.length ? { installedPlugins: current.installedPlugins } : {}),
+    });
+  } catch {
+    let localAnalytics = false;
+    let installedPlugins: string[] | undefined;
+    try {
+      if (existsSync(appConfig.path)) {
+        const raw = JSON.parse(readFileSync(appConfig.path, "utf8")) as Record<string, unknown>;
+        localAnalytics = raw.localAnalytics === true;
+        if (Array.isArray(raw.installedPlugins)) {
+          const cleaned = [...new Set(
+            raw.installedPlugins
+              .filter((item): item is string => typeof item === "string")
+              .map((item) => item.trim().toLowerCase())
+              .filter((item) => /^[a-z0-9][a-z0-9-]{0,62}$/.test(item)),
+          )];
+          if (cleaned.length > 0) installedPlugins = cleaned;
+        }
+      }
+    } catch {}
+    return appConfig.write({
+      version: 1,
+      mode: "local",
+      localAnalytics,
+      ...(installedPlugins ? { installedPlugins } : {}),
+    });
+  }
 }
 
 export function lifecycleAdmissionOptionsFromEnv(
@@ -221,26 +173,16 @@ function isDir(p: string): boolean {
   }
 }
 
-function startMemoryAttributionLog(coord?: RemoteCoordinator): void {
+function startMemoryAttributionLog(): void {
   const report = () => {
     const memory = process.memoryUsage();
     const mb = (bytes: number) => Math.round(bytes / 1024 / 1024);
     const unattributedRss = Math.max(0, memory.rss - memory.heapTotal - memory.external);
     const transports = playwrightTransportAttribution();
-    const attribution = coord?.memoryAttribution();
-    const captureDetails = attribution
-      ? ` captures=${attribution.sessionCapturesSettled}/${attribution.sessionCapturesStarted}` +
-        ` captureErrors=${attribution.sessionCaptureErrors} pendingReads=${attribution.pendingSessionReads}` +
-        ` capturedTotal=${mb(attribution.sessionCaptureBytes)}MB largestCapture=${mb(attribution.largestSessionCaptureBytes)}MB` +
-        ` syncs=${attribution.pendingSessionSyncs} pushes=${attribution.pendingPushes}` +
-        ` heartbeats=${attribution.pendingHeartbeats} opening=${attribution.opening} closing=${attribution.closing}` +
-        ` retained=${attribution.retainedCleanups} telegram=${attribution.telegramProfiles}`
-      : "";
     console.log(
       `[memory] rss=${mb(memory.rss)}MB heap=${mb(memory.heapUsed)}/${mb(memory.heapTotal)}MB ` +
       `external=${mb(memory.external)}MB buffers=${mb(memory.arrayBuffers)}MB unattributedRss=${mb(unattributedRss)}MB` +
-      ` parentTransports=${transports.active}/${transports.opened}/${transports.closed} forcedTransports=${transports.forced}` +
-      captureDetails,
+      ` parentTransports=${transports.active}/${transports.opened}/${transports.closed} forcedTransports=${transports.forced}`,
     );
   };
   report();
@@ -248,117 +190,10 @@ function startMemoryAttributionLog(coord?: RemoteCoordinator): void {
   timer.unref?.();
 }
 
-export interface RemoteShutdownDrainOptions {
-  /** How long to observe one cleanup call before logging that it is still pending. */
-  attemptLogMs?: number;
-  /** Delay before retrying after releaseAll settles without confirmation. */
-  retryMs?: number;
-  /**
-   * Total cleanup budget. Expiry rejects without releasing locks or deleting
-   * launch rows, so the next process can safely reconcile/reclaim them.
-   */
-  maxDrainMs?: number;
-  log?: (message: string) => void;
-  sleep?: (ms: number) => Promise<void>;
-  now?: () => number;
-}
-
-export const DEFAULT_REMOTE_SHUTDOWN_TIMEOUT_MS = 3 * 60_000;
-
-export class RemoteShutdownTimeoutError extends Error {
-  constructor(
-    readonly timeoutMs: number,
-    readonly attempts: number,
-  ) {
-    super(
-      `remote shutdown cleanup was not confirmed within ${timeoutMs}ms after ${attempts} attempt(s); ` +
-      "launch records and any unconfirmed hub locks were intentionally retained",
-    );
-    this.name = "RemoteShutdownTimeoutError";
-  }
-}
-
-/**
- * Keep a remote shutdown fail-closed until every browser stop and hub unlock is
- * confirmed, up to a process-level shutdown budget. A slow releaseAll call is
- * observed in bounded windows for useful logs, but never overlapped with
- * another call: two concurrent close/release passes could race the same
- * profile. A settled false/error is retried because retained browser cleanup
- * continues in the background. Budget expiry preserves durable ownership and
- * rejects so the caller can exit non-zero instead of squatting on its API port
- * forever; a replacement process then reconciles the retained launch rows.
- */
-export async function drainRemoteShutdown(
-  releaseAll: () => Promise<boolean>,
-  opts: RemoteShutdownDrainOptions = {},
-): Promise<void> {
-  const attemptLogMs = Math.max(1, opts.attemptLogMs ?? 30_000);
-  const retryMs = Math.max(1, opts.retryMs ?? 5_000);
-  const maxDrainMs = Math.max(1, opts.maxDrainMs ?? DEFAULT_REMOTE_SHUTDOWN_TIMEOUT_MS);
-  const log = opts.log ?? ((message: string) => console.error(message));
-  const wait = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const now = opts.now ?? Date.now;
-  const deadline = now() + maxDrainMs;
-  let attempt = 0;
-
-  while (true) {
-    const remainingBeforeAttempt = deadline - now();
-    if (remainingBeforeAttempt <= 0) throw new RemoteShutdownTimeoutError(maxDrainMs, attempt);
-    attempt++;
-    const pending = Promise.resolve().then(releaseAll);
-    while (true) {
-      const remaining = deadline - now();
-      if (remaining <= 0) throw new RemoteShutdownTimeoutError(maxDrainMs, attempt);
-      const observed = await observeShutdownAttempt(pending, Math.min(attemptLogMs, remaining));
-      if (!observed.settled) {
-        if (now() >= deadline) throw new RemoteShutdownTimeoutError(maxDrainMs, attempt);
-        log(`shutdown cleanup attempt ${attempt} is still pending after ${attemptLogMs}ms; continuing to wait without overlapping it`);
-        continue;
-      }
-      if (observed.ok && observed.confirmed) {
-        if (attempt > 1) log(`shutdown cleanup confirmed on attempt ${attempt}`);
-        return;
-      }
-      const detail = observed.ok ? "teardown or unlock remains unconfirmed" : `failed (${observed.error})`;
-      log(`shutdown cleanup attempt ${attempt} ${detail}; retrying in ${retryMs}ms`);
-      break;
-    }
-    const remaining = deadline - now();
-    if (remaining <= 0) throw new RemoteShutdownTimeoutError(maxDrainMs, attempt);
-    await wait(Math.min(retryMs, remaining));
-  }
-}
-
-async function observeShutdownAttempt(
-  pending: Promise<boolean>,
-  timeoutMs: number,
-): Promise<
-  | { settled: false }
-  | { settled: true; ok: true; confirmed: boolean }
-  | { settled: true; ok: false; error: string }
-> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<{ settled: false }>((resolve) => {
-    timer = setTimeout(() => resolve({ settled: false }), timeoutMs);
-  });
-  const settled = pending.then(
-    (confirmed) => ({ settled: true as const, ok: true as const, confirmed }),
-    (error) => ({
-      settled: true as const,
-      ok: false as const,
-      error: error instanceof Error ? error.message : String(error),
-    }),
-  );
-  const result = await Promise.race([settled, timeout]);
-  if (timer) clearTimeout(timer);
-  return result;
-}
-
 function attachDesktopControl(
   runtime: ManagedDesktopRuntime,
   health: DesktopHealthMetadata,
   port: number,
-  credentials: DesktopCredentialBridge,
 ): void {
   let input = "";
   let exiting = false;
@@ -389,7 +224,6 @@ function attachDesktopControl(
       if (newline < 0) break;
       const line = input.slice(0, newline).trim();
       input = input.slice(newline + 1);
-      if (credentials.handleLine(line)) continue;
       if (isDesktopShutdownCommand(line, health.instance)) shutdown();
     }
   });
@@ -405,10 +239,8 @@ const UNSAFE_CANARY_TIMEOUT_MS = 600_000;
 function makeLauncher(
   store: ProfileStore,
   rest: string[],
-  remoteMode = false,
   defaultDataRoot = "profiles",
   ensureSearchProvider = ensureDuckDuckGoDefault,
-  // Local and Cloud profiles share one downloaded Chromium 159 runtime.
   chromiumRuntimeRoot?: string,
 ): Launcher {
   const unsafeCanary = has(rest, "unsafe-disable-identity-gates");
@@ -429,9 +261,6 @@ function makeLauncher(
     // AliasMode owns the browser process, but it is not the external campaign
     // client that requested it. Keep the ownership namespaces distinct so that
     // client can identify a dead browser while AliasMode stays up.
-    // A forwarded external launcher marker remains in launchArgs untouched.
-    // Containers with user namespaces disabled can opt out of Chromium's
-    // sandbox explicitly; normal hosts keep the sandbox enabled by default.
     baseArgs: [
       `--aliasmode-launcher-pid=${process.pid}`,
       ...(noSandbox ? ["--no-sandbox"] : []),
@@ -441,11 +270,6 @@ function makeLauncher(
     softwareRendering: (kind, executable, hostOs) => softwareRendering(kind, executable, hostOs,
       (k, e, os) => probeRenderer(k, e, os, k === "chromium" && noSandbox ? ["--no-sandbox"] : [])),
     ...(unsafeCanary ? {} : { ensureSearchProvider }),
-    // In remote mode the coordinator injects the roamed session over CDP, so the launcher's own
-    // bootstrap cookie injection is turned off — and because the login is re-injected from the hub,
-    // it's safe to reset a crash-corrupted profile's volatile storage on launch (auto-heals the
-    // "something went wrong opening your profile" dialog) instead of the login being disk-authoritative.
-    ...(remoteMode ? { ensureCookies: async () => ({ injected: false }), resetStorageOnUncleanExit: true } : {}),
   });
 }
 
@@ -453,55 +277,6 @@ function makeLauncher(
 function prefetchBrowserRuntimes(launcher: Launcher, store: ProfileStore): void {
   store.onProfileSaved = (profile) => launcher.prefetchBrowserRuntimes([profile]);
   launcher.prefetchBrowserRuntimes(store.listProfiles());
-}
-
-function makeCloudBrowser(
-  launcher: Launcher,
-  store: ProfileStore,
-  connection: CloudConnectionRuntime | undefined,
-  pendingSync: PendingSyncRuntime | undefined,
-): CloudBrowserCoordinator | undefined {
-  if (!connection || !pendingSync) return undefined;
-  return new CloudBrowserCoordinator({
-    cloud: connection.client,
-    launcher,
-    store,
-    queue: () => pendingSync.queue(),
-    accountId: () => connection.accountId(),
-    deviceId: () => connection.deviceId(),
-    readSession: (endpoint, captureSeed, options) => readSessionInSubprocess(endpoint, { ...options, captureSeed }),
-    applySession: (endpoint, bundle, urls) =>
-      applySessionToEndpoint(endpoint, bundle, urls, { log: (m) => console.log(`[aliasmode] ${m}`) }),
-    log: (m) => console.log(`[aliasmode] ${m}`),
-  });
-}
-
-function installCloudShutdown(
-  cloudBrowser: CloudBrowserCoordinator,
-  mcpTunnel?: McpTunnelRuntime,
-): void {
-  let shutdownInFlight: Promise<void> | null = null;
-  const shutdown = (signal: NodeJS.Signals) => {
-    if (shutdownInFlight) {
-      process.exit(signal === "SIGINT" ? 130 : 143);
-      return;
-    }
-    console.error(`received ${signal}; capturing and closing Cloud browsers`);
-    shutdownInFlight = drainRemoteShutdown(
-      async () => {
-        await mcpTunnel?.stop();
-        return cloudBrowser.releaseAll(true);
-      },
-      { maxDrainMs: DEFAULT_REMOTE_SHUTDOWN_TIMEOUT_MS },
-    )
-      .then(() => process.exit(0))
-      .catch((error) => {
-        console.error(`Cloud shutdown cleanup unconfirmed: ${error instanceof Error ? error.message : String(error)}`);
-        process.exit(1);
-      });
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 }
 
 async function importPath(store: ProfileStore, target: string | undefined, defaultInbox: string): Promise<void> {
@@ -611,7 +386,6 @@ export async function runCompiledSidecarSmoke(
   // The second authoritative write exercises cookie clearing against pre-existing browser state.
   await deps.writeSession(endpoint, smokeBundle);
   await deps.assertAlive(endpoint);
-  // Cloud uses an identity-bound current websocket. Exercise that exact transport too.
   const webSocketEndpoint = await deps.webSocketEndpoint(endpoint);
   await deps.writeSession(webSocketEndpoint, smokeBundle);
   await deps.assertAlive(endpoint);
@@ -625,491 +399,6 @@ export async function runCompiledSidecarSmoke(
     throw new Error("compiled sidecar capture lost the restored cookie");
   }
   await deps.assertAlive(endpoint);
-}
-
-export type CloudRestoreFixtureMode = "healthy" | "offline" | "membership-revoked" | "cross-device";
-
-export function parseCloudRestoreFixtureOptions(args: string[]): {
-  port: number;
-  mode: CloudRestoreFixtureMode;
-  initialRefresh: "seeded" | "rotated";
-} {
-  const port = Number(flag(args, "port"));
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    throw new Error("Cloud restore fixture requires a valid loopback port");
-  }
-  const mode = flag(args, "mode");
-  if (mode !== "healthy" && mode !== "offline" && mode !== "membership-revoked" && mode !== "cross-device") {
-    throw new Error("Cloud restore fixture mode must be healthy, offline, membership-revoked, or cross-device");
-  }
-  const initialRefresh = flag(args, "initial-refresh") ?? "seeded";
-  if (initialRefresh !== "seeded" && initialRefresh !== "rotated") {
-    throw new Error("Cloud restore fixture initial refresh must be seeded or rotated");
-  }
-  return { port, mode, initialRefresh };
-}
-
-const CLOUD_RESTORE_FIXTURE_ACCESS_TOKEN = "aliasmode-fixture-access";
-const CLOUD_RESTORE_FIXTURE_SEEDED_REFRESH_TOKEN = "aliasmode-acceptance-refresh-seeded";
-const CLOUD_RESTORE_FIXTURE_REFRESH_TOKEN = "aliasmode-fixture-refresh-rotated";
-const CLOUD_RESTORE_FIXTURE_DEVICE_CREDENTIAL = "aliasmode-acceptance-device";
-const CLOUD_RESTORE_FIXTURE_LEGAL = {
-  terms: "fixture-terms",
-  privacy: "fixture-privacy",
-  acceptableUse: "fixture-acceptable-use",
-};
-
-function cloudRestoreFixtureStatus() {
-  return {
-    ok: true as const,
-    account: {
-      id: "fixture-account",
-      email: "user@fixture.invalid",
-      emailVerified: true,
-    },
-    workspace: {
-      id: "fixture-workspace",
-      ownerAccountId: "fixture-owner",
-      name: "Fixture workspace",
-      role: "member" as const,
-    },
-    device: {
-      id: "fixture-device",
-      label: "Fixture Windows device",
-      platform: "windows" as const,
-      appVersion: ALIASMODE_VERSION,
-      createdAt: 1,
-      lastSeenAt: 1,
-      revokedAt: null,
-      current: true,
-    },
-    legal: {
-      current: CLOUD_RESTORE_FIXTURE_LEGAL,
-      accepted: { ...CLOUD_RESTORE_FIXTURE_LEGAL, acceptedAt: 1 },
-    },
-  };
-}
-
-function fixtureJson(body: unknown, status = 200): Response {
-  return Response.json(body, {
-    status,
-    headers: { "Cache-Control": "no-store" },
-  });
-}
-
-function fixtureAuthorized(request: Request): boolean {
-  return request.headers.get("authorization") === `Bearer ${CLOUD_RESTORE_FIXTURE_ACCESS_TOKEN}`
-    && request.headers.get("x-aliasmode-device") === CLOUD_RESTORE_FIXTURE_DEVICE_CREDENTIAL;
-}
-
-const CLOUD_CROSS_DEVICE_PROFILE_ID = "aliasmode-cross-device-profile";
-const CLOUD_CROSS_DEVICE_ACCOUNT_ID = "fixture-cross-device-account";
-const CLOUD_CROSS_DEVICE_INITIAL_SENTINEL = "fixture-session-n37";
-const CLOUD_CROSS_DEVICE_A_SENTINEL = "device-a-session-n38";
-const CLOUD_CROSS_DEVICE_CONFLICT_SENTINEL = "device-a-stale-conflict";
-const CLOUD_CROSS_DEVICE_LATEST_SENTINEL = "fixture-authoritative-n40";
-const CLOUD_CROSS_DEVICE_AMBIGUOUS_SENTINEL = "device-a-ambiguous-n42";
-const CLOUD_CROSS_DEVICE_DEVICES = {
-  a: {
-    id: "fixture-cross-device-a",
-    accessToken: "aliasmode-cross-device-access-a",
-    credential: "aliasmode-cross-device-credential-a",
-  },
-  b: {
-    id: "fixture-cross-device-b",
-    accessToken: "aliasmode-cross-device-access-b",
-    credential: "aliasmode-cross-device-credential-b",
-  },
-} as const;
-
-type CloudCrossDeviceFixtureDevice = keyof typeof CLOUD_CROSS_DEVICE_DEVICES;
-type CloudCrossDevicePayload = ReturnType<typeof encodePortableProfile>;
-
-export interface CloudCrossDeviceFixtureState {
-  ok: true;
-  version: number;
-  activeDevice: CloudCrossDeviceFixtureDevice | null;
-  counters: {
-    open: Record<CloudCrossDeviceFixtureDevice, number>;
-    close: Record<CloudCrossDeviceFixtureDevice, number>;
-    heartbeat: Record<CloudCrossDeviceFixtureDevice, number>;
-    abandon: Record<CloudCrossDeviceFixtureDevice, number>;
-    acceptedCloses: number;
-    conflicts: number;
-    profileOpen: number;
-    droppedResponses: number;
-  };
-}
-
-function cloudCrossDeviceSession(sentinel: string): string {
-  return JSON.stringify({
-    cookies: [{
-      name: "aliasmode_cross_device",
-      value: sentinel,
-      domain: ".x.com",
-      path: "/",
-      expires: -1,
-      httpOnly: false,
-      secure: true,
-      sameSite: "Lax",
-    }],
-    origins: [],
-  });
-}
-
-function cloudCrossDevicePayload(sentinel: string): CloudCrossDevicePayload {
-  return encodePortableProfile(
-    smokeProfile(CLOUD_CROSS_DEVICE_PROFILE_ID, "Cross-device fixture", 38),
-    cloudCrossDeviceSession(sentinel),
-  );
-}
-
-function cloudCrossDeviceRequestDevice(request: Request): CloudCrossDeviceFixtureDevice | null {
-  for (const device of ["a", "b"] as const) {
-    const expected = CLOUD_CROSS_DEVICE_DEVICES[device];
-    if (
-      request.headers.get("authorization") === `Bearer ${expected.accessToken}`
-      && request.headers.get("x-aliasmode-device") === expected.credential
-    ) return device;
-  }
-  return null;
-}
-
-export function createCloudCrossDeviceFixtureHandler(): (request: Request) => Promise<Response> {
-  let version = 37;
-  let payload = cloudCrossDevicePayload(CLOUD_CROSS_DEVICE_INITIAL_SENTINEL);
-  let registrationSequence = 0;
-  let dropNextCloseResponse = false;
-  let active: { registrationId: string; device: CloudCrossDeviceFixtureDevice } | null = null;
-  const registrations = new Map<string, {
-    device: CloudCrossDeviceFixtureDevice;
-    closed: boolean;
-    dropResponses: boolean;
-  }>();
-  const counters: CloudCrossDeviceFixtureState["counters"] = {
-    open: { a: 0, b: 0 },
-    close: { a: 0, b: 0 },
-    heartbeat: { a: 0, b: 0 },
-    abandon: { a: 0, b: 0 },
-    acceptedCloses: 0,
-    conflicts: 0,
-    profileOpen: 0,
-    droppedResponses: 0,
-  };
-  const state = (): CloudCrossDeviceFixtureState => ({
-    ok: true,
-    version,
-    activeDevice: active?.device ?? null,
-    counters: {
-      open: { ...counters.open },
-      close: { ...counters.close },
-      heartbeat: { ...counters.heartbeat },
-      abandon: { ...counters.abandon },
-      acceptedCloses: counters.acceptedCloses,
-      conflicts: counters.conflicts,
-      profileOpen: counters.profileOpen,
-      droppedResponses: counters.droppedResponses,
-    },
-  });
-
-  return async (request) => {
-    const url = new URL(request.url);
-    if (request.method === "GET" && url.pathname === "/health") {
-      return fixtureJson({ ok: true, mode: "cross-device" });
-    }
-    if (request.method === "GET" && url.pathname === "/control/state") {
-      return fixtureJson(state());
-    }
-    if (request.method === "POST" && url.pathname === "/control/advance") {
-      if (active?.device !== "a") {
-        return fixtureJson({ ok: false, error: "fixture device A must be open" }, 409);
-      }
-      version++;
-      payload = cloudCrossDevicePayload(CLOUD_CROSS_DEVICE_LATEST_SENTINEL);
-      return fixtureJson({ ok: true, version });
-    }
-    if (request.method === "POST" && url.pathname === "/control/drop-close-response") {
-      if (active?.device !== "a" || dropNextCloseResponse) {
-        return fixtureJson({ ok: false, error: "fixture device A close cannot be armed" }, 409);
-      }
-      dropNextCloseResponse = true;
-      return fixtureJson({ ok: true });
-    }
-
-    const device = cloudCrossDeviceRequestDevice(request);
-    if (!device) {
-      return fixtureJson({
-        ok: false,
-        error: { code: "authentication_required", message: "fixture authentication is required" },
-      }, 401);
-    }
-
-    if (
-      request.method === "POST"
-      && url.pathname === `/v1/profiles/${CLOUD_CROSS_DEVICE_PROFILE_ID}/open`
-    ) {
-      const body = await request.json().catch(() => null) as { deviceId?: unknown } | null;
-      if (body?.deviceId !== CLOUD_CROSS_DEVICE_DEVICES[device].id) {
-        return fixtureJson({
-          ok: false,
-          error: { code: "validation_failed", message: "fixture device identity is invalid" },
-        }, 400);
-      }
-      counters.open[device]++;
-      if (active) {
-        counters.profileOpen++;
-        return fixtureJson({
-          ok: false,
-          error: { code: "profile_open", message: "fixture profile is already open" },
-        }, 409);
-      }
-      const registrationId = `fixture-${device}-${++registrationSequence}`;
-      registrations.set(registrationId, { device, closed: false, dropResponses: false });
-      active = { registrationId, device };
-      return fixtureJson({
-        ok: true,
-        registrationId,
-        baseVersion: version,
-        payload,
-        activeOpens: [],
-      });
-    }
-
-    const route = url.pathname.match(/^\/v1\/open-sessions\/([^/]+)\/(heartbeat|close|abandon)$/);
-    if (!route) {
-      return fixtureJson({
-        ok: false,
-        error: { code: "internal_error", message: "unknown fixture route" },
-      }, 404);
-    }
-    const registrationId = decodeURIComponent(route[1]!);
-    const action = route[2]!;
-    const registration = registrations.get(registrationId);
-    if (!registration || registration.device !== device) {
-      return fixtureJson({
-        ok: false,
-        error: { code: "profile_not_found", message: "fixture registration was not found" },
-      }, 404);
-    }
-
-    if (request.method === "POST" && action === "heartbeat") {
-      counters.heartbeat[device]++;
-      if (registration.closed || active?.registrationId !== registrationId) {
-        return fixtureJson({
-          ok: false,
-          error: { code: "profile_not_found", message: "fixture registration was closed" },
-        }, 404);
-      }
-      return fixtureJson({ ok: true, revoked: false, activeOpens: [] });
-    }
-    if (request.method === "POST" && action === "abandon") {
-      counters.abandon[device]++;
-      registration.closed = true;
-      if (active?.registrationId === registrationId) active = null;
-      return fixtureJson({ ok: true, status: "abandoned" });
-    }
-    if (request.method !== "PUT" || action !== "close") {
-      return fixtureJson({
-        ok: false,
-        error: { code: "internal_error", message: "unknown fixture route" },
-      }, 404);
-    }
-
-    counters.close[device]++;
-    if (registration.dropResponses) {
-      counters.droppedResponses++;
-      return Response.error();
-    }
-    if (registration.closed || active?.registrationId !== registrationId) {
-      return fixtureJson({
-        ok: false,
-        error: { code: "profile_not_found", message: "fixture registration was closed" },
-      }, 404);
-    }
-    const body = await request.json().catch(() => null) as {
-      expectedVersion?: unknown;
-      payload?: unknown;
-    } | null;
-    if (!Number.isSafeInteger(body?.expectedVersion) || !body?.payload || typeof body.payload !== "object") {
-      return fixtureJson({
-        ok: false,
-        error: { code: "validation_failed", message: "fixture close payload is invalid" },
-      }, 400);
-    }
-
-    registration.closed = true;
-    active = null;
-    if (body.expectedVersion !== version) {
-      counters.conflicts++;
-      return fixtureJson({
-        ok: false,
-        error: {
-          code: "version_conflict",
-          message: "fixture close used a stale version",
-          currentVersion: version,
-        },
-      }, 409);
-    }
-
-    payload = body.payload as CloudCrossDevicePayload;
-    version++;
-    counters.acceptedCloses++;
-    if (dropNextCloseResponse && device === "a") {
-      dropNextCloseResponse = false;
-      registration.dropResponses = true;
-      counters.droppedResponses++;
-      return Response.error();
-    }
-    return fixtureJson({ ok: true, status: "accepted", version });
-  };
-}
-
-/**
- * A response that makes the HTTP server drop the connection. Bun before 1.4 closes the socket for
- * Response.error(). Bun 1.4 refuses to send status 0 and answers with an error page instead; there
- * a body that fails before its first byte resets the connection.
- */
-function droppedConnection(): Response {
-  if (Bun.semver.order(Bun.version, "1.4.0") < 0) return Response.error();
-  return new Response(new ReadableStream({
-    pull(controller) {
-      controller.error(new Error("Cloud fixture dropped the connection"));
-    },
-  }));
-}
-
-/**
- * Serves a fixture handler over HTTP. Its network errors (Response.error()) drop the connection.
- * Every answer closes its connection: fetch sends a request again once when a reused connection
- * drops, which would count one dropped request twice.
- */
-export function serveCloudRestoreFixture(
-  handler: (request: Request) => Promise<Response>,
-): (request: Request) => Promise<Response> {
-  return async (request) => {
-    const response = await handler(request);
-    if (response.type === "error") return droppedConnection();
-    const headers = new Headers(response.headers);
-    headers.set("connection", "close");
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-  };
-}
-
-export function createCloudRestoreFixtureHandler(
-  mode: CloudRestoreFixtureMode,
-  initialRefresh: "seeded" | "rotated" = "seeded",
-): (request: Request) => Promise<Response> {
-  if (mode === "cross-device") return createCloudCrossDeviceFixtureHandler();
-  let expectedRefreshToken = initialRefresh === "seeded"
-    ? CLOUD_RESTORE_FIXTURE_SEEDED_REFRESH_TOKEN
-    : CLOUD_RESTORE_FIXTURE_REFRESH_TOKEN;
-  const waiting: Array<() => void> = [];
-  const waitForRelease = () => new Promise<void>((resolve) => {
-    waiting.push(resolve);
-  });
-  const release = (count: number): boolean => {
-    if (waiting.length < count) return false;
-    for (let index = 0; index < count; index++) waiting.shift()!();
-    return true;
-  };
-
-  return async (request) => {
-    const url = new URL(request.url);
-    if (request.method === "GET" && url.pathname === "/health") {
-      return fixtureJson({ ok: true, mode });
-    }
-    if (request.method === "POST" && url.pathname === "/control/release") {
-      const count = Number(url.searchParams.get("count") ?? "1");
-      if (!Number.isInteger(count) || count < 1 || count > 2) {
-        return fixtureJson({ ok: false, error: "fixture release count must be one or two" }, 400);
-      }
-      if (!release(count)) {
-        return fixtureJson({ ok: false, error: "fixture has no waiting refresh request" }, 409);
-      }
-      return fixtureJson({ ok: true, released: count });
-    }
-    if (
-      request.method === "POST"
-      && url.pathname === "/auth/v1/token"
-      && url.searchParams.get("grant_type") === "refresh_token"
-    ) {
-      const body = await request.json().catch(() => null) as { refresh_token?: unknown } | null;
-      if (body?.refresh_token !== expectedRefreshToken) {
-        return fixtureJson({ message: "fixture refresh token is invalid" }, 401);
-      }
-      expectedRefreshToken = CLOUD_RESTORE_FIXTURE_REFRESH_TOKEN;
-      // Hold the response until installed automation has observed the restoring UI.
-      await waitForRelease();
-      if (mode === "offline") return Response.error();
-      return fixtureJson({
-        access_token: CLOUD_RESTORE_FIXTURE_ACCESS_TOKEN,
-        refresh_token: CLOUD_RESTORE_FIXTURE_REFRESH_TOKEN,
-        expires_in: 3_600,
-        user: {
-          id: "fixture-account",
-          email: "user@fixture.invalid",
-          email_confirmed_at: "fixture",
-        },
-      });
-    }
-    if (!url.pathname.startsWith("/v1/") || !fixtureAuthorized(request)) {
-      return fixtureJson({
-        ok: false,
-        error: { code: "authentication_required", message: "fixture authentication is required" },
-      }, 401);
-    }
-    if (mode === "offline") return Response.error();
-    if (mode === "membership-revoked") {
-      return fixtureJson({
-        ok: false,
-        error: { code: "membership_revoked", message: "fixture membership was revoked" },
-      }, 403);
-    }
-    if (request.method === "GET" && url.pathname === "/v1/status") {
-      return fixtureJson(cloudRestoreFixtureStatus());
-    }
-    if (request.method === "GET" && url.pathname === "/v1/profiles") {
-      return fixtureJson({ ok: true, profiles: [] });
-    }
-    if (request.method === "GET" && url.pathname === "/v1/workspace/folders") {
-      return fixtureJson({ ok: true, folders: [] });
-    }
-    if (request.method === "GET" && url.pathname === "/v1/workspace/members") {
-      return fixtureJson({
-        ok: true,
-        members: [{
-          accountId: "fixture-account",
-          email: "user@fixture.invalid",
-          role: "member",
-          joinedAt: 1,
-          grants: [],
-        }],
-      });
-    }
-    return fixtureJson({
-      ok: false,
-      error: { code: "internal_error", message: "unknown fixture route" },
-    }, 404);
-  };
-}
-
-async function runCloudRestoreFixture(args: string[]): Promise<void> {
-  const { port, mode, initialRefresh } = parseCloudRestoreFixtureOptions(args);
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port,
-    fetch: serveCloudRestoreFixture(createCloudRestoreFixtureHandler(mode, initialRefresh)),
-  });
-  if (server.port !== port) {
-    server.stop(true);
-    throw new Error("Cloud restore fixture did not bind the requested loopback port");
-  }
-  console.log(`Cloud restore fixture ready on loopback port ${port} in ${mode} mode`);
-  await new Promise<void>((resolve) => {
-    process.once("SIGINT", resolve);
-    process.once("SIGTERM", resolve);
-  });
-  await server.stop(true);
 }
 
 export interface WindowsNativeWindowCandidate {
@@ -1366,146 +655,6 @@ export async function exerciseWindowsWindowAcceptance(
   }
   if (failure !== undefined) throw failure;
   if (cleanupFailure !== undefined) throw cleanupFailure;
-}
-
-function cloudCloseHasSync(
-  result: CloudBrowserCloseResult,
-  sync: "complete" | "pending" | "conflict",
-): boolean {
-  // A smoke close must save its fresh session, not only the last checkpoint.
-  return result.closed && result.sync === sync && !result.captureFailed;
-}
-
-export interface CloudLauncherSmokeRuntime {
-  coordinator: Pick<CloudBrowserCoordinator, "open" | "close" | "releaseAll">;
-  launcher: Pick<Launcher, "active" | "stop">;
-  store: Pick<ProfileStore, "getLaunch">;
-}
-
-export async function exerciseCloudLauncherSmoke(
-  runtime: CloudLauncherSmokeRuntime,
-  profileId = "aliasmode-cloud-smoke",
-  launchArgs: string[] = [],
-): Promise<void> {
-  for (let cycle = 0; cycle < 3; cycle++) {
-    const opened = await runtime.coordinator.open(profileId, launchArgs);
-    if (!opened.ok) throw new Error(opened.error ?? "Cloud launcher smoke could not open the profile");
-    if (!await runtime.launcher.active(profileId)) {
-      throw new Error("Cloud launcher smoke browser was not alive after restore");
-    }
-    if (!runtime.store.getLaunch(profileId)) {
-      throw new Error("Cloud launcher smoke lost durable launch ownership");
-    }
-    const closed = await runtime.coordinator.close(profileId);
-    if (!cloudCloseHasSync(closed, "complete")) {
-      throw new Error("Cloud launcher smoke could not close the profile safely");
-    }
-    if (await runtime.launcher.active(profileId)) {
-      throw new Error("Cloud launcher smoke browser survived confirmed close");
-    }
-    if (runtime.store.getLaunch(profileId)) {
-      throw new Error("Cloud launcher smoke retained a launch after confirmed close");
-    }
-  }
-}
-
-type CloudLauncherSmokeProxy = {
-  profileProxy: NonNullable<Profile["proxy"]>;
-  startupUrl?: string;
-  assertComplete?(): void;
-  close?(): void;
-};
-
-const PROXY_MISMATCH_URL = "http://cloud-open.invalid/ok";
-
-/**
- * Local authenticated upstream used only by the compiled acceptance command.
- * It rejects every HTTPS tunnel, so the old Node TLS precheck fails, while the
- * real Chromium HTTP request succeeds through AliasMode's credential relay.
- */
-async function startProxyMismatchFixture(): Promise<CloudLauncherSmokeProxy> {
-  const expectedAuth = `Basic ${Buffer.from("aliasmode-smoke:aliasmode-smoke").toString("base64")}`;
-  let targetRequests = 0;
-  const sockets = new Set<net.Socket>();
-  const server = net.createServer((socket) => {
-    sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
-    let input = Buffer.alloc(0);
-    socket.on("data", (chunk) => {
-      input = Buffer.concat([input, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
-      const end = input.indexOf("\r\n\r\n");
-      if (end === -1) return;
-      const head = input.subarray(0, end).toString("latin1");
-      const lines = head.split("\r\n");
-      const requestLine = lines[0] ?? "";
-      const auth = lines.find((line) => /^proxy-authorization:/i.test(line))
-        ?.replace(/^proxy-authorization:\s*/i, "");
-      if (auth !== expectedAuth) {
-        socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n");
-      } else if (/^CONNECT\s/i.test(requestLine)) {
-        socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
-      } else if (requestLine.startsWith(`GET ${PROXY_MISMATCH_URL} `)) {
-        targetRequests++;
-        socket.end(
-          "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-        );
-      } else {
-        socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-      }
-    });
-    socket.on("error", () => socket.destroy());
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.removeListener("error", reject);
-      resolve();
-    });
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    throw new Error("proxy mismatch fixture did not bind a loopback port");
-  }
-  return {
-    profileProxy: {
-      type: "http",
-      host: "127.0.0.1",
-      port: String(address.port),
-      user: "aliasmode-smoke",
-      pass: "aliasmode-smoke",
-    },
-    startupUrl: PROXY_MISMATCH_URL,
-    assertComplete() {
-      if (targetRequests < 3) throw new Error("browser proxy mismatch smoke did not reach its target on every cycle");
-    },
-    close() {
-      for (const socket of sockets) socket.destroy();
-      server.close();
-    },
-  };
-}
-
-function cloudLauncherSmokeProxy(
-  rest: string[],
-  env: NodeJS.ProcessEnv = process.env,
-): CloudLauncherSmokeProxy | null {
-  const type = flag(rest, "proxy-type");
-  if (!type) return null;
-  if (type !== "http" && type !== "socks5") {
-    throw new Error("Cloud launcher smoke proxy type must be http or socks5");
-  }
-  const host = env.ALIASMODE_LIVE_PROXY_HOST?.trim() ?? "";
-  const port = env.ALIASMODE_LIVE_PROXY_PORT?.trim() ?? "";
-  const user = env.ALIASMODE_LIVE_PROXY_USER ?? "";
-  const pass = env.ALIASMODE_LIVE_PROXY_PASS ?? "";
-  if (!host || !port || !user || !pass) {
-    throw new Error("Cloud launcher smoke proxy environment is incomplete");
-  }
-  return {
-    profileProxy: { type, host, port, user, pass },
-    startupUrl: resolveEgressEndpoints()[0],
-  };
 }
 
 const WINDOWS_ACCEPTANCE_PROFILE_IDS = [
@@ -1847,13 +996,12 @@ async function runWindowsWindowAcceptance(paths: StatePaths, rest: string[]): Pr
   if (process.platform !== "win32") {
     throw new Error("Windows window acceptance requires Windows");
   }
-  const store = new ProfileStore(paths.cloudDatabase);
+  const store = new ProfileStore(paths.database);
   const searchProviderResults = new Map<string, SearchProviderSetupResult>();
   const launcher = makeLauncher(
     store,
     rest,
-    true,
-    paths.cloudProfiles,
+    paths.profiles,
     async (options) => {
       const result = await ensureDuckDuckGoDefault(options);
       searchProviderResults.set(options.userDataDir, result);
@@ -2043,515 +1191,6 @@ async function runWindowsWindowAcceptance(paths: StatePaths, rest: string[]): Pr
   }
 }
 
-interface CloudCrossDeviceSyntheticRuntime {
-  coordinator: CloudBrowserCoordinator;
-  store: ProfileStore;
-  queue: PendingSyncQueue;
-  calls: { start: number; stop: number; applySession: number; readSession: number };
-  appliedSessions: string[];
-  setSession(bundle: string): void;
-  close(): void;
-}
-
-function requireCloudCrossDevice(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new Error(`Cloud cross-device acceptance failed: ${message}`);
-}
-
-function cloudCrossDeviceSentinel(bundle: string): string {
-  const parsed = JSON.parse(bundle) as { cookies?: Array<{ name?: unknown; value?: unknown }> };
-  const cookies = parsed.cookies?.filter((cookie) => cookie?.name === "aliasmode_cross_device") ?? [];
-  if (cookies.length !== 1 || typeof cookies[0]?.value !== "string") {
-    throw new Error("Cloud cross-device acceptance received an invalid sentinel session");
-  }
-  return cookies[0].value;
-}
-
-function cloudCrossDeviceFixtureOrigin(value: string): string {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error("Cloud cross-device acceptance requires a loopback fixture URL");
-  }
-  if (
-    url.protocol !== "http:"
-    || url.hostname !== "127.0.0.1"
-    || !url.port
-    || url.username
-    || url.password
-    || url.pathname !== "/"
-    || url.search
-    || url.hash
-  ) {
-    throw new Error("Cloud cross-device acceptance requires a loopback fixture URL");
-  }
-  return url.origin;
-}
-
-async function cloudCrossDeviceControl<T>(
-  fixtureOrigin: string,
-  path: string,
-  method: "GET" | "POST" = "GET",
-): Promise<T> {
-  const response = await fetch(`${fixtureOrigin}${path}`, {
-    method,
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!response.ok) throw new Error(`Cloud cross-device fixture control failed at ${path}`);
-  return await response.json() as T;
-}
-
-function createCloudCrossDeviceSyntheticRuntime(
-  paths: StatePaths,
-  fixtureOrigin: string,
-  device: CloudCrossDeviceFixtureDevice,
-): CloudCrossDeviceSyntheticRuntime {
-  ensureStateDirectories(paths);
-  setMihomoRuntimeRoot(paths.browser);
-  sweepStaleMihomoRuns();
-  setLocalNetworkStateRoot(paths.root);
-  const store = new ProfileStore(paths.cloudDatabase);
-  const queue = new PendingSyncQueue(
-    paths.pendingSync,
-    new Uint8Array(32).fill(device === "a" ? 0xa1 : 0xb2),
-  );
-  const credential = CLOUD_CROSS_DEVICE_DEVICES[device];
-  const connection = new CloudConnectionRuntime({
-    baseUrl: fixtureOrigin,
-    accessToken: () => credential.accessToken,
-    installation: {
-      installationId: `fixture-installation-${device}`,
-      label: `Fixture device ${device.toUpperCase()}`,
-      platform: "windows",
-      appVersion: ALIASMODE_VERSION,
-    },
-  });
-  connection.restoreAccount(CLOUD_CROSS_DEVICE_ACCOUNT_ID);
-  connection.restoreDevice(credential.id, credential.credential);
-
-  const calls = { start: 0, stop: 0, applySession: 0, readSession: 0 };
-  const appliedSessions: string[] = [];
-  let sessionBundle = cloudCrossDeviceSession(CLOUD_CROSS_DEVICE_INITIAL_SENTINEL);
-  let generation = 0;
-  const launcher: CloudBrowserOptions["launcher"] = {
-    failedStartGeneration() { return undefined; },
-    matchesCloudSession() { return false; },
-    recordCloudSession() {},
-    newIdentityApplied() { return false; },
-    recordNewIdentity() {},
-    async resetUserData() {},
-    async start(profileId, _launchArgs, options) {
-      calls.start++;
-      generation++;
-      const port = (device === "a" ? 31_000 : 32_000) + generation;
-      const startedAt = (device === "a" ? 100_000 : 200_000) + generation;
-      const ws = `ws://127.0.0.1:${port}/fixture-${device}-${generation}`;
-      store.recordLaunch({
-        profileId,
-        pid: port,
-        debugPort: port,
-        ws,
-        startedAt,
-        sessionBaseVersion: options?.sessionBaseVersion,
-        userDataDir: join(paths.cloudProfiles, profileId),
-      });
-      return { ws, port };
-    },
-    async stop(profileId) {
-      calls.stop++;
-      store.clearLaunch(profileId);
-      return true;
-    },
-    async active(profileId) {
-      return !!store.getLaunch(profileId);
-    },
-    async hasPageTargets(profileId) {
-      return !!store.getLaunch(profileId);
-    },
-    async verifyRunningIdentity(profileId) {
-      if (!store.getLaunch(profileId)) throw new Error("synthetic browser generation is missing");
-    },
-    async reconcileOrphan(profileId, expected) {
-      const launch = store.getLaunch(profileId);
-      if (!launch) return "dead";
-      return launch.debugPort === expected.debugPort && launch.startedAt === expected.startedAt
-        ? "alive"
-        : "generation_changed";
-    },
-    browserStorageWatchPaths() {
-      return [];
-    },
-    async navigate() {},
-  };
-  const coordinator = new CloudBrowserCoordinator({
-    cloud: connection.client,
-    launcher,
-    store,
-    queue: () => queue,
-    accountId: () => connection.accountId(),
-    deviceId: () => connection.deviceId(),
-    async readSession() {
-      calls.readSession++;
-      return sessionBundle;
-    },
-    async applySession(_endpoint, bundle) {
-      calls.applySession++;
-      sessionBundle = bundle;
-      appliedSessions.push(bundle);
-    },
-    heartbeatMs: 0,
-    storageCheckpoints: false,
-  });
-
-  return {
-    coordinator,
-    store,
-    queue,
-    calls,
-    appliedSessions,
-    setSession(bundle) { sessionBundle = bundle; },
-    close() {
-      store.clearLaunch(CLOUD_CROSS_DEVICE_PROFILE_ID);
-      queue.close();
-      store.close();
-    },
-  };
-}
-
-async function assertCloudCrossDeviceQueueEncryption(
-  path: string,
-  sentinels: readonly string[],
-): Promise<void> {
-  requireCloudCrossDevice(existsSync(path), "pending queue artifact is missing");
-  for (const candidate of [path, `${path}-wal`, `${path}-shm`]) {
-    if (!existsSync(candidate)) continue;
-    const bytes = readFileSync(candidate);
-    for (const sentinel of sentinels) {
-      requireCloudCrossDevice(
-        !bytes.includes(Buffer.from(sentinel, "utf8")),
-        `pending queue artifact exposed ${sentinel}`,
-      );
-    }
-  }
-}
-
-export async function runCloudCrossDeviceAcceptance(
-  paths: StatePaths,
-  fixtureUrl: string,
-): Promise<CloudCrossDeviceFixtureState> {
-  const fixtureOrigin = cloudCrossDeviceFixtureOrigin(fixtureUrl);
-  const deviceARoot = join(paths.root, "device-a");
-  const deviceBRoot = join(paths.root, "device-b");
-  requireCloudCrossDevice(
-    !existsSync(deviceARoot) && !existsSync(deviceBRoot),
-    "isolated device roots must be clean",
-  );
-  const deviceAPaths = statePaths(deviceARoot);
-  const deviceBPaths = statePaths(deviceBRoot);
-  const deviceA = createCloudCrossDeviceSyntheticRuntime(deviceAPaths, fixtureOrigin, "a");
-  const deviceB = createCloudCrossDeviceSyntheticRuntime(deviceBPaths, fixtureOrigin, "b");
-  let finalState: CloudCrossDeviceFixtureState | undefined;
-
-  try {
-    const openedA = await deviceA.coordinator.open(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(openedA.ok, openedA.error ?? "device A did not open version 37");
-    requireCloudCrossDevice(
-      deviceA.store.getLaunch(CLOUD_CROSS_DEVICE_PROFILE_ID)?.sessionBaseVersion === 37,
-      "device A did not commit version 37",
-    );
-
-    const rejectedB = await deviceB.coordinator.open(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(
-      !rejectedB.ok,
-      "device B did not receive profile_open",
-    );
-    requireCloudCrossDevice(
-      JSON.stringify(deviceB.calls) === JSON.stringify({ start: 0, stop: 0, applySession: 0, readSession: 0 }),
-      "device B launched local lifecycle work after profile_open",
-    );
-    requireCloudCrossDevice(
-      !deviceB.store.getProfile(CLOUD_CROSS_DEVICE_PROFILE_ID)
-        && !deviceB.store.getLaunch(CLOUD_CROSS_DEVICE_PROFILE_ID)
-        && deviceB.queue.list(CLOUD_CROSS_DEVICE_ACCOUNT_ID).length === 0
-        && deviceB.queue.listOpens(CLOUD_CROSS_DEVICE_ACCOUNT_ID).length === 0,
-      "device B retained local state after profile_open",
-    );
-
-    deviceA.setSession(cloudCrossDeviceSession(CLOUD_CROSS_DEVICE_A_SENTINEL));
-    const closedA = await deviceA.coordinator.close(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(
-      cloudCloseHasSync(closedA, "complete"),
-      "device A version 37 close was not accepted",
-    );
-    let state = await cloudCrossDeviceControl<CloudCrossDeviceFixtureState>(fixtureOrigin, "/control/state");
-    requireCloudCrossDevice(state.version === 38 && state.activeDevice === null, "device A did not publish version 38");
-
-    const openedB = await deviceB.coordinator.open(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(openedB.ok, openedB.error ?? "device B did not open version 38");
-    requireCloudCrossDevice(
-      deviceB.store.getLaunch(CLOUD_CROSS_DEVICE_PROFILE_ID)?.sessionBaseVersion === 38
-        && cloudCrossDeviceSentinel(deviceB.appliedSessions.at(-1)!) === CLOUD_CROSS_DEVICE_A_SENTINEL,
-      "device B did not restore device A's exact sentinel at version 38",
-    );
-    const closedB = await deviceB.coordinator.close(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(
-      cloudCloseHasSync(closedB, "complete"),
-      "device B version 38 close was not accepted",
-    );
-
-    const staleA = await deviceA.coordinator.open(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(staleA.ok, staleA.error ?? "device A did not reopen before the conflict");
-    deviceA.setSession(cloudCrossDeviceSession(CLOUD_CROSS_DEVICE_CONFLICT_SENTINEL));
-    await cloudCrossDeviceControl(fixtureOrigin, "/control/advance", "POST");
-    const conflictedA = await deviceA.coordinator.close(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(
-      cloudCloseHasSync(conflictedA, "conflict"),
-      "device A stale close did not remain a terminal conflict",
-    );
-    const conflictSummary = deviceA.queue.list(CLOUD_CROSS_DEVICE_ACCOUNT_ID)
-      .find((pending) => pending.status === "conflict");
-    const conflict = conflictSummary
-      ? deviceA.queue.get(conflictSummary.id, CLOUD_CROSS_DEVICE_ACCOUNT_ID)
-      : null;
-    requireCloudCrossDevice(
-      !!conflict
-        && cloudCrossDeviceSentinel(JSON.stringify(conflict.payload.session)) === CLOUD_CROSS_DEVICE_CONFLICT_SENTINEL,
-      "device A conflict snapshot was not preserved and decryptable",
-    );
-
-    const latestB = await deviceB.coordinator.open(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(latestB.ok, latestB.error ?? "device B did not open the authoritative version");
-    requireCloudCrossDevice(
-      deviceB.store.getLaunch(CLOUD_CROSS_DEVICE_PROFILE_ID)?.sessionBaseVersion === 40
-        && cloudCrossDeviceSentinel(deviceB.appliedSessions.at(-1)!) === CLOUD_CROSS_DEVICE_LATEST_SENTINEL,
-      "device B did not restore the authoritative version beside device A's conflict",
-    );
-    const closedLatestB = await deviceB.coordinator.close(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(
-      cloudCloseHasSync(closedLatestB, "complete"),
-      "device B authoritative close was not accepted",
-    );
-
-    const ambiguousA = await deviceA.coordinator.open(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(
-      ambiguousA.ok,
-      ambiguousA.error ?? "device A terminal conflict blocked reopen",
-    );
-    requireCloudCrossDevice(
-      deviceA.store.getLaunch(CLOUD_CROSS_DEVICE_PROFILE_ID)?.sessionBaseVersion === 41,
-      "device A did not open version 41",
-    );
-    deviceA.setSession(cloudCrossDeviceSession(CLOUD_CROSS_DEVICE_AMBIGUOUS_SENTINEL));
-    await cloudCrossDeviceControl(fixtureOrigin, "/control/drop-close-response", "POST");
-    const pendingA = await deviceA.coordinator.close(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(
-      cloudCloseHasSync(pendingA, "pending"),
-      "device A dropped close response was not retained as ambiguous",
-    );
-    const ambiguousSummary = deviceA.queue.list(CLOUD_CROSS_DEVICE_ACCOUNT_ID)
-      .find((pending) => pending.status === "retrying");
-    const ambiguous = ambiguousSummary
-      ? deviceA.queue.get(ambiguousSummary.id, CLOUD_CROSS_DEVICE_ACCOUNT_ID)
-      : null;
-    requireCloudCrossDevice(
-      !!ambiguous
-        && cloudCrossDeviceSentinel(JSON.stringify(ambiguous.payload.session)) === CLOUD_CROSS_DEVICE_AMBIGUOUS_SENTINEL,
-      "device A ambiguous snapshot was not preserved and decryptable",
-    );
-
-    const startsBeforeBlockedReopen = deviceA.calls.start;
-    state = await cloudCrossDeviceControl<CloudCrossDeviceFixtureState>(fixtureOrigin, "/control/state");
-    const opensBeforeBlockedReopen = state.counters.open.a;
-    const blockedA = await deviceA.coordinator.open(CLOUD_CROSS_DEVICE_PROFILE_ID);
-    requireCloudCrossDevice(
-      !blockedA.ok,
-      "device A ambiguous close did not block local reopen",
-    );
-    finalState = await cloudCrossDeviceControl<CloudCrossDeviceFixtureState>(fixtureOrigin, "/control/state");
-    requireCloudCrossDevice(
-      deviceA.calls.start === startsBeforeBlockedReopen
-        && finalState.counters.open.a === opensBeforeBlockedReopen,
-      "device A blocked reopen sent a new open request or launched a browser",
-    );
-    const retainedConflict = conflictSummary
-      ? deviceA.queue.get(conflictSummary.id, CLOUD_CROSS_DEVICE_ACCOUNT_ID)
-      : null;
-    const retainedAmbiguous = ambiguousSummary
-      ? deviceA.queue.get(ambiguousSummary.id, CLOUD_CROSS_DEVICE_ACCOUNT_ID)
-      : null;
-    requireCloudCrossDevice(
-      retainedConflict?.status === "conflict"
-        && cloudCrossDeviceSentinel(JSON.stringify(retainedConflict.payload.session)) === CLOUD_CROSS_DEVICE_CONFLICT_SENTINEL,
-      "device A conflict snapshot did not remain preserved",
-    );
-    requireCloudCrossDevice(
-      retainedAmbiguous?.status === "retrying"
-        && cloudCrossDeviceSentinel(JSON.stringify(retainedAmbiguous.payload.session)) === CLOUD_CROSS_DEVICE_AMBIGUOUS_SENTINEL,
-      "device A ambiguous snapshot did not remain preserved",
-    );
-    const expectedState: CloudCrossDeviceFixtureState = {
-      ok: true,
-      version: 42,
-      activeDevice: null,
-      counters: {
-        open: { a: 3, b: 3 },
-        close: { a: 4, b: 2 },
-        heartbeat: { a: 0, b: 0 },
-        abandon: { a: 0, b: 0 },
-        acceptedCloses: 4,
-        conflicts: 1,
-        profileOpen: 1,
-        droppedResponses: 2,
-      },
-    };
-    requireCloudCrossDevice(
-      JSON.stringify(finalState) === JSON.stringify(expectedState),
-      "fixture request counters were not exact",
-    );
-  } finally {
-    deviceB.close();
-    deviceA.close();
-  }
-
-  await assertCloudCrossDeviceQueueEncryption(deviceAPaths.pendingSync, [
-    CLOUD_CROSS_DEVICE_CONFLICT_SENTINEL,
-    CLOUD_CROSS_DEVICE_AMBIGUOUS_SENTINEL,
-  ]);
-  requireCloudCrossDevice(finalState, "fixture state was not recorded");
-  return finalState;
-}
-
-export function cloudLauncherSmokeEngine(rest: string[]): ProfileEngine {
-  const engine = flag(rest, "engine") ?? (has(rest, "engine") ? "" : "chromium");
-  if (engine !== "chromium" && engine !== "firefox") {
-    throw new Error("Cloud launcher smoke engine must be chromium or firefox");
-  }
-  return engine;
-}
-
-async function runCloudLauncherSmoke(paths: StatePaths, rest: string[]): Promise<void> {
-  if (has(rest, "windows-window-acceptance")) {
-    await runWindowsWindowAcceptance(paths, rest);
-    return;
-  }
-  const engine = cloudLauncherSmokeEngine(rest);
-  const profileId = engine === "firefox" ? "aliasmode-firefox-cloud-smoke" : "aliasmode-cloud-smoke";
-  const canaryWorkerTimeoutMs = has(rest, "unsafe-disable-identity-gates")
-    ? UNSAFE_CANARY_TIMEOUT_MS
-    : undefined;
-  const store = new ProfileStore(paths.cloudDatabase);
-  const queue = new PendingSyncQueue(paths.pendingSync, new Uint8Array(32).fill(1));
-  const smokeProxy = has(rest, "proxy-mismatch")
-    ? await startProxyMismatchFixture()
-    : cloudLauncherSmokeProxy(rest);
-  // Exercise the persisted proxy-only preparation path that clean CI profiles previously missed.
-  if (smokeProxy) {
-    const defaultProfileDir = resolve(paths.cloudProfiles, profileId, "Default");
-    mkdirSync(defaultProfileDir, { recursive: true });
-    writeFileSync(resolve(defaultProfileDir, "Preferences"), "[]");
-  }
-  const launcher = makeLauncher(
-    store,
-    rest,
-    true,
-    paths.cloudProfiles,
-    undefined,
-    join(paths.root, "runtimes"),
-  );
-  const profile = smokeProfile(
-    profileId,
-    "Cloud launcher smoke",
-    1,
-    smokeProxy?.profileProxy ?? null,
-  );
-  if (engine === "firefox") {
-    profile.engine = engine;
-    profile.firefox = createFirefoxProfileConfig(profile.screenWidth, profile.screenHeight);
-  }
-  if (flag(rest, "chromium-runtime") === "aliasmode") profile.chromiumRuntime = "aliasmode";
-  let payload = encodePortableProfile(profile, JSON.stringify({
-    cookies: [{
-      name: "auth_token",
-      value: "aliasmode-smoke",
-      domain: ".x.com",
-      path: "/",
-      expires: -1,
-      httpOnly: false,
-      secure: true,
-      sameSite: "Lax",
-    }],
-    origins: [],
-  }));
-  let version = 1;
-  let registration = 0;
-  const cloud = {
-    async listProfiles() { throw new Error("Cloud launcher smoke must not list remote profiles"); },
-    async createProfile() { throw new Error("Cloud launcher smoke must not create remote profiles"); },
-    async openProfile() {
-      registration++;
-      return {
-        ok: true as const,
-        registrationId: `smoke-registration-${registration}`,
-        baseVersion: version,
-        payload,
-        activeOpens: [],
-      };
-    },
-    async heartbeat() {
-      return { ok: true as const, revoked: false as const, activeOpens: [] };
-    },
-    async closeOpen(_registrationId: string, request: { expectedVersion: number; payload: typeof payload }) {
-      if (request.expectedVersion !== version) throw new Error("Cloud launcher smoke received a stale close");
-      if (request.payload.schemaVersion !== payload.schemaVersion) {
-        throw new Error("Cloud launcher smoke close changed the profile's browser runtime");
-      }
-      if (!request.payload.session.cookies.some((cookie) =>
-        cookie.name === "auth_token" && cookie.value === "aliasmode-smoke"
-      )) {
-        throw new Error("Cloud launcher smoke did not capture the restored session");
-      }
-      payload = request.payload;
-      version++;
-      return { ok: true as const, status: "accepted" as const, version };
-    },
-    async abandon() { return { ok: true as const, status: "abandoned" as const }; },
-  };
-  const coordinator = new CloudBrowserCoordinator({
-    cloud: cloud as any,
-    launcher,
-    store,
-    queue: () => queue,
-    accountId: () => "smoke-account",
-    deviceId: () => "smoke-device",
-    readSession: (endpoint, captureSeed) => readSessionInSubprocess(endpoint, {
-      captureSeed,
-      ...(canaryWorkerTimeoutMs ? { timeoutMs: canaryWorkerTimeoutMs } : {}),
-    }),
-    applySession: (endpoint, bundle, urls) =>
-      applySessionToEndpoint(endpoint, bundle, urls, {
-        log: (m) => console.log(`[aliasmode] ${m}`),
-        ...(canaryWorkerTimeoutMs ? { writeTimeoutMs: canaryWorkerTimeoutMs } : {}),
-      }),
-    heartbeatMs: 0,
-  });
-
-  try {
-    await exerciseCloudLauncherSmoke(
-      { coordinator, launcher, store },
-      profileId,
-      smokeProxy?.startupUrl ? [smokeProxy.startupUrl] : [],
-    );
-    smokeProxy?.assertComplete?.();
-  } finally {
-    await coordinator.releaseAll(true).catch(() => false);
-    await launcher.stop(profileId).catch(() => false);
-    await launcher.cacheCleanupSettled(profileId);
-    smokeProxy?.close?.();
-    queue.close();
-    store.close();
-  }
-}
-
 const MAX_LOG_FILE_BYTES = 2 * 1024 * 1024;
 
 /** Mirror console output to <root>/logs/aliasmode-<date>.log (rotates at 2 MB). Best-effort. */
@@ -2638,10 +1277,6 @@ async function main() {
     if (!result.ok) process.exitCode = 1;
     return;
   }
-  if (argv[0] === "__cloud-restore-fixture") {
-    await runCloudRestoreFixture(argv.slice(1));
-    return;
-  }
 
   // Playwright-over-CDP on Bun emits occasional stray websocket rejections
   // ("ws.WebSocket 'upgrade' event is not implemented in bun"). Left unhandled,
@@ -2649,10 +1284,6 @@ async function main() {
   // diagnose run short. Log and continue instead.
   process.on("unhandledRejection", (reason) => {
     const msg = reason instanceof Error ? reason.message : String(reason);
-    // ONLY the known Bun+Playwright ws-upgrade noise is non-fatal. Anything
-    // else (a DB failure, an unhandled launcher path) is a real bug — surface it
-    // loudly and exit rather than masking it as "(non-fatal)" and continuing in
-    // a possibly-corrupt state. The desktop enters a static degraded state.
     if (msg.includes("not implemented in bun") || msg.includes("WebSocket 'upgrade'")) {
       console.error("[aliasmode] (non-fatal) Bun ws-upgrade noise");
       return;
@@ -2673,13 +1304,12 @@ async function main() {
   const paths = statePaths(resolveStateRoot(rest));
   if (cmd === "setup") {
     ensureStateDirectories(paths);
-  setMihomoRuntimeRoot(paths.browser);
-  sweepStaleMihomoRuns();
-  setLocalNetworkStateRoot(paths.root);
+    setMihomoRuntimeRoot(paths.browser);
+    sweepStaleMihomoRuns();
+    setLocalNetworkStateRoot(paths.root);
     try {
       await setupSourceRuntime(paths.root);
     } catch (error) {
-      // Setup errors describe downloads, hashes, and disk space, never credentials.
       console.error(`[aliasmode] setup failed: ${error instanceof Error ? error.message : "unknown error"}`);
       throw error;
     }
@@ -2700,9 +1330,6 @@ async function main() {
   if (!desktop && (cmd === "start" || cmd === "serve")) {
     await populateWindowsHostDisplayEnv();
   }
-  // The desktop sidecar's stdout/stderr are discarded by the Tauri shell, which
-  // made device-only failures undebuggable. Mirror every log line to a rotating
-  // file under <state-root>/logs/ so a failed open can be diagnosed for real.
   installFileLogging(paths.root);
   if (desktop && cmd !== "start") throw new Error("--desktop-stdio is supported only by the start command");
   const desktopHealth = desktop
@@ -2713,83 +1340,25 @@ async function main() {
   const uiNonce = desktop ? uiCapabilityNonce(process.env) : null;
   if (desktop && !uiNonce) throw new Error("ALIASMODE_UI_NONCE is required in desktop mode");
   if (desktop && uiNonce === agentNonce) throw new Error("ALIASMODE_UI_NONCE must differ from ALIASMODE_AGENT_NONCE");
-  const desktopCredentials = desktopHealth
-    ? new DesktopCredentialBridge(desktopHealth.instance)
-    : null;
   ensureStateDirectories(paths);
   setMihomoRuntimeRoot(paths.browser);
   sweepStaleMihomoRuns();
   setLocalNetworkStateRoot(paths.root);
-  if (cmd === "__cloud-cross-device-acceptance") {
-    const fixtureUrl = flag(rest, "fixture-url");
-    if (!fixtureUrl) throw new Error("Cloud cross-device acceptance requires --fixture-url");
-    await runCloudCrossDeviceAcceptance(paths, fixtureUrl);
-    console.log("installed sidecar cross-device Cloud acceptance passed");
+  if (cmd === "__windows-window-acceptance") {
+    await runWindowsWindowAcceptance(paths, rest);
+    console.log("installed CloakBrowser search provider, native minimize, background page, session capture, target, HWND, and foreground acceptance passed");
     return;
   }
-  if (cmd === "__cloud-launcher-smoke") {
-    await runCloudLauncherSmoke(paths, rest);
-    console.log(has(rest, "windows-window-acceptance")
-      ? "installed CloakBrowser search provider, native minimize, background page, session capture, target, HWND, and foreground acceptance passed"
-      : "compiled sidecar opened, restored, captured, and closed a fresh and repeated cached Cloud profile");
-    return;
+  if (process.env.HUB_URL || process.env.HUB_PASSWORD || process.env.ALIASMODE_CLOUD_URL) {
+    console.log("[aliasmode] ignoring legacy remote/cloud environment variables; running in Local mode");
   }
   const appConfig = new AppConfigStore(paths.config);
-  let savedMode = appConfig.read();
-  const startupMode = resolveDesktopStartupMode(savedMode, desktop);
-  if (startupMode) {
-    savedMode = appConfig.setMode(startupMode, startupMode === "cloud" ? selectedCloudUrl(savedMode) : undefined);
-  }
-  const defaultCloudUrl = selectedCloudUrl(savedMode);
-  const cloudConfig = cloudRuntimeConfiguration(savedMode);
-  const cloudAuth = cloudConfig
-    ? new CloudAuthRuntime(
-        new SupabaseAuthClient({
-          baseUrl: cloudConfig.authUrl,
-          anonKey: cloudConfig.anonKey,
-          fetchFn: systemProxyFetch,
-        }),
-        undefined,
-        desktopCredentials
-          ? (refreshToken) => desktopCredentials.persistRefreshToken(refreshToken)
-          : undefined,
-        desktopCredentials
-          ? () => desktopCredentials.clearCloudSessionCredentials()
-          : undefined,
-      )
-    : undefined;
+  ensureLocalAppConfig(appConfig);
   const configuredDbPath = flag(rest, "db");
   const configuredDataRoot = flag(rest, "data-root");
-  const identityDbPath = configuredDbPath ?? paths.database;
-  const cloudProfileCache = savedMode.mode === "cloud" && (cmd === "start" || cmd === "serve");
-  const activeProfilePaths = profileDataPaths(paths, cloudProfileCache, configuredDbPath, configuredDataRoot);
+  const activeProfilePaths = profileDataPaths(paths, configuredDbPath, configuredDataRoot);
   const dbPath = activeProfilePaths.database;
   const profileDataRoot = activeProfilePaths.profiles;
-  const cloudConnection = cloudAuth && cloudConfig
-    ? new CloudConnectionRuntime({
-        baseUrl: cloudConfig.apiUrl,
-        accessToken: () => cloudAuth.accessTokenOrRefresh(),
-        fetchFn: systemProxyFetch,
-        installation: {
-          installationId: defaultOperatorName(identityDbPath),
-          label: hostname(),
-          platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux",
-          appVersion: process.env.ALIASMODE_APP_VERSION ?? ALIASMODE_VERSION,
-        },
-      })
-    : undefined;
-  const mcpTunnel = agentNonce && cloudAuth && cloudConfig && cloudConnection
-    ? new McpTunnelRuntime({
-        baseUrl: cloudConfig.apiUrl,
-        accessToken: () => cloudAuth.accessTokenOrRefresh(),
-        deviceId: () => cloudConnection.deviceId(),
-        deviceCredential: () => cloudConnection.deviceCredential(),
-        log: (message) => console.log(`[aliasmode] ${message}`),
-      })
-    : undefined;
-  const pendingSync = cloudAuth
-    ? new PendingSyncRuntime(paths.pendingSync, compiled ? undefined : paths.pendingSyncKey)
-    : undefined;
   const lifecycleAdmissionOptions = cmd === "start" || cmd === "serve"
     ? lifecycleAdmissionOptionsFromEnv()
     : undefined;
@@ -2848,201 +1417,21 @@ async function main() {
       const port = Number(explicitPort ?? 50400);
       const fallbackPorts = explicitPort || desktopHealth ? undefined : [15400, 15401, 0];
 
-      // Persisted mode is authoritative. The legacy HUB_URL fallback exists only
-      // for existing installations that have not completed first-run selection.
-      const configuredMode = savedMode;
-      const hubUrl = legacyHubUrl(configuredMode);
-      if (hubUrl) {
-        const password = process.env.HUB_PASSWORD ?? "";
-        if (!password) {
-          console.error("Remote mode needs HUB_PASSWORD set — the shared hub secret, or a per-operator token from `bun cli.ts user add <name>`.");
-          process.exit(1);
-        }
-        // Each box has a stable, unique operator id (OPERATOR_NAME or an
-        // auto-generated persisted id). With the shared hub secret the hub
-        // attributes locks to this id; a per-operator token overrides it.
-        const owner = defaultOperatorName(identityDbPath);
-        console.log(`local instance "${owner}" (hub lock attribution: this box's operator id)`);
-        const launcher = makeLauncher(store, rest, true, profileDataRoot, undefined, join(paths.root, "runtimes"));
-        await launcher.reconcileOrphans();
-        prefetchBrowserRuntimes(launcher, store);
-        const coord = new RemoteCoordinator({
-          hub: new HubClient(hubUrl, password, owner, systemProxyFetch),
-          launcher,
-          store,
-          readSession: (endpoint, captureSeed) => readSessionInSubprocess(endpoint, { captureSeed }),
-          writeSession,
-        });
-        // Re-claim the lock + resume heartbeats for browsers that survived a
-        // restart (reconcileOrphans kept their rows), so their lease can't lapse
-        // and let another operator open the same account.
-        await coord.reclaimSurvivors();
-        startMemoryAttributionLog(coord);
-        const configuredShutdownTimeout = Number(process.env.ALIASMODE_SHUTDOWN_TIMEOUT_MS);
-        const shutdownTimeoutMs = Number.isFinite(configuredShutdownTimeout) && configuredShutdownTimeout > 0
-          ? Math.max(1_000, Math.floor(configuredShutdownTimeout))
-          : DEFAULT_REMOTE_SHUTDOWN_TIMEOUT_MS;
-        console.log(`remote mode: hub ${hubUrl} (authenticated operator identity is token-derived)`);
-        const automationServer = desktopHealth
-          ? serveDesktopAutomationApi({
-              launcher,
-              store,
-              remote: coord,
-              lifecycleAdmission: lifecycleAdmission!,
-              appConfig,
-              scriptBusy: (id) => server.scriptBusy(id),
-            })
-          : undefined;
-        const server = serveDashboard({
-          launcher,
-          store,
-          remote: coord,
-          port,
-          fallbackPorts,
-          lifecycleAdmission,
-          appConfig,
-          paths,
-          defaultCloudUrl,
-          cloudAuth,
-          cloudConnection,
-          pendingSync,
-          health: desktopHealth,
-          agentNonce: agentNonce ?? undefined,
-          uiNonce: uiNonce ?? undefined,
-        });
-        if (!desktopHealth && server.port) process.env.ALIASMODE_PORT = String(server.port);
-
-        if (desktopHealth) {
-          const assignedPort = server.port;
-          if (!assignedPort) throw new Error("desktop sidecar did not receive a loopback port");
-          attachDesktopControl(new ManagedDesktopRuntime({
-            server,
-            automationServer,
-            admission: lifecycleAdmission!,
-            store,
-            launcher,
-            remoteShutdown: (remainingMs) => drainRemoteShutdown(
-              () => coord.releaseAll(),
-              { maxDrainMs: Math.min(shutdownTimeoutMs, remainingMs) },
-            ),
-          }), desktopHealth, assignedPort, desktopCredentials!);
-          break;
-        }
-
-        let shutdownInFlight: Promise<void> | null = null;
-        let firstShutdownSignal: NodeJS.Signals | null = null;
-        const shutdown = (signal: NodeJS.Signals) => {
-          if (shutdownInFlight) {
-            const exitCode = signal === "SIGINT" ? 130 : 143;
-            console.error(
-              `received ${signal} while ${firstShutdownSignal ?? "shutdown"} cleanup is still unconfirmed; ` +
-              "forcing a non-zero exit with launch records and locks retained for next-start recovery",
-            );
-            process.exit(exitCode);
-            return;
-          }
-          firstShutdownSignal = signal;
-          console.error(
-            `received ${signal}; waiting up to ${shutdownTimeoutMs}ms for browser teardown and hub unlock ` +
-            "(send the signal again to force a non-zero exit)",
-          );
-          shutdownInFlight = drainRemoteShutdown(
-            () => coord.releaseAll(),
-            { maxDrainMs: shutdownTimeoutMs },
-          )
-            .then(() => process.exit(0))
-            .catch((error) => {
-              // Never claim clean shutdown or delete durable ownership after a
-              // timeout. A same-operator restart can reclaim locks immediately,
-              // reconcile launch rows, and retry exact browser cleanup.
-              console.error(`shutdown cleanup unconfirmed: ${error instanceof Error ? error.message : String(error)}; exiting non-zero`);
-              process.exit(1);
-            });
-        };
-        process.on("SIGINT", shutdown);
-        process.on("SIGTERM", shutdown);
-        break;
-      }
-
       // Reconcile/certify durable launch ownership before imports. Otherwise a
       // stale crash row rejects startup before it can be proven dead.
-      console.log(`${configuredMode.mode} mode: preparing browser recovery`);
+      console.log("local mode: preparing browser recovery");
       console.log("startup: initializing autofill bridge");
-      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, join(paths.root, "runtimes"));
+      const launcher = makeLauncher(store, rest, profileDataRoot, undefined, join(paths.root, "runtimes"));
       console.log(`startup: checking ${store.listLaunches().length} saved browser process(es)`);
       await launcher.reconcileOrphans();
-      if (savedMode.mode !== "cloud") {
-        console.log("startup: verifying surviving local browsers");
-        await launcher.certifySurvivors();
-      }
+      console.log("startup: verifying surviving local browsers");
+      await launcher.certifySurvivors();
       console.log("startup: browser recovery checks complete");
-      const cloudBrowser = makeCloudBrowser(launcher, store, cloudConnection, pendingSync);
       startMemoryAttributionLog();
       prefetchBrowserRuntimes(launcher, store);
       // New profiles keep to this computer's GPU family: read it now, off the event loop.
       void waitForHostGpu();
-      if (configuredMode.mode === "cloud") {
-        console.log("cloud mode: waiting for verified authentication before loading profiles");
-        if (cloudBrowser && !desktopHealth) installCloudShutdown(cloudBrowser, mcpTunnel);
-        const automationServer = desktopHealth
-          ? serveDesktopAutomationApi({
-              launcher,
-              store,
-              cloudBrowser,
-              cloudConnection,
-              lifecycleAdmission: lifecycleAdmission!,
-              appConfig,
-              scriptBusy: (id) => server.scriptBusy(id),
-            })
-          : undefined;
-        const server = serveDashboard({
-          launcher,
-          store,
-          port,
-          fallbackPorts,
-          lifecycleAdmission,
-          appConfig,
-          paths,
-          defaultCloudUrl,
-          cloudAuth,
-          cloudConnection,
-          pendingSync,
-          cloudBrowser,
-          mcpTunnel,
-          health: desktopHealth,
-          agentNonce: agentNonce ?? undefined,
-          uiNonce: uiNonce ?? undefined,
-        });
-        if (!desktopHealth && server.port) process.env.ALIASMODE_PORT = String(server.port);
-        mcpTunnel?.start();
-        if (desktopHealth) {
-          const assignedPort = server.port;
-          if (!assignedPort) throw new Error("desktop sidecar did not receive a loopback port");
-          attachDesktopControl(new ManagedDesktopRuntime({
-            server,
-            automationServer,
-            admission: lifecycleAdmission!,
-            store,
-            launcher,
-            ...(cloudBrowser ? {
-              remoteShutdown: (remainingMs: number) => drainRemoteShutdown(
-                async () => {
-                  await mcpTunnel?.stop();
-                  return cloudBrowser.releaseAll(true);
-                },
-                // Cloud closes capture and upload every open browser in turn, so
-                // many open profiles need the whole desktop shutdown budget.
-                { maxDrainMs: remainingMs },
-              ),
-            } : {}),
-          }), desktopHealth, assignedPort, desktopCredentials!);
-        }
-        break;
-      }
       const r = await importInbox(store, paths.inbox).catch((error) => {
-        // A live certified survivor can legitimately block a queued identity
-        // replacement. Keep serving the safe stored profile and let the inbox
-        // watcher retry after it closes; never discard the import error.
         console.error(`startup inbox import deferred: ${error instanceof Error ? error.message : String(error)}`);
         return null;
       });
@@ -3065,10 +1454,6 @@ async function main() {
         lifecycleAdmission,
         appConfig,
         paths,
-        defaultCloudUrl,
-        cloudAuth,
-        cloudConnection,
-        pendingSync,
         health: desktopHealth,
         agentNonce: agentNonce ?? undefined,
         uiNonce: uiNonce ?? undefined,
@@ -3093,19 +1478,17 @@ async function main() {
           store,
           launcher,
           stopInbox,
-        }), desktopHealth, assignedPort, desktopCredentials!);
+        }), desktopHealth, assignedPort);
       }
       break;
     }
     case "serve": {
       const store = new ProfileStore(dbPath);
-      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, join(paths.root, "runtimes"));
+      const launcher = makeLauncher(store, rest, profileDataRoot, undefined, join(paths.root, "runtimes"));
       await launcher.reconcileOrphans();
-      if (savedMode.mode !== "cloud") await launcher.certifySurvivors();
-      const cloudBrowser = makeCloudBrowser(launcher, store, cloudConnection, pendingSync);
+      await launcher.certifySurvivors();
       startMemoryAttributionLog();
       prefetchBrowserRuntimes(launcher, store);
-      if (cloudBrowser) installCloudShutdown(cloudBrowser);
       const explicitPort = flag(rest, "port") ?? process.env.ALIASMODE_PORT;
       const server = serveDashboard({
         launcher,
@@ -3115,22 +1498,15 @@ async function main() {
         lifecycleAdmission,
         appConfig,
         paths,
-        defaultCloudUrl,
-        cloudAuth,
-        cloudConnection,
-        pendingSync,
-        cloudBrowser,
       });
       if (server.port) process.env.ALIASMODE_PORT = String(server.port);
-      if (savedMode.mode !== "cloud") {
-        startLocalSessionAutoCapture(launcher, store);
-        const handleLocalSignal = () => {
-          closeAllMihomoRelays(true);
-          process.exit(0);
-        };
-        process.once("SIGINT", handleLocalSignal);
-        process.once("SIGTERM", handleLocalSignal);
-      }
+      startLocalSessionAutoCapture(launcher, store);
+      const handleLocalSignal = () => {
+        closeAllMihomoRelays(true);
+        process.exit(0);
+      };
+      process.once("SIGINT", handleLocalSignal);
+      process.once("SIGTERM", handleLocalSignal);
       break;
     }
     case "diagnose": {
@@ -3144,8 +1520,6 @@ async function main() {
       }
       mkdirSync(paths.reports, { recursive: true });
       const out = flag(rest, "out") ?? resolve(paths.reports, "diagnose-latest.json");
-      // Write after every profile so a partial/interrupted run still leaves a
-      // usable report on disk instead of nothing.
       const report = await runDiagnostics({
         baseUrl: `http://127.0.0.1:${Number(flag(rest, "port") ?? 50400)}`,
         profiles,
@@ -3160,9 +1534,6 @@ async function main() {
       break;
     }
     case "inspect": {
-      // Diagnostic dump that is SAFE to forward: shows field names and value
-      // lengths only — never cookie/password/2FA values. The bare `id` is shown
-      // because it's a non-secret profile handle and confirms parsing worked.
       const file = rest[0];
       if (!file || file.startsWith("--")) throw new Error("usage: inspect <file>");
       const bytes = new Uint8Array(await Bun.file(file).arrayBuffer());

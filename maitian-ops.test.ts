@@ -3053,32 +3053,6 @@ test("R3-Blocker 3 guard: close-idle-browsers preserves windows with pending man
   }
 });
 
-test("R3-Blocker 4 guard: Cloud / shared mode disables Maitian local browser launch, close, and background scheduler", async () => {
-  const f = opsFixture();
-  try {
-    const a = f.account({ profileId: "prof-cloud", keepAlivePlatforms: ["channels"], keepAliveMinutes: 1 });
-    f.appConfig.setMode("cloud", "https://cloud.example.com");
-
-    // 1. Account browser action returns 409 and never calls local launcher
-    const openRes = await f.request(`/accounts/${a.id}/action`, "POST", { type: "open-login", wait: true });
-    expect(openRes.status).toBe(409);
-    expect(await openRes.json()).toMatchObject({ ok: false, error: expect.stringContaining("共享/云同步模式") });
-
-    // 2. Matrix browser actions return 409
-    const matRes = await f.request("/matrix/action", "POST", { type: "keepalive" });
-    expect(matRes.status).toBe(409);
-    const idleRes = await f.request("/matrix/action", "POST", { type: "close-idle-browsers" });
-    expect(idleRes.status).toBe(409);
-
-    // 3. Background scheduler tick does NOT launch browsers in Cloud mode
-    await f.runtime.runSchedulerTick(Date.now() + 3_600_000);
-    await waitForOpsIdle(f.runtime);
-    expect(f.browser.started).toEqual([]);
-  } finally {
-    await f.close();
-  }
-});
-
 test("R3-Suggestion 2 guard: /media rejects sibling-prefix path traversal outside episode directory", async () => {
   const f = opsFixture();
   try {

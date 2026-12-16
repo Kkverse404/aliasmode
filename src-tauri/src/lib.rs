@@ -1,5 +1,5 @@
 mod browser;
-mod credentials;
+mod origin;
 mod releases;
 mod runtime_descriptor;
 mod shutdown;
@@ -8,7 +8,7 @@ mod tray;
 mod update_attempt;
 mod update_download;
 
-use credentials::{credential_delete, credential_get, credential_set, CredentialOrigin};
+use origin::UiOrigin;
 use rand::random;
 use std::{
     error::Error,
@@ -30,18 +30,7 @@ use tauri_plugin_shell::ShellExt;
 
 const IMPORT_RESTRICTION: &str = "Windows DPAPI protects persisted browser secrets, so this import works only for the same Windows machine and account. Persisted persona fields are preserved, but runtime or browser differences can change the account-visible fingerprint.";
 
-const ALLOWED_EXTERNAL_URLS: [&str; 10] = [
-    "https://aliasmode.com/support/",
-    "https://aliasmode.com/supporters/",
-    "https://aliasmode.com/terms/",
-    "https://aliasmode.com/privacy/",
-    "https://aliasmode.com/acceptable-use/",
-    "https://nobleproxy.com/t/aliasmode",
-    "https://t.me/aliasmode",
-    "https://github.com/aliasmode/aliasmode",
-    "https://xreacher.com/",
-    "https://xreacher.com/?utm_source=aliasmode&utm_medium=app&utm_campaign=outreach&utm_content=profile-editor",
-];
+const ALLOWED_EXTERNAL_URLS: [&str; 1] = ["https://github.com/Kkverse404/aliasmode"];
 
 const WINDOWS_ACCEPTANCE_BROWSER_ARGS: &str =
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
@@ -58,63 +47,6 @@ fn windows_acceptance_browser_args(enabled: bool, debug_port: Option<&str>) -> O
 
 fn allowed_external_url(url: &str) -> bool {
     ALLOWED_EXTERNAL_URLS.contains(&url)
-        || proxy_offer_url(url)
-        || stripe_checkout_url(url)
-        || nobleproxy_handoff_url(url)
-        || services_go_url(url)
-}
-
-/// A Visit button on the Services page opens aliasmode.com/go/<slug>, which counts the click and redirects.
-/// Only lowercase letters, digits and hyphens in the slug, with no query and no fragment.
-fn services_go_url(url: &str) -> bool {
-    let Some(slug) = url.strip_prefix("https://aliasmode.com/go/") else {
-        return false;
-    };
-    (1..=64).contains(&slug.len())
-        && !slug.starts_with('-')
-        && slug
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
-/// "Manage on NobleProxy" opens the short-lived sign-in link that AliasMode Cloud got from NobleProxy.
-/// Only this exact form: one `h` token of URL-safe characters, no other parameter and no fragment.
-fn nobleproxy_handoff_url(url: &str) -> bool {
-    let Some(token) = url.strip_prefix("https://nobleproxy.com/continue/aliasmode?h=") else {
-        return false;
-    };
-    token.len() >= 20
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-}
-
-/// A wallet top-up by card opens the Stripe Checkout page that AliasMode Cloud created.
-/// Only that host, with plain path and fragment characters, so no query can redirect elsewhere.
-fn stripe_checkout_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://checkout.stripe.com/") else {
-        return false;
-    };
-    (1..=2000).contains(&rest.len())
-        && rest
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"/_-.#%=+~".contains(&byte))
-}
-
-/// The proxy offer link can name the button that was clicked, a quantity and the app language.
-fn proxy_offer_url(url: &str) -> bool {
-    let Some(query) = url.strip_prefix("https://nobleproxy.com/t/aliasmode?") else {
-        return false;
-    };
-    query.split('&').all(|pair| {
-        pair.split_once('=').is_some_and(|(key, value)| {
-            matches!(key, "src" | "qty" | "lang")
-                && (1..=32).contains(&value.len())
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-    })
 }
 
 #[allow(deprecated)]
@@ -183,16 +115,6 @@ fn packaged_node_package_version(root: &Path, package: &str) -> Result<String, B
             boxed(format!(
                 "packaged agent dependency has no version: {package}"
             ))
-        })
-}
-
-fn configured_local_mode(data_dir: &Path) -> bool {
-    fs::read(data_dir.join("config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_some_and(|config| {
-            config.get("version").and_then(|version| version.as_u64()) == Some(1)
-                && config.get("mode").and_then(|mode| mode.as_str()) == Some("local")
         })
 }
 
@@ -330,13 +252,12 @@ fn raise_window(pid: u32) {
 mod tests {
     use super::{
         allowed_external_url, background_requested, cli_compatible_windows_path,
-        configured_local_mode, parse_cloakpit_import_args, windows_acceptance_browser_args,
-        CloakpitImportRequest, StartupCleanup,
+        parse_cloakpit_import_args, windows_acceptance_browser_args, CloakpitImportRequest,
+        StartupCleanup,
     };
     use std::{
         cell::Cell,
         ffi::OsString,
-        fs,
         path::{Path, PathBuf},
     };
 
@@ -366,106 +287,29 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_configured_local_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!configured_local_mode(dir.path()));
-        fs::write(
-            dir.path().join("config.json"),
-            br#"{"version":1,"mode":"local","localAnalytics":false}"#,
-        )
-        .unwrap();
-        assert!(configured_local_mode(dir.path()));
-        fs::write(dir.path().join("config.json"), br#"{"mode":"local"}"#).unwrap();
-        assert!(!configured_local_mode(dir.path()));
-        fs::write(
-            dir.path().join("config.json"),
-            br#"{"version":1,"mode":"cloud"}"#,
-        )
-        .unwrap();
-        assert!(!configured_local_mode(dir.path()));
-    }
-
-    #[test]
     fn allows_only_explicit_external_pages() {
+        assert!(allowed_external_url(
+            "https://github.com/Kkverse404/aliasmode"
+        ));
         for url in [
+            "http://github.com/Kkverse404/aliasmode",
+            "https://github.com/Kkverse404/aliasmode/releases",
+            "https://github.com/aliasmode/aliasmode",
             "https://aliasmode.com/support/",
             "https://aliasmode.com/supporters/",
             "https://aliasmode.com/terms/",
             "https://aliasmode.com/privacy/",
             "https://aliasmode.com/acceptable-use/",
-            "https://nobleproxy.com/t/aliasmode",
-            "https://t.me/aliasmode",
-            "https://github.com/aliasmode/aliasmode",
-            "https://xreacher.com/",
-            "https://xreacher.com/?utm_source=aliasmode&utm_medium=app&utm_campaign=outreach&utm_content=profile-editor",
-            "https://nobleproxy.com/t/aliasmode?src=sidebar-cart",
-            "https://nobleproxy.com/t/aliasmode?src=proxies-no-proxy&qty=12",
-            "https://nobleproxy.com/t/aliasmode?src=profile-dialog&lang=zh-CN",
-            "https://nobleproxy.com/t/aliasmode?src=import-no-proxy&qty=3&lang=ru-RU",
-            "https://checkout.stripe.com/c/pay/cs_test_a1B2c3D4e5#fidkdWxOYHwnPyd1blpxYHZxWjA0SmZ%2FPWBWfQ%3D%3D",
-            "https://checkout.stripe.com/g/pay/cs_live_a1jR9tbRvftQTDnmkkEdu4o1ARCgIj9J3DTTo8l00zJaV7fDtKOBAig94s#fidkIqPtHjp%2FJquzcfcZx1PosH%2Bk1gj53e5bB%2FYEU9Qeax5zomqD%2BbPa6YlsAE%2BmL8aLtkhyX%3DK4spAcpw7fMm%2Bbs9vYnQYSD%2FwifHdJs%2BCcwEWQ5Ke%2Bl41LGRZa0Bt1%3DgVgfpLfu%2FzO89tc6XiCHUD%3DS5R5GSWN12T3%2B3Aqr9O%2FIhWPKNwrb%3DiJ2AdzHwM%2FZMNWNVJgF%3Da3J29nmKI%2BWnnH9Xl4iUX5%2BS5tRschFC3YGY%2F6XLgHVx7O5pQeG%2FCB%3D%3D",
-            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
-            "https://nobleproxy.com/continue/aliasmode?h=hJ8kQ2mN5pR7sT9vW1xY3zA6bC8dE0fG",
             "https://aliasmode.com/go/nobleproxy",
-            "https://aliasmode.com/go/sms-activate-2",
+            "https://cloud.aliasmode.com/",
+            "https://nobleproxy.com/t/aliasmode",
+            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
+            "https://t.me/aliasmode",
+            "https://xreacher.com/",
+            "https://checkout.stripe.com/c/pay/cs_test_a1B2c3D4e5",
+            "https://example.com/",
         ] {
-            assert!(allowed_external_url(url));
-        }
-        for url in [
-            "http://aliasmode.com/terms/",
-            "https://cloud.aliasmode.com/terms/",
-            "https://aliasmode.com/terms/extra",
-            "https://aliasmode.com/terms/?continue=https://example.com",
-            "https://example.com/terms/",
-            "http://nobleproxy.com/t/aliasmode",
-            "https://nobleproxy.com/t/aliasmode/",
-            "https://nobleproxy.com/t/aliasmode?source=app",
-            "https://nobleproxy.com/t/aliasmode?",
-            "https://nobleproxy.com/t/aliasmode?src=",
-            "https://nobleproxy.com/t/aliasmode?src=sidebar-cart&next=https://example.com",
-            "https://nobleproxy.com/t/aliasmode?src=a%2Fb",
-            "https://nobleproxy.com/t/aliasmode?src=sidebar-cart#fragment",
-            "https://nobleproxy.com/t/aliasmode/?src=sidebar-cart",
-            "https://nobleproxy.com/t/other?src=sidebar-cart",
-            "https://nobleproxy.com/t/another-campaign",
-            "https://example.com/t/aliasmode",
-            "https://xreacher.com/?utm_source=aliasmode&utm_medium=app&utm_campaign=outreach&utm_content=profile-editor&profile=example",
-            "https://checkout.stripe.com/",
-            "http://checkout.stripe.com/c/pay/cs_test_a1",
-            "https://checkout.stripe.com.example.com/c/pay/cs_test_a1",
-            "https://checkout.stripe.com@example.com/c/pay/cs_test_a1",
-            "https://checkout.stripe.com/c/pay/cs_test_a1?redirect=https://example.com",
-            "https://checkout.stripe.com/c/pay/cs test",
-            "https://checkout.stripe.com/c/pay/cs_test\\@example.com",
-            "https://dashboard.stripe.com/c/pay/cs_test_a1",
-            "https://stripe.com/c/pay/cs_test_a1",
-            "https://nobleproxy.com/continue/aliasmode?h=",
-            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz0",
-            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09&next=https://example.com",
-            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09#fragment",
-            "https://nobleproxy.com/continue/aliasmode?next=x&h=Ab3_x-Yz09Ab3_x-Yz09",
-            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09%2F",
-            "https://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09.Ab3_x-Yz09",
-            "https://nobleproxy.com/continue/aliasmode/?h=Ab3_x-Yz09Ab3_x-Yz09",
-            "https://nobleproxy.com/continue/other?h=Ab3_x-Yz09Ab3_x-Yz09",
-            "http://nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
-            "https://nobleproxy.com.example.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
-            "https://nobleproxy.com@example.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
-            "https://app.nobleproxy.com/continue/aliasmode?h=Ab3_x-Yz09Ab3_x-Yz09",
-            "https://aliasmode.com/go/",
-            "https://aliasmode.com/go/-nobleproxy",
-            "https://aliasmode.com/go/NobleProxy",
-            "https://aliasmode.com/go/nobleproxy/",
-            "https://aliasmode.com/go/nobleproxy?next=https://example.com",
-            "https://aliasmode.com/go/nobleproxy#fragment",
-            "https://aliasmode.com/go/a%2Fb",
-            "https://aliasmode.com/go/../terms/",
-            "http://aliasmode.com/go/nobleproxy",
-            "https://cloud.aliasmode.com/go/nobleproxy",
-            "https://aliasmode.com.example.com/go/nobleproxy",
-            "https://aliasmode.com@example.com/go/nobleproxy",
-        ] {
-            assert!(!allowed_external_url(url));
+            assert!(!allowed_external_url(url), "expected rejected URL: {url}");
         }
     }
 
@@ -558,14 +402,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
-            credential_get,
-            credential_set,
-            credential_delete,
             raise_window,
             set_window_theme,
             runtime_descriptor::agent_runtime_ready,
             runtime_descriptor::script_capability,
-            shutdown::restart_after_mode_change,
             tray::tray_panel_action,
             tray::tray_panel_size,
             tray::get_close_to_tray,
@@ -613,8 +453,6 @@ pub fn run() {
             }
             fs::create_dir_all(data_dir.join("profiles"))?;
             fs::create_dir_all(data_dir.join("inbox"))?;
-            #[cfg(not(windows))]
-            credentials::set_secret_dir(&data_dir);
 
             let resource_dir = app.path().resource_dir()?;
             let mut firefox = browser::verify_firefox_resource(&resource_dir).map_err(boxed)?;
@@ -711,7 +549,7 @@ pub fn run() {
             app.manage(runtime_descriptor);
 
             let origin = format!("http://127.0.0.1:{port}");
-            app.manage(CredentialOrigin(origin.clone()));
+            app.manage(UiOrigin(origin.clone()));
             app.manage(sidecar.clone());
             app.manage(tray::TrayState::new(&data_dir));
             if let Err(error) = app.add_capability(
@@ -719,7 +557,6 @@ pub fn run() {
                     .local(false)
                     .window("main")
                     .remote(format!("{origin}/*"))
-                    .permission("allow-credential-bridge")
                     .permission("allow-runtime-ready")
                     .permission("allow-script-capability")
                     .permission("allow-update-bridge")
@@ -744,7 +581,6 @@ pub fn run() {
             let url = format!("{origin}/")
                 .parse()
                 .map_err(|error| boxed(format!("invalid sidecar URL: {error}")))?;
-            let readiness_data_dir = data_dir.clone();
             let webview_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("AliasMode")
                 .visible(!background)
@@ -770,9 +606,7 @@ pub fn run() {
                         .app_handle()
                         .state::<runtime_descriptor::RuntimeDescriptorState>();
                     runtime.activate();
-                    if configured_local_mode(&readiness_data_dir)
-                        && runtime.publish("local").is_err()
-                    {
+                    if runtime.publish("local").is_err() {
                         window.app_handle().exit(1);
                     }
                 });

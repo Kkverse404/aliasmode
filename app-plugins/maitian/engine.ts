@@ -167,7 +167,6 @@ const INTERRUPTED_RELEASE_MESSAGE = "发布任务中断，需先回查平台结�
 const LEGACY_UPLOAD_TIMEOUT = "上传页 60 秒没打开（可能没登录或网络慢）";
 const MAX_SYNC_MISS_RETRIES = 3;
 const SYNC_MISS_RE = /未找到精确匹配|未找到已登记作品|未找到与已登记媒体身份一致的作品/;
-const SHARED_MODE_BLOCK_ERROR = "共享/云同步模式下暂不支持麦田直接启动或关闭浏览器，请切换至本地模式后再执行";
 
 function isWithinDirectory(baseDir: string, candidatePath: string): boolean {
   const rel = relative(baseDir, candidatePath);
@@ -737,14 +736,6 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
     return resolvePathInsideDir(ep.dir, join("发布档案", `${safePlat}.jpg`));
   }
 
-  private isSharedBrowserMode(): boolean {
-    return Boolean(this.ctx.isSharedMode?.() || this.ctx.appConfig?.read().mode === "cloud");
-  }
-
-  private assertLocalBrowserMode(): void {
-    if (this.isSharedBrowserMode()) throw new Error(SHARED_MODE_BLOCK_ERROR);
-  }
-
   private pendingManualPlatformsForProfile(profileId: string): string[] {
     const pending = new Set<string>();
     for (const acct of this.store.listAccounts()) {
@@ -789,7 +780,6 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
     autoClose: boolean | (() => boolean),
     fn: (wsUrl: string, launchKey: string) => Promise<T>,
   ): Promise<T> {
-    this.assertLocalBrowserMode();
     const generation = this.generation;
     this.assertAccountActive(account, generation);
     const profile = this.ctx.store.getProfile(account.profileId);
@@ -983,7 +973,6 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
   }
 
   async executeCleanupTabs(account: OpsAccount): Promise<{ skipped?: boolean; totalBefore: number; closed: number; remaining: number; activeEditPlatforms: string[] }> {
-    this.assertLocalBrowserMode();
     const launch = this.ctx.store.getLaunch(account.profileId);
     if (!launch?.ws) {
       return { skipped: true, totalBefore: 0, closed: 0, remaining: 0, activeEditPlatforms: [] };
@@ -1007,7 +996,6 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
   }
 
   async executeCloseIdleBrowser(account: OpsAccount, manualTrigger = false): Promise<{ closed: boolean; reason?: string; tabsClosed?: number; activeEditPlatforms?: string[]; userTabCount?: number }> {
-    this.assertLocalBrowserMode();
     const launch = this.ctx.store.getLaunch(account.profileId);
     if (!launch) {
       this.profileLastActiveAt.delete(account.profileId);
@@ -1736,7 +1724,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
   }
 
   private async runDueTasks(now: number): Promise<void> {
-    if (this.stopped || !this.store.getGlobalSettings().schedulerEnabled || this.isSharedBrowserMode()) return;
+    if (this.stopped || !this.store.getGlobalSettings().schedulerEnabled) return;
     const accounts = this.store.listAccounts().filter((a) => a.enabled);
     const every = (accountId: string, key: string, intervalMs: number): boolean => {
       const last = Number(this.store.getMeta(accountId, key));
@@ -2553,7 +2541,6 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
     if (method === "maitian.cleanup_browsers") {
       const targetId = typeof params.accountId === "string" && params.accountId.trim() ? params.accountId.trim() : undefined;
       const mode = params.mode === "tabs" ? "tabs" : "idle";
-      this.assertLocalBrowserMode();
       if (mode === "tabs") {
         const account = this.resolveAccountParam(targetId);
         this.store.log(account.id, "", "", "agent-cleanup-tabs", "[Agent/MCP] 触发清理多余标签页");
@@ -2587,9 +2574,8 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
       return { mode: "idle", closed, skipped };
     }
 
-    // Browser-backed guarded actions: enforce night guard + local mode + busy lock + audit log
+    // Browser-backed guarded actions: enforce night guard + busy lock + audit log
     const enforceAgentBrowserGuard = (account: OpsAccount, opName: string) => {
-      this.assertLocalBrowserMode();
       const settings = this.store.getGlobalSettings();
       if (settings.nightPublishGuard && isBeijingNightWindow(this.nowFn())) {
         this.store.log(account.id, "", "", "agent-guard-blocked", `[Agent/MCP] 凌晨保护时段拦截 ${opName}`);
@@ -2731,7 +2717,6 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
           return noStoreJson({ ok: true, scanned });
         }
         if (type === "close-idle-browsers") {
-          if (this.isSharedBrowserMode()) return noStoreJson({ ok: false, error: SHARED_MODE_BLOCK_ERROR }, 409);
           const started: ActiveOpsJobView[] = [];
           const skippedBusy: string[] = [];
           const seenProfiles = new Set<string>();
@@ -2749,7 +2734,6 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
         if (!["keepalive", "doctor", "followers", "metrics"].includes(type)) {
           return noStoreJson({ ok: false, error: `不支持的批量操作：${type}` }, 400);
         }
-        if (this.isSharedBrowserMode()) return noStoreJson({ ok: false, error: SHARED_MODE_BLOCK_ERROR }, 409);
         const started: ActiveOpsJobView[] = [];
         const skippedBusy: string[] = [];
         for (const account of enabledAccounts) {
@@ -3171,9 +3155,6 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
           };
           if (!Object.hasOwn(labelByOp, type)) {
             return noStoreJson({ ok: false, error: `不支持的操作类型：${type}` }, 400);
-          }
-          if (this.isSharedBrowserMode()) {
-            return noStoreJson({ ok: false, error: SHARED_MODE_BLOCK_ERROR }, 409);
           }
 
           const launched = this.startAccountJob(account, type, labelByOp[type]!, (appendLog) => {

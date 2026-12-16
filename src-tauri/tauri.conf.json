@@ -15,7 +15,7 @@
   "bundle": {
     "active": true,
     "publisher": "AliasMode",
-    "copyright": "Copyright © 2026 Xreacher",
+    "copyright": "Copyright © 2026 AliasMode",
     "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "icon": ["icons/icon.ico"],

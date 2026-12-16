@@ -4,7 +4,17 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { CloudApiError } from "./cloud-client.ts";
+
+export function helperEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of [
+    "APPDATA", "HOME", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATH",
+    "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "XDG_DATA_HOME",
+  ]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
 
 /** OpenAI chat-completions message, the format DeepSeek, OpenRouter, Ollama and LM Studio all accept. */
 export interface AgentMessage {
@@ -14,7 +24,7 @@ export interface AgentMessage {
   tool_call_id?: string;
 }
 
-export type AgentStatus = "idle" | "running" | "paused" | "error";
+export type AgentStatus = "idle" | "running" | "error";
 
 export interface AgentConversation {
   id: string;
@@ -22,25 +32,21 @@ export interface AgentConversation {
   createdAt: string;
   updatedAt: string;
   status: AgentStatus;
-  /** "credits": AliasMode credits ran out; the run continues after a top-up. */
-  pauseReason?: "credits";
   error?: string;
-  /** Spent AliasMode credits in micro-USD (1,000,000 = $1). Own models cost nothing here. */
-  billedMicro: number;
   messages: AgentMessage[];
 }
 
 export type AgentConversationSummary = Omit<AgentConversation, "messages">;
 
 export interface AgentSettings {
-  source: "aliasmode" | "own";
+  source: "own";
   baseUrl?: string;
   model?: string;
   apiKey?: string;
 }
 
 export interface AgentSettingsView {
-  source: "aliasmode" | "own";
+  source: "own";
   baseUrl: string;
   model: string;
   hasKey: boolean;
@@ -67,7 +73,6 @@ export interface AgentChatRequest {
 
 export interface AgentChatResult {
   message: AgentMessage;
-  billedMicro?: number;
 }
 
 export type AgentChat = (request: AgentChatRequest, signal: AbortSignal) => Promise<AgentChatResult>;
@@ -77,9 +82,6 @@ export class AgentError extends Error {
     super(message);
   }
 }
-
-/** AliasMode credits ran out; the conversation pauses until the workspace tops up. */
-export class AgentCreditsError extends Error {}
 
 /** Results above this are cut: one page snapshot of a busy feed can be 100k+ characters. */
 export const TOOL_RESULT_MAX_CHARS = 40_000;
@@ -133,12 +135,10 @@ const LOCAL_TOOLS: AgentTool[] = [
 
 export interface AgentRunnerOptions {
   root: string;
-  /** Storage scope: the signed-in Cloud account, or "local". Undefined when signed out of Cloud. */
-  scope: () => string | undefined;
+  /** Storage scope; defaults to "local". */
+  scope?: () => string;
   /** Starts the MCP helper for one conversation; `filesDir` is its working folder (browser downloads land there). */
   openTools: (filesDir: string) => AgentToolSession;
-  /** Model provider: AliasMode credits (undefined without a Cloud account) or the user's own model. */
-  cloudChat?: () => AgentChat | undefined;
   ownChat?: (settings: Required<Pick<AgentSettings, "baseUrl" | "model">> & { apiKey?: string }) => AgentChat;
   trash: (operation: "list" | "restore", profileIds?: string[]) => Promise<unknown>;
   log?: (message: string) => void;
@@ -158,8 +158,7 @@ export class AgentRunner {
   constructor(private readonly options: AgentRunnerOptions) {}
 
   private dir(): string {
-    const scope = this.options.scope();
-    if (!scope) throw new AgentError("Sign in to AliasMode Cloud first", 401);
+    const scope = this.options.scope?.() || "local";
     return join(this.options.root, "agent", scope.replace(/[^a-zA-Z0-9-]/g, "_"));
   }
 
@@ -181,34 +180,32 @@ export class AgentRunner {
     try {
       const raw = JSON.parse(readFileSync(this.settingsPath(), "utf8"));
       return {
-        source: raw.source === "own" ? "own" : "aliasmode",
+        source: "own",
         ...(typeof raw.baseUrl === "string" ? { baseUrl: raw.baseUrl } : {}),
         ...(typeof raw.model === "string" ? { model: raw.model } : {}),
         ...(typeof raw.apiKey === "string" && raw.apiKey ? { apiKey: raw.apiKey } : {}),
       };
     } catch {
-      return { source: "aliasmode" };
+      return { source: "own" };
     }
   }
 
   settingsView(): AgentSettingsView {
     const settings = this.settings();
-    return { source: settings.source, baseUrl: settings.baseUrl ?? "", model: settings.model ?? "", hasKey: !!settings.apiKey };
+    return { source: "own", baseUrl: settings.baseUrl ?? "", model: settings.model ?? "", hasKey: !!settings.apiKey };
   }
 
   /** `apiKey` undefined keeps the saved key; an empty string removes it. */
   saveSettings(input: unknown): AgentSettingsView {
     const body = (input ?? {}) as Record<string, unknown>;
-    if (body.source !== "aliasmode" && body.source !== "own") throw new AgentError("Choose a model source");
+    if (body.source !== undefined && body.source !== "own") throw new AgentError("Only your own OpenAI-compatible model is supported");
     const current = this.settings();
     const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim().replace(/\/+$/, "") : current.baseUrl;
     const model = typeof body.model === "string" ? body.model.trim() : current.model;
-    if (body.source === "own") {
-      if (!baseUrl || !/^https?:\/\//.test(baseUrl)) throw new AgentError("Enter the model server URL, for example http://localhost:11434/v1");
-      if (!model) throw new AgentError("Enter the model name");
-    }
+    if (!baseUrl || !/^https?:\/\//.test(baseUrl)) throw new AgentError("Enter the model server URL, for example http://localhost:11434/v1");
+    if (!model) throw new AgentError("Enter the model name");
     const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : current.apiKey;
-    const next: AgentSettings = { source: body.source, ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}), ...(apiKey ? { apiKey } : {}) };
+    const next: AgentSettings = { source: "own", baseUrl, model, ...(apiKey ? { apiKey } : {}) };
     writeJson(this.settingsPath(), next, true);
     return this.settingsView();
   }
@@ -262,7 +259,6 @@ export class AgentRunner {
       createdAt: now,
       updatedAt: now,
       status: "idle",
-      billedMicro: 0,
       messages: [{ role: "user", content: text }],
     };
     this.save(conversation);
@@ -315,19 +311,15 @@ export class AgentRunner {
   }
 
   private launch(conversation: AgentConversation): AgentConversation {
-    if (this.closing || this.pauses) throw new AgentError("The agent is paused while AliasMode changes accounts or shuts down", 409);
+    if (this.closing || this.pauses) throw new AgentError("The agent is paused while AliasMode shuts down", 409);
     const chat = this.chat();
     const controller = new AbortController();
     conversation.status = "running";
-    delete conversation.pauseReason;
     delete conversation.error;
     this.save(conversation);
     const done = this.loop(conversation, chat, controller.signal)
       .catch((error) => {
-        if (error instanceof AgentCreditsError) {
-          conversation.status = "paused";
-          conversation.pauseReason = "credits";
-        } else if (controller.signal.aborted) {
+        if (controller.signal.aborted) {
           conversation.status = "idle";
         } else {
           conversation.status = "error";
@@ -348,13 +340,10 @@ export class AgentRunner {
 
   private chat(): AgentChat {
     const settings = this.settings();
-    if (settings.source === "own") {
-      if (!settings.baseUrl || !settings.model || !this.options.ownChat) throw new AgentError("Set up your own model in Agent settings");
-      return this.options.ownChat({ baseUrl: settings.baseUrl, model: settings.model, apiKey: settings.apiKey });
+    if (!settings.baseUrl || !settings.model || !this.options.ownChat) {
+      throw new AgentError("Set up your own model in Agent settings");
     }
-    const chat = this.options.cloudChat?.();
-    if (!chat) throw new AgentError("Sign in to AliasMode Cloud to use AliasMode credits, or set up your own model in Agent settings", 401);
-    return chat;
+    return this.options.ownChat({ baseUrl: settings.baseUrl, model: settings.model, apiKey: settings.apiKey });
   }
 
   private helper(id: string): AgentToolSession {
@@ -403,7 +392,6 @@ export class AgentRunner {
           },
         })),
       }, signal);
-      conversation.billedMicro += result.billedMicro ?? 0;
       const calls = result.message.tool_calls?.filter((call) => call?.function?.name) ?? [];
       conversation.messages.push({
         role: "assistant",
@@ -715,21 +703,5 @@ export function ownModelChat(
     const message = body?.choices?.[0]?.message;
     if (!message) throw new AgentError("Your model server sent no answer", 502);
     return { message };
-  };
-}
-
-/** AliasMode credits: Cloud forwards to the agent model and charges the free allowance, then the wallet. */
-export function cloudChat(call: (body: unknown, signal: AbortSignal) => Promise<any>): AgentChat {
-  return async (request, signal) => {
-    let body: any;
-    try {
-      body = await call({ messages: request.messages, tools: request.tools }, signal);
-    } catch (error) {
-      if (error instanceof CloudApiError && error.status === 402) throw new AgentCreditsError(error.message);
-      throw error;
-    }
-    const message = body?.choices?.[0]?.message;
-    if (!message) throw new AgentError("The AliasMode agent model sent no answer", 502);
-    return { message, billedMicro: Number(body?.aliasmode?.billedMicro) || 0 };
   };
 }

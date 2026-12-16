@@ -40,12 +40,11 @@ tauri-plugin-single-instance = "=2.4.3"
 tauri-plugin-updater = { version = "=2.10.1", default-features = false, features = ["native-tls", "zip"] }
 tokio = { version = "1.48.0", features = ["sync", "time"] }
 url = "2.5.7"
-zeroize = "1.8.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
   "Win32_Foundation",
-  "Win32_Security_Credentials",
+  "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
   "Win32_System_JobObjects",

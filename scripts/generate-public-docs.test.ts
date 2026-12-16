@@ -111,7 +111,7 @@ test("every documented operation is recognised by the real handlers with the doc
   const call = async (operationId: string, req: Request) => {
     const users = await handleUserApi(req, launcher, store);
     const handler = users ? "handleUserApi" : "handleRequest";
-    // The dashboard server routes new-identity with its Cloud context before handleRequest.
+    // The dashboard server routes new-identity before handleRequest.
     const browser = new URL(req.url).pathname.endsWith("/new-identity")
       ? handleNewIdentityRequest(req, { launcher, store })
       : handleRequest(req, launcher, store);
@@ -170,8 +170,8 @@ test("MCP catalogs list the expected tools", () => {
   expect(released.aliasModeTools.map((tool: any) => tool.name)).toEqual(BETA42_ALIASMODE_TOOLS);
   expect(current.status).toBe("source");
   expect(current.playwrightToolAvailability).toBe("listed-before-selection");
-  expect(current.aliasModeTools.length).toBe(30);
-  expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_profiles_replace_proxies");
+  expect(current.aliasModeTools.length).toBe(29);
+  expect(current.aliasModeTools.map((tool: any) => tool.name)).not.toContain("aliasmode_profiles_replace_proxies");
   expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_profile_update");
   expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_mihomo_status");
   expect(current.aliasModeTools.map((tool: any) => tool.name)).toContain("aliasmode_proxy_subscriptions_add");

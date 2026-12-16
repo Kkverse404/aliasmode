@@ -32,7 +32,6 @@ export interface BuiltInPluginContext {
   store: ProfileStore;
   launcher: Launcher;
   appConfig?: AppConfigStore;
-  isSharedMode?: () => boolean;
   log: (msg: string) => void;
 }
 
@@ -84,7 +83,6 @@ export class BuiltInPluginHost {
     this.ctx = {
       ...ctx,
       appConfig: resolvedConfig,
-      isSharedMode: ctx.isSharedMode ?? (() => resolvedConfig?.read().mode === "cloud"),
     };
     this.appConfig = resolvedConfig;
     for (const def of definitions) {

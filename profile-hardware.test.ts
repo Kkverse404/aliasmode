@@ -3,7 +3,6 @@ import { buildNewProfile } from "./create.ts";
 import { deriveFingerprintFlags, editedProfileHardware, generateProfileHardware } from "./fingerprint.ts";
 import { firefoxLaunchConfig } from "./firefox-config.ts";
 import { parseExport, serializeAdsTxt, serializeXlsxRows } from "./parse.ts";
-import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
 import { ProfileStore } from "./store.ts";
 
 const cloakProfile = () => {
@@ -65,34 +64,6 @@ test("a typed count reaches every engine, and Chromium 155 shows at most this co
   expect(editedProfileHardware(cloak, undefined)).toEqual(generateProfileHardware(cloak.fingerprintSeed));
   expect(editedProfileHardware(beta, undefined)).toBeUndefined();
   expect(editedProfileHardware(firefox, undefined)).toBeUndefined();
-});
-
-test("Cloud carries typed cores for Firefox and Chromium 155 in their own schema versions", () => {
-  // Without the stored identity a new profile now has (which travels in V5), the runtime alone is V3.
-  const { identity: _identity, ...made } = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
-  const beta = { ...made, hardware: { cores: 6 } };
-  const betaPayload = encodePortableProfile(beta);
-  expect(betaPayload).toMatchObject({ schemaVersion: 3, profile: { hardware: { cores: 6 } } });
-  expect(decodePortableProfile(betaPayload).profile.hardware).toEqual({ cores: 6 });
-  const firefox = { ...buildNewProfile({ engine: "firefox", platformOs: "windows" }, () => false), hardware: { cores: 6 } };
-  const firefoxPayload = encodePortableProfile(firefox);
-  expect(firefoxPayload).toMatchObject({ schemaVersion: 2, profile: { hardware: { cores: 6 } } });
-  expect(decodePortableProfile(firefoxPayload).profile.hardware).toEqual({ cores: 6 });
-});
-
-test("Cloud carries stored hardware in schema V4, which older clients reject", () => {
-  const profile = cloakProfile();
-  const payload = encodePortableProfile(profile);
-  expect(payload.schemaVersion).toBe(4);
-  expect(payload.profile).toMatchObject({ hardware: profile.hardware });
-  expect(decodePortableProfile(payload).profile.hardware).toEqual(profile.hardware);
-
-  // The version and the content must agree in both directions.
-  expect(() => decodePortableProfile({ ...payload, schemaVersion: 1 } as any)).toThrow("unsupported portable profile payload");
-  const { hardware: _hardware, ...withoutHardware } = payload.profile as any;
-  expect(() => decodePortableProfile({ ...payload, profile: withoutHardware } as any)).toThrow("unsupported portable profile payload");
-  expect(() => decodePortableProfile({ ...payload, profile: { ...payload.profile, hardware: { cores: "8" } } } as any))
-    .toThrow("unsupported portable profile payload");
 });
 
 test("export and import keep stored hardware", () => {

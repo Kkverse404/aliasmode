@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { buildNewProfile, type NewProfileInput } from "./create.ts";
 import { waitForHostGpu } from "./host-gpu.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
@@ -12,9 +12,8 @@ import {
   detectHostTunBypass,
   mihomoKernelStatus,
 } from "./mihomo-runtime.ts";
-import { isLoopbackServerHost, isMihomoProxyType, normalizeMihomoScheme, normalizeMihomoUriScheme } from "./mihomo-uri.ts";
+import { isLoopbackServerHost, normalizeMihomoUriScheme } from "./mihomo-uri.ts";
 import type { AppConfigStore } from "./app-config.ts";
-import { decodePortableProfile } from "./portable-profile.ts";
 import { flattenProxyChain } from "./mihomo-config.ts";
 import {
   isMihomoProxy,
@@ -23,7 +22,6 @@ import {
   parseProxySpec,
   proxyHostPort,
   proxyIdentityKey,
-  proxyLegacyString,
   proxyRedactedLabel,
   type ProxyInput,
 } from "./proxy.ts";
@@ -38,28 +36,18 @@ import {
 import type { ProxyPoolNode, ProxySpec, ProxySubscription } from "./types.ts";
 import type { ProxyScope } from "./proxy-tools-types.ts";
 import type { StatePaths } from "./paths.ts";
-import type { CloudConnectionRuntime } from "./cloud-connection.ts";
-import { CloudApiError } from "./cloud-client.ts";
-import {
-  CloudProfileEditor,
-  CloudProfileEditorError,
-  applyProfileEdits,
-} from "./cloud-profile-editor.ts";
-import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
+import { applyProfileEdits, ProfileEditError } from "./profile-edit.ts";
 import {
   BrowserLaunchError,
   type BrowserOpenOptions,
   type Launcher,
 } from "./launcher.ts";
 import type { LifecycleAdmissionController } from "./lifecycle-admission.ts";
-import type { RemoteCoordinator } from "./remote.ts";
-import { ProxyReplacementInputError, runProxyReplacements } from "./proxy-replacements.ts";
 import { NewIdentityError, startNewIdentity } from "./new-identity.ts";
 import type { ProfileStore } from "./store.ts";
 import { CREDENTIAL_FIELDS, LOG_READ_BYTES, maskProfiles, maskSecrets, maskableSecrets } from "./script-secrets.ts";
-import type { ScriptLibrary, ScriptRun, ScriptSupervisor } from "./scripts.ts";
+import type { ScriptInput, ScriptLibrary, ScriptRun, ScriptSupervisor } from "./scripts.ts";
 import type { Scheduler } from "./scheduler.ts";
-import type { ScriptInput } from "./contracts/cloud-v1.ts";
 
 export const AGENT_CONTROL_PROTOCOL = "aliasmode-agent-v1";
 export const AGENT_CONTROL_PATH = "/api/agent/v1/connect";
@@ -105,9 +93,6 @@ export interface AgentControlDeps {
   paths?: StatePaths;
   appConfig?: AppConfigStore;
   firefoxCall?: (owner: FirefoxOwner, operation: string, payload: Record<string, unknown>) => Promise<unknown>;
-  remote?: RemoteCoordinator | null;
-  cloudBrowser?: CloudBrowserLifecycle;
-  cloudConnection?: CloudConnectionRuntime;
   protectedProfiles?: ProtectedProfileGuard;
   maitian?: MaitianAgentBridge;
   subscriptionFetch?: typeof fetch;
@@ -147,8 +132,6 @@ type SafeProfile = {
   capabilities?: readonly string[];
   debugPort?: number;
   headless?: boolean;
-  expectedVersion?: number;
-  permission?: "view" | "edit";
   protectedByMaitian?: boolean;
   maitianAccounts?: string[];
 };
@@ -255,13 +238,13 @@ function agentError(code: string, message: string): AgentControlError {
 }
 
 function errorResponse(id: number, error: unknown): AgentControlResponse {
-  if (error instanceof AgentControlError || error instanceof ProxyReplacementInputError) {
+  if (error instanceof AgentControlError) {
     return {
       protocol: AGENT_CONTROL_PROTOCOL,
       id,
       ok: false,
       error: {
-        code: error instanceof AgentControlError ? error.code : "invalid_request",
+        code: error.code,
         message: sanitizeAgentErrorMessage(error.message),
       },
     };
@@ -531,8 +514,6 @@ export class AgentControlSession {
     switch (method) {
       case "profiles.list":
         return { profiles: await this.listProfiles() };
-      case "profiles.replaceProxies":
-        return await this.replaceProfileProxies(params);
       case "profiles.create":
         return await this.createProfile(params);
       case "profiles.update":
@@ -595,12 +576,6 @@ export class AgentControlSession {
         this.schedules().remove(scheduleId);
         return { scheduleId, deleted: true as const };
       }
-      case "mcp.connectors.create":
-        return await this.createMcpConnector(stringParam(params, "label"));
-      case "mcp.connectors.list":
-        return await this.listMcpConnectors();
-      case "mcp.connectors.revoke":
-        return await this.revokeMcpConnector(stringParam(params, "connectorId"));
       case "maitian.matrix":
       case "maitian.account":
       case "maitian.episode":
@@ -672,16 +647,6 @@ export class AgentControlSession {
     return guard;
   }
 
-  private isCloudMode(): boolean {
-    return Boolean(this.deps.cloudBrowser || this.deps.appConfig?.read().mode === "cloud");
-  }
-
-  private assertLocalOnlyProxyFeature(feature: string): void {
-    if (this.isCloudMode() || this.deps.remote) {
-      throw agentError("invalid_request", `${feature} is available only in Local mode`);
-    }
-  }
-
   private safeSubscription(sub: ProxySubscription) {
     return {
       id: sub.id,
@@ -751,7 +716,6 @@ export class AgentControlSession {
   }
 
   private async mihomoStatus() {
-    this.assertLocalOnlyProxyFeature("Mihomo status");
     const runtimeRoot = this.deps.paths?.browser ?? defaultMihomoRuntimeRoot();
     const status = mihomoKernelStatus(runtimeRoot, process.env, process.platform, process.arch, { redactPath: true });
     const hostTun = await detectHostTunBypass();
@@ -768,12 +732,10 @@ export class AgentControlSession {
   }
 
   private listProxySubscriptions() {
-    this.assertLocalOnlyProxyFeature("Proxy subscriptions");
     return this.deps.store.listProxySubscriptions().map((sub) => this.safeSubscription(sub));
   }
 
   private async addProxySubscriptionOrNodes(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy subscriptions");
     const hasUrl = params.url !== undefined;
     const hasContent = params.content !== undefined;
     if (hasUrl === hasContent) {
@@ -879,7 +841,6 @@ export class AgentControlSession {
   }
 
   private async refreshProxySubscription(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy subscriptions");
     const id = stringParam(params, "subscriptionId");
     const existing = this.deps.store.getProxySubscription(id);
     if (!existing) throw agentError("not_found", `subscription ${id} was not found`);
@@ -947,7 +908,6 @@ export class AgentControlSession {
   }
 
   private deleteProxySubscription(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy subscriptions");
     const id = stringParam(params, "subscriptionId");
     const removeNodes = optionalBooleanParam(params, "removeNodes", true);
     const subNodes = this.deps.store.listProxyNodes(id);
@@ -965,7 +925,6 @@ export class AgentControlSession {
   }
 
   private listProxyPoolNodes(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy pool");
     const subFilter = optionalStringParam(params, "subscriptionId");
     const statusFilter = optionalStringParam(params, "status");
     if (statusFilter !== undefined && !VALID_POOL_NODE_STATUSES.has(statusFilter)) {
@@ -1022,7 +981,6 @@ export class AgentControlSession {
   }
 
   private async checkProxyPoolNodes(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy pool check");
     const preProxy = this.resolveAgentPreProxy(params);
     const preProxyNodeId = typeof params.preProxyNodeId === "string" ? params.preProxyNodeId.trim() : "";
     const includeRisk = optionalBooleanParam(params, "includeRisk", true);
@@ -1131,7 +1089,6 @@ export class AgentControlSession {
   }
 
   private async assignProxyPoolNodes(params: Record<string, unknown>) {
-    this.assertLocalOnlyProxyFeature("Proxy pool assign");
     const rawIds = stringIdArrayParam(params, "nodeIds", true);
     const preProxy = this.resolveAgentPreProxy(params);
     const preProxyNodeId = typeof params.preProxyNodeId === "string" ? params.preProxyNodeId.trim() : "";
@@ -1252,15 +1209,6 @@ export class AgentControlSession {
     return { assigned, skipped, failed, skippedFailedNodes, results };
   }
 
-  private assertCloudAllowedProxy(proxy: ProxySpec | null | undefined): void {
-    if (!proxy) return;
-    for (const hop of flattenProxyChain(proxy)) {
-      if (hop.mode === "local-clash") {
-        throw agentError("invalid_request", "Local Clash proxy is only available in Local mode");
-      }
-    }
-  }
-
   private assertNoProxySelfLoop(base: ProxySpec, preProxy: ProxySpec): void {
     const { preProxy: _existingPre, ...basePrimary } = base;
     const baseKey = proxyIdentityKey(basePrimary);
@@ -1296,9 +1244,6 @@ export class AgentControlSession {
     }
 
     const usesLocalOnlyBinding = proxyMode !== undefined || hasNodeId || hasUri || preProxyMode !== undefined || hasPreNodeId;
-    if (usesLocalOnlyBinding) {
-      this.assertLocalOnlyProxyFeature("Proxy pool / Mihomo profile binding");
-    }
 
     const primaryCount = Number(hasInlineProxy) + Number(hasProxyFrom) + Number(hasNodeId) + Number(hasUri);
     if (primaryCount > 1) {
@@ -1482,54 +1427,7 @@ export class AgentControlSession {
     return { profileId, scriptId };
   }
 
-  private cloudMcpConnection(): { connection: CloudConnectionRuntime; deviceId: string } {
-    const connection = this.deps.cloudConnection;
-    const deviceId = connection?.deviceId();
-    if (!connection || !deviceId) {
-      throw agentError("cloud_unavailable", "Sign in to AliasMode Cloud on this device first");
-    }
-    return { connection, deviceId };
-  }
-
-  private async createMcpConnector(label: string) {
-    const { connection, deviceId } = this.cloudMcpConnection();
-    const created = await connection.client.createMcpConnector(label);
-    return {
-      connectorId: created.connector.id,
-      deviceId,
-      url: connection.client.remoteMcpUrl(deviceId),
-      token: created.token,
-    };
-  }
-
-  private async listMcpConnectors() {
-    const { connection, deviceId } = this.cloudMcpConnection();
-    const listed = await connection.client.listMcpConnectors();
-    return {
-      deviceId,
-      url: connection.client.remoteMcpUrl(deviceId),
-      connectors: listed.connectors,
-    };
-  }
-
-  private async revokeMcpConnector(connectorId: string) {
-    const { connection } = this.cloudMcpConnection();
-    await connection.client.revokeMcpConnector(connectorId);
-    return { connectorId, revoked: true as const };
-  }
-
-  private async replaceProfileProxies(params: Record<string, unknown>) {
-    if (!this.deps.cloudBrowser) {
-      throw agentError("cloud_unavailable", "Switch to AliasMode Cloud and sign in on this device first");
-    }
-    const { connection } = this.cloudMcpConnection();
-    return runProxyReplacements(connection.client, params);
-  }
-
   private async updateProfile(params: Record<string, unknown>) {
-    if (!this.deps.cloudBrowser && this.deps.remote) {
-      throw agentError("cloud_unavailable", "Switch to AliasMode Cloud and sign in on this device first");
-    }
     const profileId = stringParam(params, "profileId");
     const protectedState = this.protectedPolicy(profileId);
     if (protectedState) {
@@ -1548,36 +1446,24 @@ export class AgentControlSession {
       throw agentError("invalid_request", "proxyMode=node requires a non-empty proxy");
     }
     let override = this.resolveAgentProfileProxyOverride(params, hasNonEmptySetProxy);
-    let cloudProxyFromSpec: ProxySpec | null | undefined;
     if (params.proxyFrom !== undefined) {
       const proxy = await this.proxyOf(stringParam(params, "proxyFrom"));
       if (params.proxyMode === "node" && !proxy) {
         throw agentError("invalid_request", "proxyMode=node cannot copy an empty proxy from proxyFrom");
       }
-      if (!this.isCloudMode()) {
-        // Preserve full ProxySpec (including preProxy & mihomo) in Local mode (P1-3 fix).
-        let cloned = proxy ? structuredClone(proxy) : null;
-        if (override.preProxyAction === "set" && override.preProxy) {
-          if (!cloned || cloned.mode === "local-clash") {
-            throw agentError("invalid_request", "pre-proxy requires a primary proxy node");
-          }
-          this.assertNoProxySelfLoop(cloned, override.preProxy);
-          cloned = normalizeProxySpec({ ...cloned, preProxy: override.preProxy })!;
-        } else if (override.preProxyAction === "clear" && cloned?.preProxy) {
-          const { preProxy: _removed, ...rest } = cloned;
-          cloned = normalizeProxySpec(rest)!;
+      // Preserve full ProxySpec (including preProxy & mihomo).
+      let cloned = proxy ? structuredClone(proxy) : null;
+      if (override.preProxyAction === "set" && override.preProxy) {
+        if (!cloned || cloned.mode === "local-clash") {
+          throw agentError("invalid_request", "pre-proxy requires a primary proxy node");
         }
-        override = { applied: true, proxy: cloned, preProxyAction: "keep", preProxy: null };
-      } else {
-        this.assertCloudAllowedProxy(proxy);
-        if (proxy && (proxy.preProxy || (proxy.mihomo && !proxy.uri && isMihomoProxyType(proxy.type)))) {
-          throw agentError("invalid_request", "Cloud profiles do not support copying chained or URI-less native Mihomo proxies");
-        }
-        // Preserve full ProxySpec (including sanitized mihomo fields) on Cloud proxyFrom, aligned with createProfile (R10 P2-8 fix).
-        cloudProxyFromSpec = proxy ? structuredClone(proxy) : null;
-        set.proxy = proxy ? proxyLegacyString(proxy) : "";
-        if (proxy) set.proxyType = proxy.type;
+        this.assertNoProxySelfLoop(cloned, override.preProxy);
+        cloned = normalizeProxySpec({ ...cloned, preProxy: override.preProxy })!;
+      } else if (override.preProxyAction === "clear" && cloned?.preProxy) {
+        const { preProxy: _removed, ...rest } = cloned;
+        cloned = normalizeProxySpec(rest)!;
       }
+      override = { applied: true, proxy: cloned, preProxyAction: "keep", preProxy: null };
     }
     const stringFields = ["name", "group", "platform", "username", "password", "email", "emailPassword", "twofa", "proxy", "proxyType", "resolution"];
     if (!Object.keys(set).length && !override.applied && override.preProxyAction === "keep") {
@@ -1591,40 +1477,7 @@ export class AgentControlSession {
           : false;
       if (!valid) throw agentError("invalid_request", `invalid editable field: ${field}`);
     }
-    if (this.isCloudMode()) {
-      if (override.applied) this.assertCloudAllowedProxy(override.proxy);
-      if (typeof set.proxyType === "string" && set.proxyType.trim().toLowerCase() === "local-clash") {
-        throw agentError("invalid_request", "Local Clash proxy is only available in Local mode");
-      }
-      if (typeof set.proxy === "string" && set.proxy.trim()) {
-        let parsedSetProxy: ProxySpec | null = null;
-        try {
-          parsedSetProxy = parseProxySpec(set.proxyType ?? "http", set.proxy);
-        } catch {}
-        this.assertCloudAllowedProxy(parsedSetProxy);
-      }
-      if (!this.deps.cloudBrowser) {
-        throw agentError("cloud_unavailable", "Sign in to AliasMode Cloud on this device first");
-      }
-    }
-    if (!this.deps.cloudBrowser) {
-      return this.updateLocalProfile(profileId, set, override);
-    }
-    const { connection } = this.cloudMcpConnection();
-    try {
-      const cloudSet = cloudProxyFromSpec !== undefined
-        ? { ...set, proxy: cloudProxyFromSpec }
-        : set;
-      const editor = new CloudProfileEditor(connection.client, this.deps.store, this.deps.timezoneFetch);
-      await editor.save(profileId, params.expectedVersion as number, cloudSet);
-      return { profileId, updated: true as const };
-    } catch (error) {
-      if (error instanceof CloudApiError) throw agentError(error.code, error.message);
-      if (error instanceof CloudProfileEditorError) {
-        throw agentError(error.status === 409 ? "conflict" : "invalid_request", error.message);
-      }
-      throw error;
-    }
+    return this.updateLocalProfile(profileId, set, override);
   }
 
   private async updateLocalProfile(
@@ -1712,50 +1565,6 @@ export class AgentControlSession {
 
   private async listProfiles(): Promise<SafeProfile[]> {
     await this.deps.launcher.reconcileOrphans();
-    if (this.deps.cloudBrowser) {
-      const roster = await this.deps.cloudBrowser.listRoster();
-      return roster.profiles.map((profile) => {
-        const launch = this.deps.store.getLaunch(profile.id);
-        const localCached = this.deps.store.getProfile(profile.id);
-        let safeCloudProxy: string | null | undefined = profile.proxy;
-        if (profile.proxy && localCached?.proxy && isMihomoProxy(localCached.proxy)) {
-          safeCloudProxy = proxyRedactedLabel(localCached.proxy);
-        } else if (typeof profile.proxy === "string") {
-          const mihomoMatch = profile.proxy.match(/^(vless|vmess|trojan|ss|shadowsocks|hysteria2|hy2|tuic|wireguard|wg|anytls|snell|ssr|hysteria|ssh|mieru):\/\//i);
-          if (mihomoMatch) {
-            const canonicalScheme = normalizeMihomoScheme(mihomoMatch[1]!) ?? mihomoMatch[1]!.toLowerCase();
-            safeCloudProxy = `${canonicalScheme}-${createHash("sha256").update(profile.proxy).digest("hex").slice(0, 8)}`;
-          }
-        }
-        return {
-          id: profile.id,
-          name: profile.name,
-          group: profile.group,
-          platform: profile.platform ?? "",
-          tags: profile.tags,
-          proxy: safeCloudProxy,
-          expectedVersion: profile.version,
-          permission: profile.permission,
-          running: !!launch,
-          ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
-        };
-      });
-    }
-    if (this.deps.remote) {
-      const roster = await this.deps.remote.listRoster();
-      return roster.profiles.map((profile) => {
-        const launch = this.deps.store.getLaunch(profile.id);
-        return {
-          id: profile.id,
-          name: profile.name,
-          group: profile.group,
-          platform: profile.platform ?? "",
-          tags: profile.tags ?? [],
-          running: !!launch,
-          ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
-        };
-      });
-    }
     const hideRawPort = Boolean(this.deps.protectedProfiles);
     return this.deps.store.listProfiles().map((profile) => {
       const launch = this.deps.store.getLaunch(profile.id);
@@ -1789,12 +1598,6 @@ export class AgentControlSession {
 
   /** The full proxy of another profile, so the agent can reuse it without ever seeing the credentials. */
   private async proxyOf(profileId: string): Promise<ProxySpec | null> {
-    if (this.deps.cloudBrowser) {
-      const { connection } = this.cloudMcpConnection();
-      const authoritative = await connection.client.getProfile(profileId);
-      return decodePortableProfile(authoritative.payload).profile.proxy;
-    }
-    if (this.deps.remote) throw agentError("invalid_request", "proxyFrom is unavailable in legacy Remote mode");
     const profile = this.deps.store.getProfile(profileId);
     if (!profile) throw agentError("profile_not_found", `profile ${profileId} was not found`);
     return profile.proxy;
@@ -1805,15 +1608,6 @@ export class AgentControlSession {
     const temporary = params.temporary === true;
     if (input.proxy !== undefined && input.proxy !== null && (typeof input.proxy !== "object" || Array.isArray(input.proxy))) {
       throw agentError("invalid_request", "proxy must be a proxy object (use proxyUri for Mihomo share URIs)");
-    }
-    if (this.isCloudMode() && input.proxy && typeof input.proxy === "object") {
-      let normalizedCloudInput: ProxySpec | null = null;
-      try {
-        normalizedCloudInput = normalizeProxySpec(input.proxy as ProxyInput);
-      } catch (error) {
-        throw agentError("invalid_request", error instanceof Error ? error.message : "invalid proxy");
-      }
-      this.assertCloudAllowedProxy(normalizedCloudInput);
     }
     const hasInlineProxy = input.proxy !== undefined && input.proxy !== null
       && Object.keys(input.proxy as Record<string, unknown>).length > 0;
@@ -1827,12 +1621,6 @@ export class AgentControlSession {
       const proxy = await this.proxyOf(stringParam(params, "proxyFrom"));
       if (params.proxyMode === "node" && !proxy) {
         throw agentError("invalid_request", "proxyMode=node cannot copy an empty proxy from proxyFrom");
-      }
-      if (this.isCloudMode()) {
-        this.assertCloudAllowedProxy(proxy);
-        if (proxy && (proxy.preProxy || (proxy.mihomo && !proxy.uri && isMihomoProxyType(proxy.type)))) {
-          throw agentError("invalid_request", "Cloud profiles do not support copying chained or URI-less native Mihomo proxies");
-        }
       }
       input.proxy = proxy ? structuredClone(proxy) : null;
     } else if (params.proxyMode === "node" && input.proxy && typeof input.proxy === "object") {
@@ -1854,30 +1642,14 @@ export class AgentControlSession {
         input.proxy = normalizeProxySpec(rest)!;
       }
     }
-    let id: string;
-    if (this.deps.remote && input.chromiumRuntime) throw new Error("AliasMode Chromium is unavailable in legacy Remote mode");
-    if (this.deps.remote) {
-      id = (await this.deps.remote.createProfile(input as NewProfileInput)).id;
-    } else {
-      await waitForHostGpu();
-      const profile = buildNewProfile(input as NewProfileInput, (candidate) => !!this.deps.store.getProfile(candidate));
-      if (this.isCloudMode()) {
-        this.assertCloudAllowedProxy(profile.proxy);
-        if (!this.deps.cloudBrowser) {
-          throw agentError("cloud_unavailable", "Sign in to AliasMode Cloud on this device first");
-        }
-      }
-      if (profile.proxy) {
-        await attachTimezones([profile], this.deps.timezoneFetch, true).catch(() => {});
-        syncFirefoxTimezone(profile);
-      }
-      if (this.deps.cloudBrowser) {
-        id = (await this.deps.cloudBrowser.create(profile)).id;
-      } else {
-        this.deps.store.upsertProfile(profile);
-        id = profile.id;
-      }
+    await waitForHostGpu();
+    const profile = buildNewProfile(input as NewProfileInput, (candidate) => !!this.deps.store.getProfile(candidate));
+    if (profile.proxy) {
+      await attachTimezones([profile], this.deps.timezoneFetch, true).catch(() => {});
+      syncFirefoxTimezone(profile);
     }
+    this.deps.store.upsertProfile(profile);
+    const id = profile.id;
     if (temporary) this.deps.store.markAgentTemporary(id);
     return { id, temporary };
   }
@@ -1946,20 +1718,6 @@ export class AgentControlSession {
           return { ws: existing.ws, port: existing.debugPort, alreadyOpen, headless: existing.headless ?? false };
         }
 
-        if (this.deps.cloudBrowser) {
-          const result = await this.deps.cloudBrowser.open(profileId, startupUrls, options);
-          if (!result.ok || !result.ws || !result.port) {
-            throw agentError("open_failed", result.error ?? "Cloud browser open failed");
-          }
-          return { ws: result.ws, port: result.port, alreadyOpen: false, headless: options.headless ?? false, warning: result.warning };
-        }
-        if (this.deps.remote) {
-          const result = await this.deps.remote.open(profileId, startupUrls, false, options);
-          if (!result.ok || !result.ws || !result.port) {
-            throw agentError("open_failed", result.error ?? "remote browser open failed");
-          }
-          return { ws: result.ws, port: result.port, alreadyOpen: false, headless: options.headless ?? false, warning: result.warning };
-        }
         const result = await this.deps.launcher.start(profileId, startupUrls, options);
         const launch = this.deps.store.getLaunch(profileId);
         if (activeGuard && launch?.headless) {
@@ -2104,17 +1862,7 @@ export class AgentControlSession {
           this.openedEndpoints.delete(profileId);
           throw agentError("browser_changed", "The browser instance changed; the current browser was left open");
         }
-        let closed: boolean;
-        let sync: "complete" | "pending" | "conflict" | undefined;
-        if (this.deps.cloudBrowser) {
-          const result = await this.deps.cloudBrowser.close(profileId);
-          closed = result.closed;
-          if (result.closed) sync = result.sync;
-        } else if (this.deps.remote) {
-          closed = await this.deps.remote.close(profileId);
-        } else {
-          closed = await this.deps.launcher.stop(profileId);
-        }
+        const closed = await this.deps.launcher.stop(profileId);
         if (!closed) throw agentError("close_unconfirmed", `browser teardown is unconfirmed: ${profileId}`);
         this.stopCdpProxy(profileId);
 
@@ -2126,13 +1874,12 @@ export class AgentControlSession {
         }
         const temporary = this.deps.store.listAgentTemporary().includes(profileId);
         let deleted = false;
-        if (temporary && (sync === undefined || sync === "complete")) {
+        if (temporary) {
           deleted = await this.deleteClosedProfile(profileId);
         }
         return {
           profileId,
           closed: true as const,
-          ...(sync ? { sync } : {}),
           deleted,
         };
       },
@@ -2155,7 +1902,7 @@ export class AgentControlSession {
           throw agentError("profile_open", "close the profile before deleting it");
         }
         // A Local profile goes to Trash like the dashboard's Delete; only the user empties Trash.
-        if (!this.deps.cloudBrowser && !this.deps.remote && !this.deps.store.listAgentTemporary().includes(profileId)) {
+        if (!this.deps.store.listAgentTemporary().includes(profileId)) {
           return { profileId, deleted: this.deps.store.trashProfile(profileId) };
         }
         return { profileId, deleted: await this.deleteClosedProfile(profileId) };
@@ -2170,15 +1917,11 @@ export class AgentControlSession {
         result = await startNewIdentity({
           launcher: this.deps.launcher,
           store: this.deps.store,
-          remote: this.deps.remote,
-          cloudBrowser: this.deps.cloudBrowser,
-          cloudClient: this.deps.cloudConnection?.client,
           scriptBusy: (id) => this.deps.scripts?.runner.usesProfile(id) ?? false,
         }, profileId);
       } catch (error) {
-        if (error instanceof CloudApiError) throw agentError(error.code, error.message);
-        if (error instanceof NewIdentityError || error instanceof CloudProfileEditorError) {
-          const codes: Record<number, string> = { 400: "invalid_request", 404: "profile_not_found", 409: "conflict", 503: "cloud_unavailable" };
+        if (error instanceof NewIdentityError || error instanceof ProfileEditError) {
+          const codes: Record<number, string> = { 400: "invalid_request", 404: "profile_not_found", 409: "conflict" };
           throw agentError(codes[error.status] ?? "operation_failed", error.message);
         }
         throw error;
@@ -2196,31 +1939,6 @@ export class AgentControlSession {
   }
 
   private async deleteClosedProfile(profileId: string): Promise<boolean> {
-    if (this.deps.cloudBrowser) {
-      if (!this.deps.cloudConnection) throw agentError("cloud_unavailable", "Cloud connection is unavailable");
-      try {
-        const editor = new CloudProfileEditor(this.deps.cloudConnection.client, this.deps.store);
-        const expectedVersion = await editor.closedProfileVersion(profileId);
-        await this.deps.cloudConnection.client.trashProfile(profileId, { expectedVersion });
-        this.deps.store.clearAgentTemporary(profileId);
-        return true;
-      } catch (error) {
-        if (
-          error instanceof CloudProfileEditorError && error.status === 409 ||
-          error instanceof CloudApiError && error.status === 409 && error.code === "profile_open"
-        ) {
-          throw agentError("profile_open", "close the profile before deleting it");
-        }
-        throw error;
-      }
-    }
-    if (this.deps.remote) {
-      const result = await this.deps.remote.deleteProfiles([profileId]);
-      if (result.locked.includes(profileId)) throw agentError("profile_open", "close the profile before deleting it");
-      const deleted = result.deleted > 0;
-      if (deleted) this.deps.store.clearAgentTemporary(profileId);
-      return deleted;
-    }
     if (!this.deps.store.getProfile(profileId)) {
       this.deps.store.clearAgentTemporary(profileId);
       return false;

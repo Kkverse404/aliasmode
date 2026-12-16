@@ -51,7 +51,7 @@ const INSTALLATION_UNSAFE: &str = "AliasMode cannot safely update this installat
 #[cfg(target_os = "macos")]
 const INSTALLATION_UNSAFE: &str = "AliasMode cannot update this copy. Move AliasMode to the Applications folder and open it again, or run the install command again.";
 #[cfg(target_os = "linux")]
-const INSTALLATION_UNSAFE: &str = "AliasMode cannot update this copy. Close AliasMode and run the install command from aliasmode.com/download again.";
+const INSTALLATION_UNSAFE: &str = "AliasMode cannot update this copy. Close AliasMode and run the install command from https://github.com/Kkverse404/aliasmode/releases again.";
 const CLEANUP_FAILED: &str =
     "The update was not installed because AliasMode could not safely close browser services. The current version remains installed.";
 const INSTALL_FAILED: &str =
@@ -252,7 +252,7 @@ where
 }
 
 /// A proxy the operating system is configured to use, detected the same way
-/// the sidecar detects it for Cloud requests and engine downloads: the
+/// the sidecar detects it for engine downloads: the
 /// Windows per-user proxy settings first, then the conventional environment
 /// variables. Nothing detected (or a PAC-only configuration) means the
 /// update traffic connects directly, exactly as it did before.
