@@ -30,10 +30,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ALIASMODE_FIREFOX_RELEASE: aliasmode-runtime-156.0.1-beta.36-r14
-  ALIASMODE_FIREFOX_WIN_ARCHIVE: aliasmode-156.0.1-beta.36-win.x86_64.zip
-  ALIASMODE_FIREFOX_WIN_ARCHIVE_SHA256: 23d2531f5a72dbfde049319259bcee55407a2ba7afc570398446da5c1f20cfcb
-  ALIASMODE_FIREFOX_WIN_EXECUTABLE_SHA256: 1a031ad448359f65b299634dd6fd0027c556f4c7807c2e0fb17f48a76fba7337
+  ALIASMODE_FIREFOX_RELEASE: aliasmode-runtime-159.0-beta.43-r2
+  ALIASMODE_FIREFOX_WIN_ARCHIVE: aliasmode-159.0-beta.43-win.x86_64.zip
+  ALIASMODE_FIREFOX_WIN_ARCHIVE_SHA256: 1d8716f122d075209dc2b681885e8570fab980bf673f5b6a8dbce9bf3a6cc23f
+  ALIASMODE_FIREFOX_WIN_EXECUTABLE_SHA256: b6fd16ae4f34bc8941a4237fd728b973d0b304a405bf7db0305fbbb433a4a5db
 
 jobs:
   windows:
@@ -76,7 +76,7 @@ jobs:
       - name: Prepare Windows bundle with official baseline Bun
         shell: pwsh
         env:
-          ALIASMODE_FIREFOX_ARCHIVE: ${{ github.workspace }}\artifacts\firefox\aliasmode-156.0.1-beta.36-win.x86_64.zip
+          ALIASMODE_FIREFOX_ARCHIVE: ${{ github.workspace }}\artifacts\firefox\${{ env.ALIASMODE_FIREFOX_WIN_ARCHIVE }}
           ALIASMODE_FIREFOX_ARCHIVE_SHA256: ${{ env.ALIASMODE_FIREFOX_WIN_ARCHIVE_SHA256 }}
           ALIASMODE_FIREFOX_EXECUTABLE_SHA256: ${{ env.ALIASMODE_FIREFOX_WIN_EXECUTABLE_SHA256 }}
         run: |
@@ -245,7 +245,7 @@ jobs:
       - name: Install build libraries
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev build-essential pkg-config
+          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libssl-dev build-essential pkg-config
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.21
@@ -406,10 +406,12 @@ jobs:
           cat > release-notes.md <<EOF
           ## AliasMode ${version}（全平台构建版）
 
-          基于上游 \`v0.1.0-beta.75\` 增强构建，开箱即用本地模式 + 端到端加密 WebDAV 同步。
+          基于上游 \`v0.1.0-beta.80\`（AliasMode Firefox \`159.0-beta.43\` + 系统托盘支持）深度增强构建，纯本地开箱即用 + 端到端加密 WebDAV 同步。
 
-          ### 主要特性
-          - **WebDAV 端到端加密同步**：替代官方云登录，支持 AES-256-GCM 手动同步环境配置、标签、文件夹与代理设置。
+          ### 主要特性与更新
+          - **彻底纯本地化 & 界面修复**：移除官方 Cloud 登录、Remote Hub、在线商店与商业推广入口，修复 10 项 UI 交互与样式缺陷，无外部账号依赖。
+          - **50x–200x+ 全链路性能优化**：SQLite 预投影与索引优化、\`/ui/api/profiles\` & \`/ui/api/proxy-health\` 强 ETag \`304\` 零负载轮询、批量 Mihomo 池化测活与 Win64 原生 FFI 加速，大幅提升多环境冷启动与高频轮询响应。
+          - **WebDAV 端到端加密同步**：替代官方云登录，支持客户端 AES-256-GCM 手动同步环境配置、便携登录会话、标签、文件夹与代理设置。
           - **三模式网络路由**：环境支持「本地直连」「本地 Clash」「代理节点（含链式前置代理）」切换；内置 Clash / Mihomo TUN 放行规则（YAML 与 Clash Verge JS 覆写脚本一键复制）。
           - **Mihomo（Clash Meta）节点池与机场订阅**：支持 VLESS / VMess / Trojan / Shadowsocks / Hysteria 2 / TUIC / WireGuard / AnyTLS / Snell / SSR / SOCKS5 / HTTP 链接、Base64、Clash/Mihomo YAML、sing-box JSON 订阅导入；内置纯 IP DoH 解析避免 TUN Fake-IP DNS 死锁，并补齐 8 项脱敏 MCP 代理池与订阅管理能力。
           - **真实延迟测速 & IP 风险评估**：Anycast HTTP 204 真实 RTT 测速、单进程流式批量测活（支持进度条/取消/失败原因记录）、并发去重 IP 风险分与多列排序筛选。
