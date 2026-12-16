@@ -400,37 +400,186 @@ function parseDouyinReviewStruct(work) {
   return { auditStatus: "", auditReason: "" };
 }
 
-async function collectDouyinWorks(drv, tabId, title, id, pageCache, overallDeadline = Infinity, matchPolicy = undefined) {
+const DOUYIN_FALLBACK_STATUSES = [1, 2, 3, 4];
+
+function parseDouyinCreatorItemFallback(item, id) {
+  const rev = item.review || null;
+  const vis = item.visibility;
+  const st = item.status && typeof item.status === "object" ? item.status : null;
+  const revDetails = Array.isArray(rev?.details)
+    ? rev.details.map((d) => String(d?.text || d?.reason || d?.msg || "").trim()).filter(Boolean)
+    : [];
+  const revText = [...new Set([
+    String(rev?.status_desc || "").trim(),
+    String(rev?.reason || "").trim(),
+    ...revDetails,
+  ].filter(Boolean))].join("：");
+  const visText = typeof vis === "string"
+    ? vis.trim()
+    : vis && typeof vis === "object"
+      ? [...new Set([vis.label, vis.desc, vis.text, vis.type, vis.status].map((x) => String(x ?? "").trim()).filter(Boolean))].join("：")
+      : "";
+
+  let status = "未公开";
+  let auditStatus = "";
+  let auditReason = "";
+
+  if (st?.is_delete === true || vis === "deleted" || vis?.is_delete === true || /已删除|删除/.test(visText) || /已删除/.test(revText)) {
+    status = "已删除";
+    auditStatus = "deleted";
+    auditReason = revText || visText || "抖音作品已删除";
+  } else if (st?.is_prohibited === true || vis === "prohibited" || vis?.is_prohibited === true
+    || rev?.status === 3 || rev?.status === 4 || /未通过|不通过|下架|违规|禁|不适宜|封禁/.test(revText) || /不适宜|下架|违规/.test(visText)) {
+    status = "未公开";
+    auditStatus = "rejected";
+    auditReason = revText || visText || "抖音作品未通过审核/已下架";
+  } else if (st?.is_private === true || vis === "private" || vis === "self" || vis === "only_self" || vis === 2
+    || vis?.is_private === true || /仅自己可见|私密/.test(visText)) {
+    status = "未公开";
+    auditStatus = "private";
+    auditReason = revText || visText || "抖音作品仅自己可见";
+  } else if (rev?.status === 5 || /流量减少|限流|减少推荐|需优化/.test(revText)) {
+    status = "已发布";
+    auditStatus = "limited";
+    auditReason = revText || "作品流量减少，需优化";
+  } else if (st?.in_reviewing === true || /审核中/.test(revText)) {
+    status = "审核中";
+    auditStatus = "";
+    auditReason = revText;
+  } else {
+    status = "未公开";
+    auditStatus = "limited";
+    auditReason = revText || visText || "抖音作品已不在公开列表（已从创作者作品目录回查）";
+  }
+
+  const m = item.metrics || null;
+  const rawPlay = m?.play_count ?? m?.play ?? m?.views;
+  const statistics = rawPlay !== undefined && rawPlay !== null
+    ? {
+        play_count: rawPlay,
+        digg_count: m?.digg_count ?? m?.like_count ?? m?.likes ?? null,
+        comment_count: m?.comment_count ?? m?.comments ?? null,
+        collect_count: m?.collect_count ?? m?.favorite_count ?? m?.favorites ?? null,
+        share_count: m?.share_count ?? m?.shares ?? null,
+      }
+    : undefined;
+
+  return {
+    status,
+    time: null,
+    createTime: null,
+    matchedBy: "id",
+    url: "https://www.douyin.com/video/" + id,
+    awemeId: id,
+    ...(statistics ? { statistics } : {}),
+    auditStatus,
+    auditReason,
+    note: auditReason,
+  };
+}
+
+async function collectDouyinWorks(drv, tabId, title, id, pageCache, overallDeadline = Infinity, matchPolicy = undefined, getItemCatalog = undefined) {
   if (typeof title !== "string" || !title.trim()) throw new Error("抖音作品标题缺失");
   const candidates = [];
-  let cursor = "0";
-  const seen = new Set();
   const MAX_DOUYIN_PAGES = 200;
-  for (let pageNumber = 0; pageNumber < MAX_DOUYIN_PAGES; pageNumber++) {
-    if (Date.now() >= overallDeadline) throw new Error("抖音作品分页核对超时");
-    if (seen.has(cursor)) throw new Error("抖音分页游标重复，未完成作品核对");
-    seen.add(cursor);
-    const url = new URL(DOUYIN_WORKS_URL);
-    url.searchParams.set("max_cursor", cursor);
-    let pageRequest = pageCache?.get(cursor);
-    if (!pageRequest) {
-      pageRequest = waitForCreatorPage(drv, tabId, "douyin", url.href, expression(inspectDouyinJson, url.pathname, title), "限时内未读取到作品列表", overallDeadline);
-      if (pageCache) pageCache.set(cursor, pageRequest);
+  const MAX_FALLBACK_PAGES = 50;
+
+  const scanBucket = async (statusBucket, maxPages) => {
+    let cursor = "0";
+    const seen = new Set();
+    let scannedCount = 0;
+    for (let pageNumber = 0; pageNumber < maxPages; pageNumber++) {
+      if (Date.now() >= overallDeadline) {
+        if (statusBucket === 0) throw new Error("抖音作品分页核对超时");
+        return { ok: false, complete: false, scannedCount };
+      }
+      if (seen.has(cursor)) {
+        if (statusBucket === 0) throw new Error("抖音分页游标重复，未完成作品核对");
+        return { ok: false, complete: false, scannedCount };
+      }
+      seen.add(cursor);
+      const url = new URL(DOUYIN_WORKS_URL);
+      url.searchParams.set("status", String(statusBucket));
+      url.searchParams.set("max_cursor", cursor);
+      const cacheKey = `${statusBucket}:${cursor}`;
+      let pageRequest = pageCache?.get(cacheKey);
+      if (!pageRequest) {
+        pageRequest = waitForCreatorPage(drv, tabId, "douyin", url.href, expression(inspectDouyinJson, url.pathname, title), "限时内未读取到作品列表", overallDeadline);
+        if (pageCache) pageCache.set(cacheKey, pageRequest);
+      }
+      const page = await pageRequest;
+      if (page.status === "expired") return { ok: false, expired: true, reason: page.reason, complete: false, scannedCount };
+      if (page.status !== "ok") return { ok: false, reason: page.reason, complete: false, scannedCount };
+      scannedCount += page.data.works.length;
+      for (const work of page.data.works) {
+        if (id ? work.aweme_id === id : work.item_title === title) candidates.push(work);
+      }
+      if (id && candidates.length === 1) return { ok: true, complete: false, scannedCount };
+      if (!id && candidates.length > 1) return { ok: true, complete: false, scannedCount };
+      const more = page.data.hasMore;
+      if (more === false || more === 0) return { ok: true, complete: true, scannedCount };
+      if (more !== true && more !== 1) {
+        if (statusBucket === 0) throw new Error("抖音分页状态无法确认");
+        return { ok: false, complete: false, scannedCount };
+      }
+      if (page.data.cursor === undefined || page.data.cursor === null) {
+        if (statusBucket === 0) throw new Error("抖音分页缺少游标");
+        return { ok: false, complete: false, scannedCount };
+      }
+      cursor = String(page.data.cursor);
+      if (pageNumber === maxPages - 1) {
+        if (statusBucket === 0) throw new Error("抖音作品分页超过核对上限");
+        return { ok: true, complete: false, scannedCount };
+      }
     }
-    const page = await pageRequest;
-    if (page.status !== "ok") return { status: page.status === "expired" ? "未登录" : "出错", url: "", note: page.reason };
-    for (const work of page.data.works) {
-      if (id ? work.aweme_id === id : work.item_title === title) candidates.push(work);
+    return { ok: true, complete: false, scannedCount };
+  };
+
+  let matchedBucket = 0;
+  const primary = await scanBucket(0, MAX_DOUYIN_PAGES);
+  if (primary.expired) return { status: "未登录", url: "", note: primary.reason };
+  if (!primary.ok) return { status: "出错", url: "", note: primary.reason };
+
+  // Only probe non-status=0 buckets and /web/api/creator/item/list on demand when status=0 missed;
+  // normal accounts with all works in status=0 incur zero extra requests.
+  if (!candidates.length && (id || matchPolicy?.allowTitleBind !== false)) {
+    let allFallbackBucketsComplete = primary.complete;
+    for (const bucket of DOUYIN_FALLBACK_STATUSES) {
+      if (Date.now() >= overallDeadline) {
+        allFallbackBucketsComplete = false;
+        break;
+      }
+      const rb = await scanBucket(bucket, MAX_FALLBACK_PAGES);
+      if (rb.expired) return { status: "未登录", url: "", note: rb.reason };
+      if (!rb.ok || !rb.complete) allFallbackBucketsComplete = false;
+      if (candidates.length > 0) {
+        matchedBucket = bucket;
+        break;
+      }
     }
-    if (id && candidates.length === 1) break;
-    if (!id && candidates.length > 1) break;
-    const more = page.data.hasMore;
-    if (more === false || more === 0) break;
-    if (more !== true && more !== 1) throw new Error("抖音分页状态无法确认");
-    if (page.data.cursor === undefined || page.data.cursor === null) throw new Error("抖音分页缺少游标");
-    cursor = String(page.data.cursor);
-    if (pageNumber === MAX_DOUYIN_PAGES - 1) throw new Error("抖音作品分页超过核对上限");
+    if (!candidates.length && id && typeof getItemCatalog === "function") {
+      const catalog = await getItemCatalog();
+      const item = catalog?.map?.get(id);
+      if (item) {
+        return parseDouyinCreatorItemFallback(item, id);
+      }
+      if (primary.complete && primary.scannedCount > 0 && allFallbackBucketsComplete && catalog?.ok && catalog?.complete) {
+        const missingReason = "抖音作品已不在创作者中心全部作品列表（status=0/1/2/3/4 及 item/list），确认已删除或被平台下架移出";
+        return {
+          status: "已删除",
+          time: null,
+          createTime: null,
+          matchedBy: "id",
+          url: "https://www.douyin.com/video/" + id,
+          awemeId: id,
+          auditStatus: "deleted",
+          auditReason: missingReason,
+          note: missingReason,
+        };
+      }
+    }
   }
+
   if (!candidates.length) return { status: "状态未确认", url: "", note: "当前作品列表未找到精确匹配，无法判断作品状态" };
   if (candidates.length !== 1) return { status: "出错", url: "", note: "作品匹配不唯一" };
   const work = candidates[0];
@@ -462,7 +611,7 @@ async function collectDouyinWorks(drv, tabId, title, id, pageCache, overallDeadl
   }
   const details = work.status;
   const isScheduled = work.status_value === 140 || work.timer?.status === 0 || (time !== null && time > Date.now());
-  const status = details?.is_delete === true ? "已删除"
+  let status = details?.is_delete === true ? "已删除"
     : details?.is_prohibited === true || details?.is_private === true ? "未公开"
       : details?.is_delete !== false || details.is_private !== false || details.is_prohibited !== false ? "状态未确认"
         : isScheduled ? "定时"
@@ -470,8 +619,17 @@ async function collectDouyinWorks(drv, tabId, title, id, pageCache, overallDeadl
           : details.in_reviewing === true || work.status_value === 141 ? "审核中"
             : work.status_value === 102 && details.in_reviewing === false ? "已发布" : "状态未确认";
   const parsedAudit = parseDouyinReviewStruct(work);
-  const auditStatus = parsedAudit.auditStatus || (status === "已发布" ? "ok" : "");
-  const auditReason = parsedAudit.auditReason;
+  let auditStatus = parsedAudit.auditStatus || (status === "已发布" ? "ok" : "");
+  let auditReason = parsedAudit.auditReason;
+  if (!auditStatus && status === "状态未确认" && matchedBucket === 3) {
+    status = "未公开";
+    auditStatus = "rejected";
+    auditReason = "抖音作品位于未通过/下架状态列表（status=3）";
+  } else if (!auditStatus && status === "状态未确认" && matchedBucket === 4) {
+    status = "未公开";
+    auditStatus = "private";
+    auditReason = "抖音作品位于非公开/私密状态列表（status=4）";
+  }
   const note = status === "状态未确认"
     ? "作品已精确匹配，平台未提供完整的删除、私密、禁用、审核与发布状态证据"
     : auditReason;
@@ -664,13 +822,19 @@ function channelsPostToCard(post) {
   const isDisabled = !!post?.disableInfo?.isDisabled;
   const disableReason = String(post?.disableInfo?.reason || post?.disableInfo?.msg || "");
   const createTime = post?.createTime;
+  const apiStats = [];
+  if (post?.readCount != null) apiStats.push({ html: "eyes", text: String(post.readCount) });
+  if (post?.likeCount != null) apiStats.push({ html: "outlined-like", text: String(post.likeCount) });
+  if (post?.commentCount != null) apiStats.push({ html: "comment", text: String(post.commentCount) });
+  if (post?.forwardCount != null) apiStats.push({ html: "icon-share", text: String(post.forwardCount) });
+  if (post?.favCount != null) apiStats.push({ html: "thumb", text: String(post.favCount) });
   return {
     id,
     url,
     title,
     stateText: isDisabled ? "审核不通过" : (post?.status === 1 && post?.visibleType === 1 ? "已发布" : ""),
     text: desc,
-    stats: [],
+    stats: apiStats,
     channelsEvidence: {
       status: post?.status,
       visibleType: post?.visibleType,
@@ -683,63 +847,174 @@ function channelsPostToCard(post) {
   };
 }
 
-async function fetchXhsRemainingNotesInTab(drv, tabId, firstRequestUrl, firstData, targetId, overallDeadline) {
-  const baseNotes = Array.isArray(firstData.notes) ? [...firstData.notes] : [];
-  if (firstData.page === -1 || firstData.has_more === false) {
-    return { ...firstData, notes: baseNotes, page: -1, has_more: false };
+function triggerXhsPaginationStep(nudge) {
+  const bodyText = String(document.body?.innerText || "");
+  if (/扫码登录|请使用微信扫码|微信扫码登录|密码登录|验证码登录/.test(bodyText)) {
+    return { action: "expired", reason: "小红书翻页时页面提示重新登录" };
   }
-  if (targetId && baseNotes.some((n) => n.id === targetId)) {
-    return firstData;
+  if (/安全验证|滑块验证|人机验证/.test(bodyText)) {
+    return { action: "error", reason: "小红书翻页时触发安全验证" };
   }
-  const timeout = Math.max(5000, Math.min(45000, overallDeadline - Date.now()));
-  try {
-    const paged = await drv.evaluate(tabId, `(async () => {
-      if (typeof fetch !== "function") return { ok: false };
-      const u = new URL(${JSON.stringify(firstRequestUrl || "https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=0&tab=0")});
-      const seen = new Set([u.searchParams.get("page") || "0"]);
-      let nextPage = ${JSON.stringify(firstData.page)};
-      const targetId = ${JSON.stringify(targetId || "")};
-      const extra = [];
-      let completed = false;
-      let foundTarget = false;
-      for (let i = 0; i < 200; i++) {
-        if (nextPage === -1 || nextPage === null || nextPage === undefined) { completed = true; break; }
-        const cursorKey = String(nextPage);
-        if (seen.has(cursorKey)) break;
-        seen.add(cursorKey);
-        u.searchParams.set("page", cursorKey);
-        const resp = await fetch(u.pathname + u.search, { credentials: "include" });
-        if (!resp.ok) break;
-        const json = await resp.json();
-        if (json?.success !== true || !json.data || !Array.isArray(json.data.notes)) break;
-        extra.push(...json.data.notes);
-        if (targetId && json.data.notes.some((n) => n.id === targetId)) { foundTarget = true; break; }
-        nextPage = json.data.page;
-        if (nextPage === -1 || json.data.has_more === false || json.data.notes.length === 0) {
-          completed = nextPage === -1 || json.data.has_more === false;
-          break;
-        }
-      }
-      return { ok: true, extra, completed, foundTarget, nextPage };
-    })()`, timeout);
-    if (!paged?.ok) return firstData;
-    const seenIds = new Set();
-    const merged = [];
-    for (const note of [...baseNotes, ...(paged.extra || [])]) {
-      const key = note?.id ? String(note.id) : "";
-      if (key && seenIds.has(key)) continue;
-      if (key) seenIds.add(key);
-      merged.push(note);
+  const isVisible = (el) => {
+    if (!el) return false;
+    if (typeof el.getClientRects === "function" && !el.getClientRects().length) return false;
+    if (typeof getComputedStyle === "function") {
+      try {
+        const style = getComputedStyle(el);
+        if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
+      } catch {}
     }
-    return {
-      ...firstData,
-      notes: merged,
-      page: paged.completed ? -1 : (paged.nextPage ?? firstData.page),
-      has_more: paged.completed ? false : firstData.has_more,
-    };
-  } catch {
-    return firstData;
+    return true;
+  };
+  const isDisabled = (el) => {
+    let cur = el;
+    for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {
+      if (cur.disabled === true) return true;
+      if (typeof cur.getAttribute === "function") {
+        if (cur.getAttribute("disabled") !== null) return true;
+        if (cur.getAttribute("aria-disabled") === "true") return true;
+      }
+      const cls = typeof cur.className === "string" ? cur.className : "";
+      if (/(?:^|[\s_-])disabled(?:$|[\s_-])|is-disabled|pagination-disabled/i.test(cls)) return true;
+      const tag = cur.tagName;
+      if (tag === "LI" || tag === "UL" || tag === "NAV") break;
+    }
+    return false;
+  };
+
+  // 1. Pagination component mode (click "下一页" / next button / next page number)
+  const pagerContainers = [
+    ...document.querySelectorAll('[class*="pagination"], [class*="pager"], nav[aria-label*="page" i], nav[aria-label*="分页"], [role="navigation"][aria-label*="page" i], [role="navigation"][aria-label*="分页"]'),
+  ].filter((el) => {
+    const cls = typeof el.className === "string" ? el.className : "";
+    return !/(?:swiper|carousel|banner|slider)/i.test(cls);
+  });
+  let disabledNextFound = false;
+  for (const container of pagerContainers) {
+    if (!isVisible(container)) continue;
+    const candidates = [...container.querySelectorAll('button, a, li, [role="button"], span')].filter(isVisible);
+    const nextCandidate = candidates.find((el) => {
+      const text = String(el.innerText || el.textContent || "").trim();
+      const aria = String(el.getAttribute?.("aria-label") || el.getAttribute?.("title") || "").trim();
+      const cls = typeof el.className === "string" ? el.className : "";
+      return text === "下一页" || /^next$/i.test(text) || /下一页|next/i.test(aria)
+        || /(?:^|[\s_-])next(?:$|[\s_-])|btn-next|pagination-next/i.test(cls);
+    });
+    if (nextCandidate) {
+      const clickTarget = nextCandidate.querySelector?.("button, a") || nextCandidate;
+      if (isDisabled(nextCandidate) || isDisabled(clickTarget)) {
+        disabledNextFound = true;
+        continue;
+      }
+      if (typeof clickTarget.scrollIntoView === "function") clickTarget.scrollIntoView({ block: "center" });
+      clickTarget.click();
+      return { action: "clicked", mode: "pagination" };
+    }
+    const activeItem = candidates.find((el) => {
+      const cls = typeof el.className === "string" ? el.className : "";
+      const text = String(el.innerText || el.textContent || "").trim();
+      return /^\d+$/.test(text) && (el.getAttribute?.("aria-current") === "page" || /(?:^|[\s_-])active(?:$|[\s_-])|is-active|current/i.test(cls));
+    });
+    if (activeItem) {
+      const activeNum = Number(String(activeItem.innerText || activeItem.textContent || "").trim());
+      const nextNumItem = candidates.find((el) => {
+        const text = String(el.innerText || el.textContent || "").trim();
+        return text === String(activeNum + 1) && !isDisabled(el);
+      });
+      if (nextNumItem) {
+        const clickTarget = nextNumItem.querySelector?.("button, a") || nextNumItem;
+        if (typeof clickTarget.scrollIntoView === "function") clickTarget.scrollIntoView({ block: "center" });
+        clickTarget.click();
+        return { action: "clicked", mode: "pagination-number", targetPage: activeNum + 1 };
+      }
+      disabledNextFound = true;
+    }
   }
+  if (disabledNextFound) {
+    return { action: "exhausted", mode: "pagination", reason: "分页器已到达最后一页" };
+  }
+
+  // 2. Standalone "下一页" / "加载更多" button
+  const actionButtons = [...document.querySelectorAll('button, a, [role="button"]')].filter(isVisible);
+  const explicitNext = actionButtons.find((el) => {
+    const text = String(el.innerText || el.textContent || "").trim();
+    return /^(?:下一页|加载更多|查看更多|点击加载更多)$/.test(text);
+  });
+  if (explicitNext) {
+    if (isDisabled(explicitNext)) {
+      return { action: "exhausted", mode: "pagination", reason: "翻页按钮已禁用" };
+    }
+    if (typeof explicitNext.scrollIntoView === "function") explicitNext.scrollIntoView({ block: "center" });
+    explicitNext.click();
+    return { action: "clicked", mode: "load-more" };
+  }
+
+  // 3. Infinite-scroll mode: scroll `.note-card` list container(s) & window to trigger frontend signed XHR
+  const cards = [...document.querySelectorAll(".note-card")];
+  const lastCard = cards[cards.length - 1] || null;
+  if (lastCard && typeof lastCard.scrollIntoView === "function") {
+    lastCard.scrollIntoView({ block: "end" });
+  }
+  const scrollTargets = new Set();
+  let cur = lastCard?.parentElement || null;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const overflowY = typeof getComputedStyle === "function" ? getComputedStyle(cur)?.overflowY : "";
+    if (cur.scrollHeight > cur.clientHeight + 4 && (!overflowY || /(auto|scroll|overlay)/i.test(overflowY))) {
+      scrollTargets.add(cur);
+    }
+    cur = cur.parentElement;
+  }
+  if (document.scrollingElement) scrollTargets.add(document.scrollingElement);
+  if (document.documentElement) scrollTargets.add(document.documentElement);
+  if (document.body) scrollTargets.add(document.body);
+
+  let moved = false;
+  let maxScrollHeight = 0;
+  for (const el of scrollTargets) {
+    const sh = Number(el.scrollHeight) || 0;
+    const ch = Number(el.clientHeight) || 0;
+    if (sh > maxScrollHeight) maxScrollHeight = sh;
+    const before = Number(el.scrollTop) || 0;
+    if (nudge && sh > ch) {
+      el.scrollTop = Math.max(0, sh - ch - 160);
+      if (typeof Event === "function") el.dispatchEvent(new Event("scroll", { bubbles: true }));
+    }
+    el.scrollTop = sh;
+    if ((Number(el.scrollTop) || 0) !== before) moved = true;
+    if (typeof Event === "function") el.dispatchEvent(new Event("scroll", { bubbles: true }));
+    if (typeof WheelEvent === "function") {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: 600, bubbles: true, cancelable: true }));
+    }
+  }
+  if (typeof window !== "undefined") {
+    if (typeof window.scrollTo === "function") {
+      if (nudge && maxScrollHeight > 200) window.scrollTo(0, Math.max(0, maxScrollHeight - 200));
+      window.scrollTo(0, maxScrollHeight || 999999);
+    }
+    if (typeof Event === "function") window.dispatchEvent(new Event("scroll"));
+  }
+  const noMoreNodes = [...document.querySelectorAll('[class*="load-more"], [class*="loadmore"], [class*="no-more"], [class*="noMore"], [class*="sentinel"], [class*="bottom"], [class*="footer"], [class*="end"]')];
+  const hasNoMoreText = noMoreNodes.some((node) => {
+    if (!isVisible(node)) return false;
+    const t = String(node.innerText || node.textContent || "").trim();
+    return /^(?:没有更多(?:了|内容|笔记)?|暂无更多(?:内容|笔记)?|已加载全部|已经到底了|到底了)$/.test(t);
+  });
+  // Only scroll genuine load-more/sentinel anchors strictly following lastCard (never top headers or card footers).
+  const loadSentinels = [...document.querySelectorAll('[class*="load-more"], [class*="loadmore"], [class*="sentinel"]')].filter((node) => {
+    if (!isVisible(node) || typeof node.scrollIntoView !== "function") return false;
+    if (!lastCard) return true;
+    if (typeof lastCard.contains === "function" && lastCard.contains(node)) return false;
+    if (typeof lastCard.compareDocumentPosition === "function") {
+      const pos = lastCard.compareDocumentPosition(node);
+      return (pos & 4) !== 0 && (pos & 16) === 0;
+    }
+    return false;
+  });
+  const tailSentinel = loadSentinels[loadSentinels.length - 1];
+  if (tailSentinel) {
+    tailSentinel.scrollIntoView({ block: "end" });
+  }
+  return { action: "scrolled", mode: "scroll", cardCount: cards.length, moved, hasNoMoreText };
 }
 
 async function fetchChannelsRemainingPostsInTab(drv, tabId, firstPostData, firstList, targetUrl, overallDeadline) {
@@ -792,15 +1067,52 @@ async function fetchChannelsRemainingPostsInTab(drv, tabId, firstPostData, first
 
 async function captureManagerResponse(drv, tabId, platform, pageUrl, overallDeadline = Infinity, targetHint = "") {
   await drv.cdpSend(tabId, "Network.enable");
-  const responseIds = new Set();
+  const responseIds = new Map();
   const requestMeta = new Map();
   let firstRequestUrl = "";
   let firstRequestPostData = "";
+  let firstXhsTabParam = null;
+  let firstSettled = false;
+  const xhsEvents = [];
+  const xhsInFlight = new Set();
+  let xhsWaiter = null;
   let timer;
   let resolveResponse, rejectResponse;
   const response = new Promise((resolve, reject) => { resolveResponse = resolve; rejectResponse = reject; });
   const observed = response.then((data) => ({ data }), (error) => ({ error }));
-  timer = setTimeout(() => rejectResponse(new Error("限时内未收到作品接口响应")), Math.max(1, Math.min(55000, overallDeadline - Date.now())));
+  const deliverEvent = (ev) => {
+    if (!firstSettled) {
+      firstSettled = true;
+      if (ev.error) rejectResponse(ev.error);
+      else resolveResponse(ev.data);
+      return;
+    }
+    if (platform !== "xhs") return;
+    if (xhsWaiter) {
+      const waiter = xhsWaiter;
+      xhsWaiter = null;
+      clearTimeout(waiter.timer);
+      waiter.resolve(ev);
+    } else {
+      xhsEvents.push(ev);
+    }
+  };
+  const waitNextXhsEvent = (waitMs) => {
+    if (xhsEvents.length > 0) return Promise.resolve(xhsEvents.shift());
+    return new Promise((resolve) => {
+      const stepTimer = setTimeout(() => {
+        xhsWaiter = null;
+        resolve(null);
+      }, Math.max(1, waitMs));
+      xhsWaiter = { resolve, timer: stepTimer };
+    });
+  };
+  timer = setTimeout(() => {
+    if (!firstSettled) {
+      firstSettled = true;
+      rejectResponse(new Error("限时内未收到作品接口响应"));
+    }
+  }, Math.max(1, Math.min(55000, overallDeadline - Date.now())));
   const host = platform === "xhs" ? "creator.xiaohongshu.com" : "channels.weixin.qq.com";
   const pathname = platform === "xhs" ? "/api/galaxy/v2/creator/note/user/posted" : "/micro/content/cgi-bin/mmfinderassistant-bin/post/post_list";
   const off = drv.onTabEvent(tabId, (event) => {
@@ -810,6 +1122,12 @@ async function captureManagerResponse(drv, tabId, platform, pageUrl, overallDead
         const parsed = new URL(reqUrl);
         if (parsed.protocol === "https:" && parsed.hostname === host && parsed.pathname === pathname) {
           requestMeta.set(event.params.requestId, { url: reqUrl, postData: event.params.request.postData || "" });
+          if (platform === "xhs"
+            && (event.params.type === "XHR" || event.params.type === "Fetch")
+            && event.params.request?.method !== "OPTIONS"
+            && (firstXhsTabParam === null || !parsed.searchParams.has("tab") || parsed.searchParams.get("tab") === firstXhsTabParam)) {
+            xhsInFlight.add(event.params.requestId);
+          }
         }
       }
     } else if (event.method === "Network.responseReceived") {
@@ -818,17 +1136,36 @@ async function captureManagerResponse(drv, tabId, platform, pageUrl, overallDead
       if (!URL.canParse(info.url)) return;
       const url = new URL(info.url);
       if (url.protocol !== "https:" || url.hostname !== host || url.pathname !== pathname) return;
-      if (info.status < 200 || info.status >= 300) { rejectResponse(new Error(`作品接口返回 HTTP ${info.status}`)); return; }
+      if (platform === "xhs" && firstXhsTabParam !== null && url.searchParams.has("tab") && url.searchParams.get("tab") !== firstXhsTabParam) {
+        xhsInFlight.delete(event.params.requestId);
+        return;
+      }
+      if (info.status < 200 || info.status >= 300) {
+        xhsInFlight.delete(event.params.requestId);
+        deliverEvent({ error: new Error(`作品接口返回 HTTP ${info.status}`), url: info.url });
+        return;
+      }
       if (!firstRequestUrl) {
         firstRequestUrl = info.url;
         firstRequestPostData = requestMeta.get(event.params.requestId)?.postData || "";
+        if (platform === "xhs") firstXhsTabParam = url.searchParams.get("tab");
       }
-      responseIds.add(event.params.requestId);
-    } else if (event.method === "Network.loadingFailed" && responseIds.has(event.params.requestId)) {
-      rejectResponse(new Error("作品接口响应读取失败"));
-    } else if (event.method === "Network.loadingFinished" && responseIds.has(event.params.requestId)) {
+      responseIds.set(event.params.requestId, { url: info.url });
+      if (platform === "xhs") xhsInFlight.add(event.params.requestId);
+    } else if (event.method === "Network.loadingFailed" && (responseIds.has(event.params.requestId) || xhsInFlight.has(event.params.requestId))) {
+      const meta = responseIds.get(event.params.requestId) || requestMeta.get(event.params.requestId);
       responseIds.delete(event.params.requestId);
-      drv.cdpSend(tabId, "Network.getResponseBody", { requestId: event.params.requestId }, 10000).then((body) => {
+      xhsInFlight.delete(event.params.requestId);
+      deliverEvent({ error: new Error("作品接口响应读取失败"), url: meta?.url || "" });
+    } else if (event.method === "Network.loadingFinished") {
+      if (!responseIds.has(event.params.requestId)) {
+        xhsInFlight.delete(event.params.requestId);
+        return;
+      }
+      const reqId = event.params.requestId;
+      const meta = responseIds.get(reqId);
+      responseIds.delete(reqId);
+      drv.cdpSend(tabId, "Network.getResponseBody", { requestId: reqId }, 10000).then((body) => {
         const text = body.base64Encoded ? Buffer.from(body.body, "base64").toString("utf8") : body.body;
         const result = JSON.parse(text);
         if (platform === "xhs") {
@@ -838,7 +1175,12 @@ async function captureManagerResponse(drv, tabId, platform, pageUrl, overallDead
           throw new Error("视频号作品接口返回结构无效");
         }
         return result.data;
-      }).then(resolveResponse, rejectResponse);
+      }).then(
+        (data) => deliverEvent({ data, url: meta?.url || "" }),
+        (error) => deliverEvent({ error: error instanceof Error ? error : new Error(String(error)), url: meta?.url || "" }),
+      ).finally(() => {
+        xhsInFlight.delete(reqId);
+      });
     }
   });
   try {
@@ -860,11 +1202,145 @@ async function captureManagerResponse(drv, tabId, platform, pageUrl, overallDead
     }
     if (page.status !== "ok") return page;
     const result = await observed;
+    clearTimeout(timer);
     if (result.error) throw result.error;
     if (platform === "xhs") {
+      const firstData = result.data;
+      const mergedNotes = [];
+      const seenIds = new Set();
+      const addNotes = (notes) => {
+        let added = 0;
+        for (const note of Array.isArray(notes) ? notes : []) {
+          const key = note?.id ? String(note.id) : "";
+          if (key && seenIds.has(key)) continue;
+          if (key) seenIds.add(key);
+          mergedNotes.push(note);
+          added++;
+        }
+        return added;
+      };
+      addNotes(firstData.notes);
+      let lastPage = firstData.page;
+      let lastHasMore = firstData.has_more;
+      const isTerminal = (d) => d.page === -1 || d.has_more === false;
       const targetId = targetHint ? workId("xhs", targetHint) : "";
-      const fullData = await fetchXhsRemainingNotesInTab(drv, tabId, firstRequestUrl, result.data, targetId, overallDeadline);
-      return { status: "ok", data: fullData };
+      if (isTerminal(firstData)) {
+        return { status: "ok", data: { ...firstData, notes: mergedNotes, page: -1, has_more: false } };
+      }
+      if (targetId && seenIds.has(targetId)) {
+        return { status: "ok", data: { ...firstData, notes: mergedNotes } };
+      }
+
+      let completed = false;
+      let paginationError = "";
+      let consecutiveNoNew = 0;
+      let stallRetries = 0;
+      let pagesFetched = 1;
+      const MAX_XHS_PAGES = 100;
+      const MAX_NO_NEW_PAGES = 2;
+      const MAX_STALL_RETRIES = 2;
+
+      const applyPageEvent = (ev) => {
+        if (ev.error) {
+          paginationError = `小红书第 ${pagesFetched + 1} 页翻页失败：${ev.error.message}`;
+          return "stop";
+        }
+        pagesFetched++;
+        const added = addNotes(ev.data.notes);
+        lastPage = ev.data.page;
+        lastHasMore = ev.data.has_more;
+        if (isTerminal(ev.data)) {
+          completed = true;
+          return "stop";
+        }
+        if (targetId && seenIds.has(targetId)) {
+          return "stop";
+        }
+        if (added === 0) {
+          if (ev.data.notes.length === 0) {
+            completed = true;
+            return "stop";
+          }
+          consecutiveNoNew++;
+          if (consecutiveNoNew >= MAX_NO_NEW_PAGES) {
+            paginationError = `小红书翻页连续 ${consecutiveNoNew} 页返回重复数据（当前已加载 ${pagesFetched} 页共 ${mergedNotes.length} 条），未确认到达尾页`;
+            return "stop";
+          }
+        } else {
+          consecutiveNoNew = 0;
+        }
+        stallRetries = 0;
+        return "continue";
+      };
+
+      while (pagesFetched < MAX_XHS_PAGES) {
+        let stopLoop = false;
+        while (xhsEvents.length > 0) {
+          if (applyPageEvent(xhsEvents.shift()) === "stop") { stopLoop = true; break; }
+        }
+        if (stopLoop) break;
+
+        const remainingMs = overallDeadline - Date.now();
+        if (remainingMs <= 1000) {
+          paginationError = `小红书翻页采集超时（已加载 ${pagesFetched} 页共 ${mergedNotes.length} 条）`;
+          break;
+        }
+
+        let step;
+        try {
+          step = await drv.evaluate(tabId, expression(triggerXhsPaginationStep, stallRetries > 0), Math.min(8000, remainingMs));
+        } catch (err) {
+          paginationError = `小红书页面翻页交互异常：${err?.message || String(err)}`;
+          break;
+        }
+        if (step?.action === "expired") {
+          return { status: "expired", url: page.url, reason: step.reason || "小红书登录已过期" };
+        }
+        if (step?.action === "error") {
+          paginationError = step.reason || "小红书翻页触发异常";
+          break;
+        }
+        if (step?.action === "exhausted") {
+          completed = true;
+          break;
+        }
+
+        const waitBudget = Math.min(xhsInFlight.size > 0 ? 10000 : 4000, Math.max(500, overallDeadline - Date.now()));
+        let ev = await waitNextXhsEvent(waitBudget);
+        if (!ev && xhsInFlight.size > 0 && overallDeadline - Date.now() > 500) {
+          ev = await waitNextXhsEvent(Math.min(8000, overallDeadline - Date.now()));
+        }
+        if (!ev) {
+          if (step?.hasNoMoreText) {
+            completed = true;
+            break;
+          }
+          stallRetries++;
+          if (stallRetries >= MAX_STALL_RETRIES) {
+            paginationError = `小红书翻页未触发新作品接口响应（方式：${step?.mode || "unknown"}，已重试 ${stallRetries} 次，当前仅加载 ${pagesFetched} 页共 ${mergedNotes.length} 条）`;
+            break;
+          }
+          continue;
+        }
+        if (applyPageEvent(ev) === "stop") break;
+        // Give frontend reactive UI a brief beat to render the newly loaded page before the next click/scroll.
+        if (xhsEvents.length === 0 && overallDeadline - Date.now() > 300) await sleep(150);
+      }
+
+      if (!completed && !paginationError && !(targetId && seenIds.has(targetId)) && pagesFetched >= MAX_XHS_PAGES) {
+        paginationError = `小红书翻页达到安全上限（${MAX_XHS_PAGES} 页共 ${mergedNotes.length} 条）`;
+      }
+
+      return {
+        status: "ok",
+        data: {
+          ...firstData,
+          notes: mergedNotes,
+          page: completed ? -1 : lastPage,
+          has_more: completed ? false : lastHasMore,
+          ...(paginationError ? { paginationError } : {}),
+        },
+      };
     }
     const list = result.data;
     const terminal = list.continueFlag === false && list.list.length === list.totalCount;
@@ -901,6 +1377,11 @@ async function captureManagerResponse(drv, tabId, platform, pageUrl, overallDead
     return { status: "ok", data: { ...page.data, cards, complete } };
   } finally {
     clearTimeout(timer);
+    if (xhsWaiter) {
+      clearTimeout(xhsWaiter.timer);
+      xhsWaiter.resolve(null);
+      xhsWaiter = null;
+    }
     off();
   }
 }
@@ -909,9 +1390,15 @@ function xhsRecordResult(data, config, url, matchPolicy) {
   const id = workId("xhs", url);
   if (!id && (typeof config.title !== "string" || !config.title.trim())) throw new Error("小红书作品标题缺失");
   const hits = data.notes.filter((note) => id ? note.id === id : note.display_title === config.title.trim());
-  if (!hits.length) return { status: "状态未确认", url: "", note: "当前作品响应未找到精确匹配" };
+  if (!hits.length) {
+    const diag = data.paginationError ? `（${data.paginationError}）` : "";
+    return { status: "状态未确认", url: "", note: `当前作品响应未找到精确匹配${diag}` };
+  }
   if (hits.length !== 1) return { status: "出错", url: "", note: "小红书作品匹配不唯一" };
-  if (!id && data.page !== -1) return { status: "状态未确认", url: "", note: "作品响应未确认加载完整，无法判断标题是否唯一" };
+  if (!id && data.page !== -1) {
+    const diag = data.paginationError ? `（${data.paginationError}）` : "";
+    return { status: "状态未确认", url: "", note: `作品响应未确认加载完整，无法判断标题是否唯一${diag}` };
+  }
   const record = hits[0];
   if (typeof record.id !== "string" || !/^[\w-]+$/.test(record.id)) throw new Error("小红书作品缺少有效 ID");
   const resultUrl = "https://www.xiaohongshu.com/explore/" + record.id;
@@ -1039,11 +1526,14 @@ async function fetchChannelsPostStatsInTab(drv, tabId, overallDeadline) {
 
 async function readManagerWork(drv, platform, config, url, cache, overallDeadline, includeChannelsPostStats = false, matchPolicy = undefined) {
   const pageUrl = platform === "xhs" ? "https://creator.xiaohongshu.com/new/note-manager" : "https://channels.weixin.qq.com/platform/post/list";
-  const cacheKey = platform === "channels" && !url ? "channels:no-link" : platform;
+  const cacheKey = cache ? platform : (platform === "channels" && !url ? "channels:no-link" : platform);
   let snapshot = cache?.get(cacheKey);
   if (!snapshot) {
+    // Shared cache (batch metrics) MUST capture the complete inventory without single-item early-exit truncation;
+    // single-item sync (no cache) keeps targetHint early-exit optimization.
+    const targetHint = cache ? "" : (url || "");
     snapshot = drv.withTab("about:blank", async (tabId) => {
-      const page = await captureManagerResponse(drv, tabId, platform, pageUrl, overallDeadline, url || "");
+      const page = await captureManagerResponse(drv, tabId, platform, pageUrl, overallDeadline, targetHint);
       if (platform === "channels" && page.status === "ok" && includeChannelsPostStats) {
         const postStats = await fetchChannelsPostStatsInTab(drv, tabId, overallDeadline);
         return { ...page, data: { ...page.data, postStats } };
@@ -1086,6 +1576,7 @@ async function collectCreatorLinks(drv, publisher, project, platforms, workUrls,
           undefined,
           undefined,
           matchPolicy?.douyin,
+          () => fetchDouyinItemCatalog(drv, tabId, Infinity),
         );
         return result;
       }, { wait: 0 });
@@ -1485,38 +1976,55 @@ async function collectOnePlatformFollowers(drv, platform, xHandle) {
   return null;
 }
 
-async function fetchDouyinItemMetricsMap(drv, tabId, overallDeadline) {
+async function fetchDouyinItemCatalog(drv, tabId, overallDeadline) {
   try {
     const timeout = Math.max(3000, Math.min(15000, overallDeadline - Date.now()));
-    const list = await drv.evaluate(tabId, `(async () => {
-      if (location.hostname !== "creator.douyin.com") return [];
+    const res = await drv.evaluate(tabId, `(async () => {
+      if (location.hostname !== "creator.douyin.com" || typeof fetch !== "function") {
+        return { ok: false, complete: false, items: [] };
+      }
       const out = [];
       let cursor = 0;
-      for (let page = 0; page < 5; page++) {
+      const seenCursors = new Set();
+      let ok = false;
+      let complete = false;
+      for (let page = 0; page < 10; page++) {
         const u = "/web/api/creator/item/list?count=50&fields=metrics,review,visibility" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
         const r = await fetch(u, { credentials: "include" });
-        if (!r.ok) break;
+        if (!r.ok) { ok = false; complete = false; break; }
         const raw = await r.text();
-        if (!raw.trim().startsWith("{")) break;
+        if (!raw.trim().startsWith("{")) { ok = false; complete = false; break; }
         // Preserve 64-bit snowflake integer IDs before JSON.parse rounds them
         const safe = raw.replace(/"id"\\s*:\\s*(\\d{15,})/g, '"id":"$1"');
         const json = JSON.parse(safe);
-        const items = Array.isArray(json?.items) ? json.items : [];
-        for (const it of items) {
-          out.push({ id: String(it.id || ""), metrics: it.metrics || null, review: it.review || null });
+        if (!Array.isArray(json?.items)) { ok = false; complete = false; break; }
+        ok = true;
+        for (const it of json.items) {
+          out.push({
+            id: String(it.id || ""),
+            title: String(it.title || it.item_title || ""),
+            metrics: it.metrics || null,
+            review: it.review || null,
+            visibility: it.visibility ?? null,
+            status: it.status ?? null,
+          });
         }
-        if (!json.has_more || !json.cursor) break;
+        if (json.has_more === false || json.has_more === 0) { complete = true; break; }
+        if (!json.has_more || !json.cursor) { complete = false; break; }
+        const cursorKey = String(json.cursor);
+        if (seenCursors.has(cursorKey)) break;
+        seenCursors.add(cursorKey);
         cursor = json.cursor;
       }
-      return out;
+      return { ok, complete, items: out };
     })()`, timeout);
     const map = new Map();
-    for (const item of list || []) {
+    for (const item of res?.items || []) {
       if (item.id) map.set(item.id, item);
     }
-    return map;
+    return { map, ok: res?.ok === true, complete: res?.ok === true && res?.complete === true };
   } catch {
-    return new Map();
+    return { map: new Map(), ok: false, complete: false };
   }
 }
 
@@ -1595,19 +2103,36 @@ async function collectOneEpisodeMetric(drv, platform, { url, p, matchPolicy }, c
     return Number.isFinite(parsed) ? parsed : null;
   };
   if (platform === "douyin") {
+    const getDouyinItemCatalog = async (tabId, deadline) => {
+      if (cache) {
+        if (!cache.douyinItemCatalog) {
+          cache.douyinItemCatalog = await fetchDouyinItemCatalog(drv, tabId, deadline);
+        }
+        return cache.douyinItemCatalog;
+      }
+      return fetchDouyinItemCatalog(drv, tabId, deadline);
+    };
     const result = cache
-      ? await collectDouyinWorks(drv, cache.douyinTab, p.title, workId(platform, url), cache.douyinPages, cache.deadline, matchPolicy)
-      : await drv.withTab("about:blank", (tabId) => collectDouyinWorks(drv, tabId, p.title, workId(platform, url), undefined, Infinity, matchPolicy), { wait: 0 });
-    if (!result.statistics) throw new Error(result.note || "抖音作品未返回统计数据");
+      ? await collectDouyinWorks(drv, cache.douyinTab, p.title, workId(platform, url), cache.douyinPages, cache.deadline, matchPolicy, () => getDouyinItemCatalog(cache.douyinTab, cache.deadline))
+      : await drv.withTab("about:blank", (tabId) => collectDouyinWorks(drv, tabId, p.title, workId(platform, url), undefined, Infinity, matchPolicy, () => getDouyinItemCatalog(tabId, Infinity)), { wait: 0 });
     const st = result.statistics;
-    const views = count(st.play_count);
-    if (views === null) throw new Error("抖音作品未返回有效播放量");
-
-    let itemMap = cache?.douyinItemMetrics;
-    if (cache && !itemMap) {
-      itemMap = await fetchDouyinItemMetricsMap(drv, cache.douyinTab, cache.deadline);
-      cache.douyinItemMetrics = itemMap;
+    const views = st ? count(st.play_count) : null;
+    if (!st || views === null) {
+      if (result.auditStatus && ["deleted", "private", "rejected", "limited"].includes(result.auditStatus)) {
+        return {
+          metric: null,
+          statusResolved: true,
+          auditStatus: result.auditStatus,
+          auditReason: result.auditReason || result.note || "",
+          statusNote: result.note || result.auditReason || "",
+        };
+      }
+      if (!st) throw new Error(result.note || "抖音作品未返回统计数据");
+      throw new Error("抖音作品未返回有效播放量");
     }
+
+    const catalog = cache ? await getDouyinItemCatalog(cache.douyinTab, cache.deadline) : null;
+    const itemMap = catalog?.map || null;
     const detailItem = result.awemeId && itemMap ? itemMap.get(result.awemeId) : null;
     const dm = detailItem?.metrics;
     const extra = {};
@@ -1628,6 +2153,8 @@ async function collectOneEpisodeMetric(drv, platform, { url, p, matchPolicy }, c
     }
     if (auditStatus === "limited") extra["审核状态"] = "流量减少/需优化";
     else if (auditStatus === "rejected") extra["审核状态"] = "审核未通过";
+    else if (auditStatus === "deleted") extra["审核状态"] = "已删除";
+    else if (auditStatus === "private") extra["审核状态"] = "未公开";
     else if (auditStatus === "ok") extra["审核状态"] = "正常";
     if (auditReason) extra["审核原因"] = auditReason;
 
@@ -2104,7 +2631,7 @@ self.onmessage = async (event) => {
       const cache = {
         managers: new Map(),
         douyinPages: new Map(),
-        douyinItemMetrics: null,
+        douyinItemCatalog: null,
         xhsAnalyze: null,
         douyinTab: null,
         deadline: Date.now() + 120000,
@@ -2118,11 +2645,14 @@ self.onmessage = async (event) => {
           }
           try {
             const res = await collectOneEpisodeMetric(drv, item.platform, { url: item.url, p: item.p, matchPolicy: item.matchPolicy }, cache);
+            const hasMetric = !!res?.metric;
             out.push({
               episodeId: item.episodeId,
               platform: item.platform,
-              ok: !!res?.metric,
-              metric: res?.metric,
+              ok: hasMetric,
+              ...(hasMetric ? { metric: res.metric } : {}),
+              ...(!hasMetric && res?.statusNote ? { error: res.statusNote } : {}),
+              ...(res?.statusResolved ? { statusResolved: true } : {}),
               ...(res?.auditStatus !== undefined ? { auditStatus: res.auditStatus } : {}),
               ...(res?.auditReason !== undefined ? { auditReason: res.auditReason } : {}),
               ...(res?.xhsDataPermission ? { xhsDataPermission: res.xhsDataPermission } : {}),

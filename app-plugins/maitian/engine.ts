@@ -104,6 +104,111 @@ function readPublishJson(dir: string): PublishProject {
   return parsePublishProject(JSON.parse(readFileSync(path, "utf8")), path);
 }
 
+interface HydratedPublishRecordEntry {
+  url: string;
+  detail: string;
+  publishedAt?: string;
+}
+
+function sanitizePublishedRecordUrl(platform: string, rawUrl: unknown): { url: string; invalid: boolean } {
+  if (rawUrl === undefined || rawUrl === null) return { url: "", invalid: false };
+  if (typeof rawUrl !== "string") return { url: "", invalid: true };
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { url: "", invalid: false };
+  if (!URL.canParse(trimmed)) return { url: "", invalid: true };
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "https:") return { url: "", invalid: true };
+  if (platform === "douyin") {
+    return /(^|\.)douyin\.com$/.test(parsed.hostname) && /^\/video\/\d+\/?$/.test(parsed.pathname)
+      ? { url: trimmed, invalid: false }
+      : { url: "", invalid: true };
+  }
+  if (platform === "xhs") {
+    return /(^|\.)xiaohongshu\.com$/.test(parsed.hostname) && /^\/(?:explore|discovery\/item)\/[\w-]+\/?$/.test(parsed.pathname)
+      ? { url: trimmed, invalid: false }
+      : { url: "", invalid: true };
+  }
+  if (platform === "channels") {
+    if (!parsed.hostname.endsWith(".video.qq.com") && parsed.hostname !== "channels.weixin.qq.com") {
+      return { url: "", invalid: true };
+    }
+    const keys = parsed.searchParams.getAll("encfilekey");
+    if (keys.length > 1 || (keys.length === 1 && !keys[0])) return { url: "", invalid: true };
+    return { url: trimmed, invalid: false };
+  }
+  return parsed.hostname ? { url: trimmed, invalid: false } : { url: "", invalid: true };
+}
+
+function normalizeRecordPublishedAt(raw: unknown, maxMs: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const ms = Date.parse(trimmed);
+  const ceiling = Math.min(maxMs, Date.now());
+  if (!Number.isFinite(ms) || ms <= 0 || ms > ceiling) return undefined;
+  return new Date(ms).toISOString();
+}
+
+function readPublishRecordJson(
+  dir: string,
+  accountId: string,
+  episodeId: string,
+  maxMs: number,
+): { entries: Map<string, HydratedPublishRecordEntry>; warnings: string[]; hasExplicitAccountId: boolean } {
+  const entries = new Map<string, HydratedPublishRecordEntry>();
+  const warnings: string[] = [];
+  const recordPath = join(dir, "发布记录.json");
+  if (!existsSync(recordPath)) return { entries, warnings, hasExplicitAccountId: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(recordPath, "utf8"));
+  } catch (error) {
+    warnings.push(`无法读取 ${recordPath}：${errorMessage(error)}`);
+    return { entries, warnings, hasExplicitAccountId: false };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    warnings.push(`无法读取 ${recordPath}：文件内容必须是 JSON 对象`);
+    return { entries, warnings, hasExplicitAccountId: false };
+  }
+  const record = parsed as Record<string, unknown>;
+  const explicitAccountId = typeof record.accountId === "string" ? record.accountId.trim() : "";
+  if (explicitAccountId && explicitAccountId !== accountId) {
+    return { entries, warnings, hasExplicitAccountId: true };
+  }
+  const explicitEpisodeId = typeof record.episodeId === "string" ? record.episodeId.trim() : "";
+  if (explicitEpisodeId && explicitEpisodeId !== episodeId) {
+    warnings.push(`${recordPath} 的工程 ID（${explicitEpisodeId}）与当前期数（${episodeId}）不一致，已忽略`);
+    return { entries, warnings, hasExplicitAccountId: Boolean(explicitAccountId) };
+  }
+  if (!record.platforms || typeof record.platforms !== "object" || Array.isArray(record.platforms)) {
+    if (record.platforms !== undefined) warnings.push(`无法读取 ${recordPath}：platforms 字段必须是对象`);
+    return { entries, warnings, hasExplicitAccountId: Boolean(explicitAccountId) };
+  }
+  const fallbackPublishedAt = normalizeRecordPublishedAt(record.updatedAt, maxMs);
+  for (const [rawKey, rawItem] of Object.entries(record.platforms as Record<string, unknown>)) {
+    const platform = rawKey.trim().toLowerCase();
+    if (!platform || platform === "bilibili") continue;
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+    const item = rawItem as Record<string, unknown>;
+    const stateText = typeof item.state === "string" ? item.state.trim() : "";
+    if (stateText !== "已发布" && stateText !== "published" && stateText !== "已上线") continue;
+    const { url, invalid } = sanitizePublishedRecordUrl(platform, item.url);
+    if (invalid) {
+      warnings.push(`${recordPath} 中 ${PLATFORM_NAMES[platform] || platform} 的链接格式无效，已忽略链接`);
+    }
+    const detail = typeof item.detail === "string" ? item.detail.trim().slice(0, 200) : "";
+    const publishedAt = normalizeRecordPublishedAt(item.publishedAt, maxMs) ?? fallbackPublishedAt;
+    // Require either a valid platform URL or clean explicit publish evidence (never hydrate malformed-only entries)
+    if (!url && (invalid || (!detail && !publishedAt))) continue;
+    entries.set(platform, {
+      url,
+      detail: detail || "已发布",
+      ...(publishedAt ? { publishedAt } : {}),
+    });
+  }
+  return { entries, warnings, hasExplicitAccountId: Boolean(explicitAccountId) };
+}
+
 function platformTimeMs(time: number | string): number {
   if (typeof time === "number") return time;
   if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(time)) return Date.parse(time);
@@ -465,7 +570,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
         result.warnings.push(conflict);
         continue;
       }
-      const planned = this.savePlan(account, dir, project);
+      const planned = this.savePlan(account, dir, project, result.warnings);
       if (planned.changed) (existing ? result.updated : result.added).push(planned.episode.name);
     }
     this.store.setMeta(account.id, "scanWarnings", JSON.stringify(result.warnings));
@@ -478,7 +583,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
     return this.savePlan(account, absDir, readPublishJson(absDir)).episode;
   }
 
-  private savePlan(account: OpsAccount, dir: string, pj: PublishProject): { episode: OpsEpisodeRow; changed: boolean } {
+  private savePlan(account: OpsAccount, dir: string, pj: PublishProject, warningsOut?: string[]): { episode: OpsEpisodeRow; changed: boolean } {
     this.assertAccountActive(account);
     const store = this.store;
     const existing = store.getEpisode(account.id, pj.id);
@@ -496,23 +601,105 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
       || existing.dir !== metadata.dir || existing.schedule !== metadata.schedule;
     const currentTasks = new Map(store.listTasks(account.id, pj.id).map((t) => [t.platform, t]));
     const platforms = new Set([...account.platforms, ...currentTasks.keys()]);
-    const changes: Array<{ platform: string; state: "planned" | "skipped"; detail: string }> = [];
+
+    const recordInfo = readPublishRecordJson(metadata.dir, account.id, pj.id, this.nowFn());
+    const recordWarnings = [...recordInfo.warnings];
+    let hydratedEntries = recordInfo.entries;
+    if (hydratedEntries.size > 0 && !recordInfo.hasExplicitAccountId) {
+      const sharedOther = store.query<{ cnt: number }, [string, string]>(
+        "SELECT COUNT(DISTINCT account_id) AS cnt FROM ops_episodes WHERE dir = ? AND account_id <> ?",
+      ).get(metadata.dir, account.id)?.cnt ?? 0;
+      if (sharedOther > 0) hydratedEntries = new Map();
+    }
+    const findDuplicateProfileUrl = (platform: string, candidateUrl: string): string | null => {
+      const linkKey = workLinkKey(platform, candidateUrl);
+      if (!linkKey) return null;
+      const dup = store.query<{ episodeId: string; url: string }, [string, string, string, string]>(`
+        SELECT t.episode_id AS episodeId, t.url
+        FROM ops_tasks t
+        JOIN ops_accounts a ON a.id = t.account_id
+        WHERE a.profile_id = ? AND t.platform = ? AND NOT (t.account_id = ? AND t.episode_id = ?) AND t.url <> ''
+      `).all(account.profileId, platform, account.id, pj.id).find((candidate) => workLinkKey(platform, candidate.url) === linkKey);
+      return dup ? dup.episodeId : null;
+    };
+
+    const changes: Array<{
+      platform: string;
+      state: "planned" | "skipped" | "published";
+      detail: string;
+      url?: string;
+      publishedAt?: string;
+      hydrated?: boolean;
+    }> = [];
     for (const platform of platforms) {
       const task = currentTasks.get(platform);
+      const config = account.platforms.includes(platform as MaitianPlatformId) ? pj.platforms[platform] : undefined;
+      const recordEntry = hydratedEntries.get(platform);
+
+      // Already published in DB: never downgrade or overwrite valid data, only backfill missing URL (and publishedAt if empty).
+      if (task && task.state === "published") {
+        if (!task.url && recordEntry?.url) {
+          const dupEp = findDuplicateProfileUrl(platform, recordEntry.url);
+          if (dupEp) {
+            recordWarnings.push(`${join(metadata.dir, "发布记录.json")} 中 ${PLATFORM_NAMES[platform] || platform} 的链接已关联到 ${dupEp}，已跳过补全`);
+          } else {
+            changes.push({
+              platform,
+              state: "published",
+              detail: task.detail || recordEntry.detail,
+              url: recordEntry.url,
+              ...(!task.publishedAt && recordEntry.publishedAt ? { publishedAt: recordEntry.publishedAt } : {}),
+              hydrated: true,
+            });
+          }
+        }
+        continue;
+      }
+
       if (task && task.state !== "planned" && task.state !== "skipped") continue;
       if (task && task.state === "skipped" && store.getMeta(account.id, `manualSkip:${pj.id}:${platform}`) === "1") continue;
-      const config = account.platforms.includes(platform as MaitianPlatformId) ? pj.platforms[platform] : undefined;
       if (!config && !task) continue;
+
+      // Hydrate new or planned platform from sibling 发布记录.json when explicitly marked 已发布.
+      if ((!task || task.state === "planned") && config && !config.skip && recordEntry) {
+        const dupEp = recordEntry.url ? findDuplicateProfileUrl(platform, recordEntry.url) : null;
+        if (dupEp) {
+          recordWarnings.push(`${join(metadata.dir, "发布记录.json")} 中 ${PLATFORM_NAMES[platform] || platform} 的链接已关联到 ${dupEp}，已跳过发布记录同步`);
+        } else {
+          changes.push({
+            platform,
+            state: "published",
+            detail: recordEntry.detail,
+            ...(recordEntry.url ? { url: recordEntry.url } : {}),
+            ...(!task?.publishedAt && recordEntry.publishedAt ? { publishedAt: recordEntry.publishedAt } : {}),
+            hydrated: true,
+          });
+          continue;
+        }
+      }
+
       const state = !config || config.skip ? "skipped" : "planned";
       const detail = !config ? "工程或账号未启用此平台" : config.skip ? String(config.skip).slice(0, 80) : "";
       if (!task || state !== task.state || detail !== task.detail) changes.push({ platform, state, detail });
+    }
+    if (recordWarnings.length) {
+      if (warningsOut) warningsOut.push(...recordWarnings);
+      else for (const w of recordWarnings) store.log(account.id, pj.id, "", "scan-warning", w);
     }
     const changed = metadataChanged || snapshotChanged || changes.length > 0;
     if (changed) {
       store.transaction(() => {
         if (metadataChanged) store.upsertEpisode(account.id, metadata);
         if (snapshotChanged) store.saveSnapshot(account.id, pj.id, pj, true);
-        for (const task of changes) store.setTask(account.id, pj.id, task.platform, task.state, task.detail);
+        for (const task of changes) {
+          store.setTask(account.id, pj.id, task.platform, task.state, task.detail, {
+            ...(task.url !== undefined ? { url: task.url } : {}),
+            ...(task.publishedAt !== undefined ? { publishedAt: task.publishedAt } : {}),
+          });
+          if (task.hydrated) {
+            store.log(account.id, pj.id, task.platform, "plan-hydrate", task.url ? `从发布记录.json同步为已发布（${task.url}）` : `从发布记录.json同步为已发布（${task.detail}）`);
+          }
+        }
         store.log(account.id, pj.id, "", existing ? "plan-update" : "plan", metadata.dir);
       });
     }
@@ -1161,6 +1348,7 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
       auditStatus?: MaitianAuditStatus;
       auditReason?: string;
       xhsDataPermission?: "ok" | "unopened" | "pending";
+      statusResolved?: boolean;
     } & ({ ok: true; metric: OpsMetricInput } | { ok: false; error?: string });
     const total = items.length + failures.length;
     const preservePlatforms = this.preservePlatformsForProfile(account.profileId);
@@ -1175,6 +1363,8 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
     const day = bjDayOf();
     let updated = 0;
     const auditAlerts: Array<{ key: string; message: string }> = [];
+    const healthyPlatforms = new Set<string>();
+    const expiredPlatforms = new Set<string>();
     for (const item of results) {
       if (item.xhsDataPermission) {
         this.store.setMeta(account.id, "xhs:dataPermission", item.xhsDataPermission);
@@ -1186,9 +1376,10 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
         }
         this.store.saveMetric(account.id, day, item.episodeId, item.platform, item.metric);
         this.store.log(account.id, item.episodeId, item.platform, "metrics", `播放 ${item.metric.views}`);
+        healthyPlatforms.add(item.platform);
         if (item.auditStatus !== undefined) {
           const auditChange = this.store.setTaskAudit(account.id, item.episodeId, item.platform, item.auditStatus, item.auditReason ?? "");
-          if ((item.auditStatus === "rejected" || item.auditStatus === "limited") && auditChange.changed) {
+          if ((item.auditStatus === "rejected" || item.auditStatus === "limited" || item.auditStatus === "deleted" || item.auditStatus === "private") && auditChange.changed) {
             const label = AUDIT_STATUS_CN[item.auditStatus] || item.auditStatus;
             const reason = item.auditReason ? `：${item.auditReason}` : "";
             this.store.log(account.id, item.episodeId, item.platform, "audit-alert", `${label}${reason}`);
@@ -1200,9 +1391,33 @@ export class MaitianOpsRuntime implements BuiltInPluginRuntime {
           }
         }
         updated++;
+      } else if (item.statusResolved && item.auditStatus) {
+        const reasonText = item.auditReason ?? item.error ?? "";
+        const auditChange = this.store.setTaskAudit(account.id, item.episodeId, item.platform, item.auditStatus, reasonText);
+        const label = AUDIT_STATUS_CN[item.auditStatus] || item.auditStatus;
+        const suffix = reasonText ? `：${reasonText}` : "";
+        this.store.log(account.id, item.episodeId, item.platform, "metrics-status", `${label}${suffix}`);
+        healthyPlatforms.add(item.platform);
+        if ((item.auditStatus === "rejected" || item.auditStatus === "limited" || item.auditStatus === "deleted" || item.auditStatus === "private") && auditChange.changed) {
+          this.store.log(account.id, item.episodeId, item.platform, "audit-alert", `${label}${suffix}`);
+          const epRow = this.store.getEpisode(account.id, item.episodeId);
+          auditAlerts.push({
+            key: `audit:${item.episodeId}:${item.platform}:${item.auditStatus}`,
+            message: `【${account.name}】⚠️ 作品状态变更预警\n期数：${epRow?.name || item.episodeId}\n平台：${PLATFORM_NAMES[item.platform] || item.platform}\n状态：${label}${suffix}`,
+          });
+        }
       } else {
-        failures.push({ episodeId: item.episodeId, platform: item.platform, error: item.error ?? "平台未返回作品流量" });
+        const errMsg = item.error ?? "平台未返回作品流量";
+        if (/未登录|登录已过期|重新登录|跳转至登录页/.test(errMsg)) {
+          expiredPlatforms.add(item.platform);
+        }
+        failures.push({ episodeId: item.episodeId, platform: item.platform, error: errMsg });
       }
+    }
+    const checkedAt = this.nowFn();
+    for (const platform of healthyPlatforms) {
+      if (expiredPlatforms.has(platform)) continue;
+      this.store.updatePlatformHealth(account.id, platform, "ok", "", checkedAt);
     }
     for (const failure of failures) this.store.log(account.id, failure.episodeId, failure.platform, "metrics-error", failure.error);
     if (updated > 0) this.store.setMeta(account.id, "metricsDay", day);

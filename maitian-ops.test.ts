@@ -3114,7 +3114,7 @@ test("R4-Blocker 2 & Suggestion 2 guard: XHS/Channels multi-page sync traverses 
   writeFileSync(join(root, "lib", "publish.js"), 'export const ORDER = ["xhs","channels"]; export const ADAPTERS = { xhs: {}, channels: {} };');
   const recentSec = Math.floor((Date.now() - 60_000) / 1000);
 
-  // 1. Multi-page XHS sync: page 0 returns page=1, in-tab fetch returns page 1 with target note and page=-1
+  // 1. Multi-page XHS sync: page 0 returns page=1, native pagination triggers signed XHR captured by CDP with target note and page=-1
   const xhsMultiServer = Bun.serve<undefined>({
     hostname: "127.0.0.1", port: 0,
     fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
@@ -3131,24 +3131,35 @@ test("R4-Blocker 2 & Suggestion 2 guard: XHS/Channels multi-page sync traverses 
           ws.send(JSON.stringify({ id: m.id, result }));
           ws.send(JSON.stringify({
             method: "Network.responseReceived", sessionId: "s-xm",
-            params: { requestId: "req-xm", type: "XHR", response: { url: "https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=0&tab=0", status: 200 } },
+            params: { requestId: "req-xm-1", type: "XHR", response: { url: "https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=0&tab=0", status: 200 } },
           }));
-          ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-xm", params: { requestId: "req-xm" } }));
+          ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-xm", params: { requestId: "req-xm-1" } }));
           return;
         } else if (m.method === "Network.getResponseBody") {
-          result = { body: JSON.stringify({ code: 0, success: true, data: { page: 1, has_more: true, notes: [
-            { id: "p1-note", display_title: "第一页笔记", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec },
-          ] } }), base64Encoded: false };
+          const reqId = m.params?.requestId;
+          result = reqId === "req-xm-2"
+            ? { body: JSON.stringify({ code: 0, success: true, data: { page: -1, has_more: false, notes: [
+              { id: "p2-target", display_title: "第二页目标笔记", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec },
+            ] } }), base64Encoded: false }
+            : { body: JSON.stringify({ code: 0, success: true, data: { page: 1, has_more: true, notes: [
+              { id: "p1-note", display_title: "第一页笔记", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec },
+            ] } }), base64Encoded: false };
         } else if (m.method === "Runtime.evaluate") {
           const expr = String(m.params?.expression || "");
           if (expr.includes("/api/galaxy/v2/creator/note/user/posted")) {
-            result = { result: { value: {
-              ok: true, completed: true, foundTarget: false, nextPage: -1,
-              extra: [{ id: "p2-target", display_title: "第二页目标笔记", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec }],
-            } } };
-          } else {
-            result = { result: { value: { url: "https://creator.xiaohongshu.com/new/note-manager", ready: true, login: false, error: "" } } };
+            throw new Error("XHS pagination must not invoke unsigned in-tab fetch");
           }
+          if (expr.includes("triggerXhsPaginationStep")) {
+            result = { result: { value: { action: "clicked", mode: "pagination" } } };
+            ws.send(JSON.stringify({ id: m.id, result }));
+            ws.send(JSON.stringify({
+              method: "Network.responseReceived", sessionId: "s-xm",
+              params: { requestId: "req-xm-2", type: "XHR", response: { url: "https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=1&tab=0", status: 200 } },
+            }));
+            ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-xm", params: { requestId: "req-xm-2" } }));
+            return;
+          }
+          result = { result: { value: { url: "https://creator.xiaohongshu.com/new/note-manager", ready: true, login: false, error: "" } } };
         }
         ws.send(JSON.stringify({ id: m.id, result }));
       },
@@ -4574,5 +4585,1138 @@ test("Audit alert ack/unack guard: strict scope & fingerprint checks reject stal
     expect(staleUnack.status).toBe(409);
   } finally {
     await f.close();
+  }
+});
+
+test("Fix 1 guard: batch metrics cache never early-exits on page-1 hit for XHS or Channels, while single-item sync keeps early-exit", async () => {
+  const root = makeTempStateRoot();
+  mkdirSync(join(root, "lib"));
+  writeFileSync(join(root, "lib", "cdp.js"), "export {};");
+  writeFileSync(join(root, "lib", "publish.js"), 'export const ORDER = ["xhs","channels"]; export const ADAPTERS = { xhs: {}, channels: {} };');
+  const recentSec = Math.floor((Date.now() - 60_000) / 1000);
+
+  let xhsPaginationCalls = 0;
+  let xhsRawFetchCalls = 0;
+  let xhsAnalyzeHits = 0;
+  const xhsServer = Bun.serve<undefined>({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
+    websocket: {
+      message(ws, msg) {
+        const m = JSON.parse(String(msg));
+        let result: unknown = {};
+        if (m.method === "Target.createTarget") result = { targetId: "xhs-batch" };
+        else if (m.method === "Target.attachToTarget") result = { sessionId: "s-xhs-batch" };
+        else if (m.method === "Target.getTargetInfo") {
+          result = { targetInfo: { url: xhsAnalyzeHits > 0 ? "https://creator.xiaohongshu.com/statistics/data-analysis" : "https://creator.xiaohongshu.com/new/note-manager", title: "创作者中心" } };
+        } else if (m.method === "Target.getTargets") {
+          result = { targetInfos: [{ type: "page", targetId: "xhs-batch", url: "https://creator.xiaohongshu.com/new/note-manager" }] };
+        } else if (m.method === "Page.navigate") {
+          const navUrl = String(m.params?.url || "");
+          result = { frameId: "f1" };
+          ws.send(JSON.stringify({ id: m.id, result }));
+          if (navUrl.includes("/statistics/data-analysis")) {
+            xhsAnalyzeHits++;
+            ws.send(JSON.stringify({
+              method: "Network.responseReceived", sessionId: "s-xhs-batch",
+              params: { requestId: "req-perm", type: "XHR", response: { url: "https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/permission/query", status: 200 } },
+            }));
+            ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-xhs-batch", params: { requestId: "req-perm" } }));
+          } else {
+            xhsAnalyzeHits = 0;
+            ws.send(JSON.stringify({
+              method: "Network.responseReceived", sessionId: "s-xhs-batch",
+              params: { requestId: "req-xhs-p1", type: "XHR", response: { url: "https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=0&tab=0", status: 200 } },
+            }));
+            ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-xhs-batch", params: { requestId: "req-xhs-p1" } }));
+          }
+          return;
+        } else if (m.method === "Network.getResponseBody") {
+          const reqId = m.params?.requestId;
+          if (reqId === "req-perm") {
+            result = { body: JSON.stringify({ success: true, data: { display_more_data: 0, status: 0, tip_msg: "暂未开通" } }), base64Encoded: false };
+          } else if (reqId === "req-xhs-p2") {
+            result = { body: JSON.stringify({ code: 0, success: true, data: { page: -1, has_more: false, notes: [
+              { id: "note-p2", display_title: "第二页作品", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec, view_count: 888, comments_count: 9, likes: 45, collected_count: 12, shared_count: 3 },
+            ] } }), base64Encoded: false };
+          } else {
+            result = { body: JSON.stringify({ code: 0, success: true, data: { page: 1, has_more: true, notes: [
+              { id: "note-p1", display_title: "第一页作品", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec, view_count: 321, comments_count: 4, likes: 15, collected_count: 6, shared_count: 1 },
+            ] } }), base64Encoded: false };
+          }
+        } else if (m.method === "Runtime.evaluate") {
+          const expr = String(m.params?.expression || "");
+          if (expr.includes("/api/galaxy/v2/creator/note/user/posted")) xhsRawFetchCalls++;
+          if (expr.includes("triggerXhsPaginationStep")) {
+            xhsPaginationCalls++;
+            result = { result: { value: { action: "clicked", mode: "pagination" } } };
+            ws.send(JSON.stringify({ id: m.id, result }));
+            ws.send(JSON.stringify({
+              method: "Network.responseReceived", sessionId: "s-xhs-batch",
+              params: { requestId: "req-xhs-p2", type: "XHR", response: { url: "https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=1&tab=0", status: 200 } },
+            }));
+            ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-xhs-batch", params: { requestId: "req-xhs-p2" } }));
+            return;
+          }
+          result = { result: { value: { url: xhsAnalyzeHits > 0 ? "https://creator.xiaohongshu.com/statistics/data-analysis" : "https://creator.xiaohongshu.com/new/note-manager", ready: true, login: false, error: "" } } };
+        }
+        ws.send(JSON.stringify({ id: m.id, result }));
+      },
+    },
+  });
+
+  let chPage2Fetches = 0;
+  const chServer = Bun.serve<undefined>({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
+    websocket: {
+      message(ws, msg) {
+        const m = JSON.parse(String(msg));
+        let result: unknown = {};
+        if (m.method === "Target.createTarget") result = { targetId: "ch-batch" };
+        else if (m.method === "Target.attachToTarget") result = { sessionId: "s-ch-batch" };
+        else if (m.method === "Target.getTargetInfo") result = { targetInfo: { url: "https://channels.weixin.qq.com/platform/post/list", title: "视频号助手" } };
+        else if (m.method === "Target.getTargets") result = { targetInfos: [{ type: "page", targetId: "ch-batch", url: "https://channels.weixin.qq.com/platform/post/list" }] };
+        else if (m.method === "Page.navigate") {
+          result = { frameId: "f1" };
+          ws.send(JSON.stringify({ id: m.id, result }));
+          ws.send(JSON.stringify({
+            method: "Network.responseReceived", sessionId: "s-ch-batch",
+            params: { requestId: "req-ch-p1", type: "XHR", response: { url: "https://channels.weixin.qq.com/micro/content/cgi-bin/mmfinderassistant-bin/post/post_list", status: 200 } },
+          }));
+          ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-ch-batch", params: { requestId: "req-ch-p1" } }));
+          return;
+        } else if (m.method === "Network.getResponseBody") {
+          result = { body: JSON.stringify({ errCode: 0, data: { continueFlag: true, totalCount: 2, list: [{ objectId: "ch-1" }] } }), base64Encoded: false };
+        } else if (m.method === "Runtime.evaluate") {
+          const expr = String(m.params?.expression || "");
+          if (expr.includes("statistic/post_list")) {
+            result = { result: { value: [
+              { objectId: "ch-1", description: "第一页视频号", readCount: 410, likeCount: 11, commentCount: 2, forwardCount: 3, favCount: 5 },
+              { objectId: "ch-2", description: "第二页视频号", readCount: 920, likeCount: 33, commentCount: 7, forwardCount: 8, favCount: 12 },
+            ] } };
+          } else if (expr.includes("mmfinderassistant-bin/post/post_list")) {
+            chPage2Fetches++;
+            // Verify batch mode passes empty targetUrl (never early-exiting on ch-1)
+            expect(expr).toContain('const targetUrl = "";');
+            result = { result: { value: {
+              ok: true, completed: true,
+              extra: [{
+                objectId: "ch-2", status: 1, visibleType: 1, createTime: recentSec,
+                desc: { description: "第二页视频号", media: [{ url: "https://finder.video.qq.com/export?encfilekey=ch2&token=1" }] },
+              }],
+            } } };
+          } else {
+            result = { result: { value: {
+              url: "https://channels.weixin.qq.com/platform/post/list", ready: true,
+              data: { complete: false, cards: [{
+                id: "ch-1", url: "https://finder.video.qq.com/export?encfilekey=ch1&token=1",
+                title: "第一页视频号", stateText: "已发布", text: "第一页视频号\n2026年12月01日 10:00",
+                stats: [{ html: "eyes", text: "410" }],
+                channelsEvidence: { status: 1, visibleType: 1, createTime: recentSec, isDisabled: false, disableReason: "", postTimeVisible: true, pending: false },
+              }] },
+            } } };
+          }
+        }
+        ws.send(JSON.stringify({ id: m.id, result }));
+      },
+    },
+  });
+
+  try {
+    // 1. XHS batch metrics: first item hits page 1, second item is on page 2 -> MUST NOT truncate cache at page 1!
+    const xhsBatch = await runMaitianIsolatedWorker({
+      op: "metrics", wsUrl: `ws://127.0.0.1:${xhsServer.port}`, pluginDir: root,
+      payload: {
+        items: [
+          { episodeId: "ep-1", platform: "xhs", url: "https://www.xiaohongshu.com/explore/note-p1", p: { title: "第一页作品" } },
+          { episodeId: "ep-2", platform: "xhs", url: "https://www.xiaohongshu.com/explore/note-p2", p: { title: "第二页作品" } },
+        ],
+      },
+    }).promise as any[];
+    expect(xhsRawFetchCalls).toBe(0);
+    expect(xhsPaginationCalls).toBe(1);
+    expect(xhsBatch[0]).toMatchObject({ episodeId: "ep-1", ok: true, metric: { views: 321 } });
+    expect(xhsBatch[1]).toMatchObject({ episodeId: "ep-2", ok: true, metric: { views: 888 } });
+
+    // 2. XHS single-item sync (no shared cache) targeting page-1 note -> preserves early-exit optimization!
+    xhsPaginationCalls = 0;
+    const xhsSingle = await runMaitianIsolatedWorker({
+      op: "sync", wsUrl: `ws://127.0.0.1:${xhsServer.port}`, pluginDir: root,
+      payload: {
+        project: { platforms: { xhs: { title: "第一页作品" } } },
+        platforms: ["xhs"],
+        workUrls: { xhs: "https://www.xiaohongshu.com/explore/note-p1" },
+      },
+    }).promise as any;
+    expect(xhsSingle.xhs.status).toBe("已发布");
+    expect(xhsPaginationCalls).toBe(0);
+
+    // 3. Channels batch metrics: first item hits page 1, second item is on page 2 -> MUST NOT truncate cache at page 1!
+    const chBatch = await runMaitianIsolatedWorker({
+      op: "metrics", wsUrl: `ws://127.0.0.1:${chServer.port}`, pluginDir: root,
+      payload: {
+        items: [
+          { episodeId: "ep-ch-1", platform: "channels", url: "https://finder.video.qq.com/export?encfilekey=ch1&token=1", p: { body: "第一页视频号" } },
+          { episodeId: "ep-ch-2", platform: "channels", url: "https://finder.video.qq.com/export?encfilekey=ch2&token=1", p: { body: "第二页视频号" } },
+        ],
+      },
+    }).promise as any[];
+    expect(chPage2Fetches).toBe(1);
+    expect(chBatch[0]).toMatchObject({ episodeId: "ep-ch-1", ok: true, metric: { views: 410 } });
+    expect(chBatch[1]).toMatchObject({ episodeId: "ep-ch-2", ok: true, metric: { views: 920 } });
+
+    // 4. Channels single-item sync (no shared cache) targeting page-1 post -> preserves early-exit optimization!
+    chPage2Fetches = 0;
+    const chSingle = await runMaitianIsolatedWorker({
+      op: "sync", wsUrl: `ws://127.0.0.1:${chServer.port}`, pluginDir: root,
+      payload: {
+        project: { platforms: { channels: { body: "第一页视频号" } } },
+        platforms: ["channels"],
+        workUrls: { channels: "https://finder.video.qq.com/export?encfilekey=ch1&token=1" },
+      },
+    }).promise as any;
+    expect(chSingle.channels.status).toBe("已发布");
+    expect(chPage2Fetches).toBe(0);
+  } finally {
+    xhsServer.stop(true);
+    chServer.stop(true);
+  }
+});
+
+test("Fix 2 guard: XHS native pagination supports both pager-click and infinite-scroll via CDP interception with dedup and surfaces HTTP errors", async () => {
+  const root = makeTempStateRoot();
+  mkdirSync(join(root, "lib"));
+  writeFileSync(join(root, "lib", "cdp.js"), "export {};");
+  writeFileSync(join(root, "lib", "publish.js"), 'export const ORDER = ["xhs"]; export const ADAPTERS = { xhs: {} };');
+  const recentSec = Math.floor((Date.now() - 60_000) / 1000);
+  const makeNote = (id: string, title: string, views: number) => ({
+    id, display_title: title, permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec,
+    view_count: views, comments_count: 1, likes: 2, collected_count: 3, shared_count: 0,
+  });
+
+  function startXhsNativeCdp(mode: "pagination" | "scroll" | "http-error") {
+    let pageIdx = 0;
+    let nextButtonClicks = 0;
+    let scrollEvents = 0;
+    let rawFetchDetected = false;
+    let currentWs: any = null;
+    const emitPage = (reqId: string, pageNum: number, status = 200) => {
+      if (!currentWs) return;
+      currentWs.send(JSON.stringify({
+        method: "Network.responseReceived", sessionId: "s-xn",
+        params: { requestId: reqId, type: "XHR", response: { url: `https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=${pageNum}&tab=0`, status } },
+      }));
+      if (status >= 200 && status < 300) {
+        currentWs.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-xn", params: { requestId: reqId } }));
+      }
+    };
+
+    const visibleRects = () => [{ width: 100, height: 30 }];
+    const nextBtn = {
+      tagName: "BUTTON",
+      innerText: "下一页",
+      className: "d-pagination-next",
+      get disabled() { return mode === "pagination" && pageIdx >= 2; },
+      getAttribute: (name: string) => (name === "aria-disabled" && mode === "pagination" && pageIdx >= 2 ? "true" : null),
+      getClientRects: visibleRects,
+      scrollIntoView() {},
+      querySelector: () => null,
+      click() {
+        nextButtonClicks++;
+        if (mode === "http-error") {
+          emitPage("req-err", 1, 406);
+          return;
+        }
+        pageIdx++;
+        emitPage(`req-p${pageIdx}`, pageIdx, 200);
+      },
+    };
+    const pagerContainer = {
+      getClientRects: visibleRects,
+      querySelectorAll: (sel: string) => sel.includes("button") ? [nextBtn] : [],
+    };
+    const scrollContainer = {
+      scrollHeight: 2400,
+      clientHeight: 600,
+      scrollTop: 0,
+      parentElement: null as any,
+      dispatchEvent(ev: { type?: string }) {
+        if (ev?.type === "scroll" && mode === "scroll" && pageIdx === 0) {
+          scrollEvents++;
+          pageIdx = 1;
+          emitPage("req-scroll-p1", 1, 200);
+        }
+      },
+    };
+    const card = { parentElement: scrollContainer, scrollIntoView() {} };
+    const doc: Record<string, any> = {
+      readyState: "complete",
+      body: { innerText: "笔记管理", scrollHeight: 2400, clientHeight: 600, scrollTop: 0, dispatchEvent() {} },
+      documentElement: { scrollHeight: 2400, clientHeight: 600, scrollTop: 0, dispatchEvent() {} },
+      scrollingElement: scrollContainer,
+      querySelectorAll(sel: string) {
+        if (sel === ".note-card") return [card];
+        if (sel.includes("pagination")) return mode === "scroll" ? [] : [pagerContainer];
+        if (sel.includes("button")) return mode === "scroll" ? [] : [nextBtn];
+        if (sel.includes("load-more")) return [];
+        return [];
+      },
+    };
+    const vmCtx = createContext({
+      document: doc,
+      window: { scrollTo() {}, dispatchEvent() {} },
+      location: new URL("https://creator.xiaohongshu.com/new/note-manager"),
+      Event: class FakeEvent { constructor(public type: string) {} },
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", overflowY: "auto" }),
+    });
+
+    const server = Bun.serve<undefined>({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
+      websocket: {
+        message(ws, msg) {
+          currentWs = ws;
+          const m = JSON.parse(String(msg));
+          let result: unknown = {};
+          if (m.method === "Target.createTarget") result = { targetId: "xhs-n1" };
+          else if (m.method === "Target.attachToTarget") result = { sessionId: "s-xn" };
+          else if (m.method === "Target.getTargetInfo") result = { targetInfo: { url: "https://creator.xiaohongshu.com/new/note-manager", title: "创作者中心" } };
+          else if (m.method === "Target.getTargets") result = { targetInfos: [{ type: "page", targetId: "xhs-n1", url: "https://creator.xiaohongshu.com/new/note-manager" }] };
+          else if (m.method === "Page.navigate") {
+            const navUrl = String(m.params?.url || "");
+            result = { frameId: "f1" };
+            ws.send(JSON.stringify({ id: m.id, result }));
+            if (navUrl.includes("/new/note-manager")) emitPage("req-p0", 0, 200);
+            return;
+          } else if (m.method === "Network.getResponseBody") {
+            const reqId = m.params?.requestId;
+            if (reqId === "req-p0") {
+              result = { body: JSON.stringify({ code: 0, success: true, data: { page: 1, has_more: true, notes: [
+                makeNote("n1", "第1页笔记", 100),
+              ] } }), base64Encoded: false };
+            } else if (reqId === "req-p1") {
+              // Deliberately includes overlapping n1 to verify note.id deduplication
+              result = { body: JSON.stringify({ code: 0, success: true, data: { page: 2, has_more: true, notes: [
+                makeNote("n1", "第1页笔记", 100),
+                makeNote("n2", "第2页笔记", 250),
+              ] } }), base64Encoded: false };
+            } else if (reqId === "req-p2") {
+              // Ends via disabled next button on next step (page still non-negative to verify disabled-button stop too!)
+              result = { body: JSON.stringify({ code: 0, success: true, data: { page: 3, has_more: true, notes: [
+                makeNote("n3", "第3页笔记", 360),
+              ] } }), base64Encoded: false };
+            } else if (reqId === "req-scroll-p1") {
+              result = { body: JSON.stringify({ code: 0, success: true, data: { page: -1, has_more: false, notes: [
+                makeNote("n-scroll", "滚动加载第2页", 777),
+              ] } }), base64Encoded: false };
+            }
+          } else if (m.method === "Runtime.evaluate") {
+            const expr = String(m.params?.expression || "");
+            if (expr.includes("/api/galaxy/v2/creator/note/user/posted")) rawFetchDetected = true;
+            if (expr.includes("triggerXhsPaginationStep")) {
+              const value = runInContext(expr, vmCtx);
+              result = { result: { value } };
+            } else {
+              result = { result: { value: { url: "https://creator.xiaohongshu.com/new/note-manager", ready: true, login: false, error: "" } } };
+            }
+          }
+          ws.send(JSON.stringify({ id: m.id, result }));
+        },
+      },
+    });
+    return {
+      wsUrl: `ws://127.0.0.1:${server.port}`,
+      stop: () => server.stop(true),
+      stats: () => ({ nextButtonClicks, scrollEvents, rawFetchDetected }),
+    };
+  }
+
+  // Case A: 3-page pagination component click + note.id deduplication + disabled-next-button termination
+  const pagerCdp = startXhsNativeCdp("pagination");
+  try {
+    const out = await runMaitianIsolatedWorker({
+      op: "sync", wsUrl: pagerCdp.wsUrl, pluginDir: root,
+      payload: {
+        project: { platforms: { xhs: { title: "第3页笔记" } } },
+        platforms: ["xhs"],
+        workUrls: {},
+      },
+    }).promise as any;
+    expect(pagerCdp.stats().rawFetchDetected).toBe(false);
+    expect(pagerCdp.stats().nextButtonClicks).toBe(2);
+    expect(out.xhs).toMatchObject({ status: "已发布", url: "https://www.xiaohongshu.com/explore/n3" });
+  } finally {
+    pagerCdp.stop();
+  }
+
+  // Case B: Infinite-scroll container mode triggers page 2 signed XHR captured over CDP
+  const scrollCdp = startXhsNativeCdp("scroll");
+  try {
+    const out = await runMaitianIsolatedWorker({
+      op: "sync", wsUrl: scrollCdp.wsUrl, pluginDir: root,
+      payload: {
+        project: { platforms: { xhs: { title: "滚动加载第2页" } } },
+        platforms: ["xhs"],
+        workUrls: {},
+      },
+    }).promise as any;
+    expect(scrollCdp.stats().rawFetchDetected).toBe(false);
+    expect(scrollCdp.stats().scrollEvents).toBeGreaterThanOrEqual(1);
+    expect(out.xhs).toMatchObject({ status: "已发布", url: "https://www.xiaohongshu.com/explore/n-scroll" });
+  } finally {
+    scrollCdp.stop();
+  }
+
+  // Case C: Page 2 HTTP 406 failure is diagnosed explicitly (NOT silently swallowed) while page 1 item still succeeds
+  const errCdp = startXhsNativeCdp("http-error");
+  try {
+    const out = await runMaitianIsolatedWorker({
+      op: "sync", wsUrl: errCdp.wsUrl, pluginDir: root,
+      payload: {
+        project: { platforms: { xhs: { title: "不在第1页" } } },
+        platforms: ["xhs"],
+        workUrls: { xhs: "https://www.xiaohongshu.com/explore/missing-p2" },
+      },
+    }).promise as any;
+    expect(out.xhs.status).toBe("状态未确认");
+    expect(out.xhs.note).toContain("HTTP 406");
+  } finally {
+    errCdp.stop();
+  }
+});
+
+test("Fix 3 guard: Douyin falls back on demand to non-status=0 buckets and item/list with explicit audit updates and zero overhead for normal accounts", async () => {
+  const root = makeTempStateRoot();
+  mkdirSync(join(root, "lib"));
+  writeFileSync(join(root, "lib", "cdp.js"), "export {};");
+  writeFileSync(join(root, "lib", "publish.js"), 'export const ORDER = ["douyin"]; export const ADAPTERS = { douyin: {} };');
+  const nowSec = Math.floor((Date.now() - 3600_000) / 1000);
+
+  function startDouyinBucketServer(buckets: Record<string, any[]>, itemListItems: any[] | null) {
+    const visitedStatuses: string[] = [];
+    let currentUrl = "about:blank";
+    const server = Bun.serve<undefined>({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
+      websocket: {
+        message(ws, msg) {
+          const m = JSON.parse(String(msg));
+          let result: unknown = {};
+          if (m.method === "Target.createTarget") result = { targetId: "dy-fb" };
+          else if (m.method === "Target.attachToTarget") result = { sessionId: "s-dy-fb" };
+          else if (m.method === "Target.getTargetInfo") result = { targetInfo: { url: currentUrl, title: "抖音创作者中心" } };
+          else if (m.method === "Target.getTargets") result = { targetInfos: [{ type: "page", targetId: "dy-fb", url: currentUrl }] };
+          else if (m.method === "Page.navigate") {
+            currentUrl = String(m.params?.url || "");
+            const st = new URL(currentUrl).searchParams.get("status") ?? "";
+            visitedStatuses.push(st);
+            result = { frameId: "f1" };
+          } else if (m.method === "Runtime.evaluate") {
+            const expr = String(m.params?.expression || "");
+            if (expr.includes("/web/api/creator/item/list")) {
+              result = {
+                result: {
+                  value: itemListItems !== null
+                    ? { ok: true, complete: true, items: itemListItems }
+                    : { ok: false, complete: false, items: [] },
+                },
+              };
+            } else {
+              const st = URL.canParse(currentUrl) ? (new URL(currentUrl).searchParams.get("status") ?? "0") : "0";
+              result = {
+                result: {
+                  value: {
+                    url: currentUrl,
+                    ready: true,
+                    data: { works: buckets[st] || [], hasMore: 0, cursor: 0 },
+                  },
+                },
+              };
+            }
+          }
+          ws.send(JSON.stringify({ id: m.id, result }));
+        },
+      },
+    });
+    return { wsUrl: `ws://127.0.0.1:${server.port}`, visitedStatuses, stop: () => server.stop(true) };
+  }
+
+  const okWork = {
+    aweme_id: "7700000000000000001",
+    item_title: "正常作品",
+    publish_time: nowSec,
+    create_time: nowSec,
+    status_value: 102,
+    status: { is_delete: false, is_private: false, is_prohibited: false, in_reviewing: false },
+    statistics: { play_count: 1200, digg_count: 50, comment_count: 8, collect_count: 10, share_count: 4 },
+  };
+  const rejectedInBucket3 = {
+    aweme_id: "7700000000000000002",
+    item_title: "限流后移出到status3",
+    publish_time: nowSec,
+    create_time: nowSec,
+    status_value: 102,
+    status: { is_delete: false, is_private: false, is_prohibited: true, in_reviewing: false },
+    review_struct: { should_tell: true, status_desc: "未通过", extra: JSON.stringify({ reason_brief: "存在违规内容" }) },
+    statistics: { play_count: 88, digg_count: 2, comment_count: 0, collect_count: 0, share_count: 0 },
+  };
+  const privateInBucket4NoStats = {
+    aweme_id: "7700000000000000003",
+    item_title: "已转私密作品",
+    publish_time: nowSec,
+    create_time: nowSec,
+    status_value: 102,
+    status: { is_delete: false, is_private: true, is_prohibited: false, in_reviewing: false },
+  };
+
+  // Case A: Healthy account where all works live in status=0 -> ZERO fallback status=1/2/3/4 requests!
+  const normalCdp = startDouyinBucketServer({ "0": [okWork] }, []);
+  const fxNormal = opsFixture((req, onProgress) => runMaitianIsolatedWorker({ ...req, wsUrl: normalCdp.wsUrl, pluginDir: root }, onProgress));
+  try {
+    const a = fxNormal.account({ platforms: ["douyin"] });
+    fxNormal.runtime.registerPlannedDir(a, fxNormal.writeProject(a, "ep-normal", { platforms: { douyin: { title: "正常作品" } } }));
+    fxNormal.runtime.store.setTask(a.id, "ep-normal", "douyin", "published", "已发布", { url: "https://www.douyin.com/video/7700000000000000001" });
+    const res = await fxNormal.runtime.executeMetrics(a);
+    expect(res.updated).toBe(1);
+    expect(res.failures).toEqual([]);
+    expect(normalCdp.visitedStatuses).toEqual(["0"]);
+  } finally {
+    normalCdp.stop();
+    await fxNormal.close();
+  }
+
+  // Case B: Mixed non-status=0 works: status=3 with stats, status=4 private without stats, item/list rejected without stats, and completely purged work
+  const fallbackCdp = startDouyinBucketServer(
+    {
+      "0": [okWork],
+      "1": [],
+      "2": [],
+      "3": [rejectedInBucket3],
+      "4": [privateInBucket4NoStats],
+    },
+    [
+      { id: "7700000000000000004", title: "仅在itemlist中", metrics: null, review: { status: 3, status_desc: "审核未通过", details: [{ text: "内容已被下架" }] }, visibility: "prohibited" },
+    ],
+  );
+  const fxFallback = opsFixture((req, onProgress) => runMaitianIsolatedWorker({ ...req, wsUrl: fallbackCdp.wsUrl, pluginDir: root }, onProgress));
+  try {
+    const a = fxFallback.account({ platforms: ["douyin"] });
+    const specs = [
+      ["ep-ok", "正常作品", "7700000000000000001"],
+      ["ep-s3", "限流后移出到status3", "7700000000000000002"],
+      ["ep-s4", "已转私密作品", "7700000000000000003"],
+      ["ep-il", "仅在itemlist中", "7700000000000000004"],
+      ["ep-gone", "已彻底删除移出作品", "7700000000000000005"],
+    ] as const;
+    for (const [epId, title, awemeId] of specs) {
+      fxFallback.runtime.registerPlannedDir(a, fxFallback.writeProject(a, epId, { platforms: { douyin: { title } } }));
+      fxFallback.runtime.store.setTask(a.id, epId, "douyin", "published", "已发布", {
+        url: `https://www.douyin.com/video/${awemeId}`,
+        auditStatus: "limited",
+        auditReason: "历史限流",
+      });
+    }
+
+    const res = await fxFallback.runtime.executeMetrics(a);
+    // Zero anonymous "当前作品列表未找到精确匹配" failures!
+    expect(res.failures).toEqual([]);
+    expect(res.updated).toBe(2); // ep-ok + ep-s3 returned real play counts
+    expect(fxFallback.runtime.store.latestEpisodeMetric(a.id, "ep-ok", "douyin")?.views).toBe(1200);
+    expect(fxFallback.runtime.store.latestEpisodeMetric(a.id, "ep-s3", "douyin")?.views).toBe(88);
+    expect(fxFallback.runtime.store.getTask(a.id, "ep-s3", "douyin")).toMatchObject({ auditStatus: "rejected" });
+    expect(fxFallback.runtime.store.getTask(a.id, "ep-s3", "douyin")?.auditReason).toContain("存在违规内容");
+    expect(fxFallback.runtime.store.getTask(a.id, "ep-s4", "douyin")).toMatchObject({ auditStatus: "private" });
+    expect(fxFallback.runtime.store.getTask(a.id, "ep-il", "douyin")).toMatchObject({ auditStatus: "rejected" });
+    expect(fxFallback.runtime.store.getTask(a.id, "ep-il", "douyin")?.auditReason).toContain("内容已被下架");
+    expect(fxFallback.runtime.store.getTask(a.id, "ep-gone", "douyin")).toMatchObject({ auditStatus: "deleted" });
+    expect(fxFallback.runtime.store.getTask(a.id, "ep-gone", "douyin")?.auditReason).toContain("status=0/1/2/3/4");
+    // Each fallback status bucket was fetched at most once across all 4 missing items thanks to pageCache!
+    expect(fallbackCdp.visitedStatuses).toEqual(["0", "1", "2", "3", "4"]);
+  } finally {
+    fallbackCdp.stop();
+    await fxFallback.close();
+  }
+});
+
+test("Fix 4 guard: scanPlans hydrates real 发布记录.json without clobbering drafts/existing data or crashing on corrupt files, and executeMetrics refreshes ops_platform_health", async () => {
+  let clockMs = Date.parse("2026-12-16T08:00:00.000Z");
+  let failDouyin = true;
+  const worker = ((req) => ({
+    promise: Promise.resolve().then(() => {
+      if (req.op === "metrics") {
+        return (req.payload.items as Array<{ episodeId: string; platform: string }>).map((item) => {
+          if (item.platform === "douyin" && failDouyin) {
+            return { episodeId: item.episodeId, platform: item.platform, ok: false, error: "模拟抖音临时异常" };
+          }
+          return {
+            episodeId: item.episodeId,
+            platform: item.platform,
+            ok: true,
+            metric: { views: item.platform === "channels" ? 600 : item.platform === "xhs" ? 300 : 900 },
+            auditStatus: "ok",
+            auditReason: "",
+          };
+        });
+      }
+      return {};
+    }),
+    abort() {},
+  })) as MaitianWorkerRunner;
+
+  const f = opsFixture(worker, { now: () => clockMs });
+  try {
+    const a = f.account({ platforms: ["douyin", "xhs", "channels"] });
+
+    // 1. Episode initially scanned as planned (like existing Dec episodes in ops.sqlite)
+    const epDecDir = f.writeProject(a, "catcher-anything-shutdown-20261211", {
+      name: "12月真实混合状态作品",
+      platforms: {
+        douyin: { title: "抖音标题" },
+        xhs: { title: "小红书标题" },
+        channels: { body: "视频号正文" },
+      },
+    });
+    const scan0 = f.runtime.scanPlansForAccount(a);
+    expect(scan0.added).toContain("12月真实混合状态作品");
+    expect(f.runtime.store.getTask(a.id, "catcher-anything-shutdown-20261211", "douyin")?.state).toBe("planned");
+    expect(f.runtime.store.getTask(a.id, "catcher-anything-shutdown-20261211", "xhs")?.state).toBe("planned");
+    expect(f.runtime.store.getTask(a.id, "catcher-anything-shutdown-20261211", "channels")?.state).toBe("planned");
+
+    // Write real-schema 发布记录.json (matching observed production files!)
+    const chUrl = "https://finder.video.qq.com/251/20302/stodownload?encfilekey=realKey123&token=abc";
+    const xhsUrl = "https://www.xiaohongshu.com/explore/6b0d6293000000002a03b0c5";
+    writeFileSync(join(epDecDir, "发布记录.json"), JSON.stringify({
+      updatedAt: "2026-12-14T02:20:10.213Z",
+      platforms: {
+        xhs: { name: "小红书", state: "待你点发布", url: "", detail: "核对后点发布" },
+        douyin: { name: "抖音", state: "已发布", url: "", detail: "已自动点击发布" },
+        channels: { name: "视频号", state: "已发布", url: chUrl, detail: "已发布" },
+      },
+    }, null, 2), "utf8");
+
+    // 2. Episode with non-published states (审核中 with URL, 待点发布, 待确认发布结果) MUST stay planned
+    const epDraftDir = f.writeProject(a, "ep-draft-only", {
+      name: "草稿与待发布作品",
+      platforms: { douyin: { title: "草稿1" }, xhs: { title: "草稿2" }, channels: { body: "草稿3" } },
+    });
+    writeFileSync(join(epDraftDir, "发布记录.json"), JSON.stringify({
+      updatedAt: "2026-12-14T02:33:13.233Z",
+      platforms: {
+        xhs: { name: "小红书", state: "审核中", url: "https://www.xiaohongshu.com/explore/6b0ccc4b0000000022039ccf", detail: "审核中" },
+        douyin: { name: "抖音", state: "待点发布", url: "", detail: "等待本人点发布" },
+        channels: { name: "视频号", state: "待确认发布结果", url: "", detail: "发布任务中断" },
+      },
+    }, null, 2), "utf8");
+
+    // 3. Episode with corrupted 发布记录.json MUST NOT crash scanPlansForAccount
+    const epCorruptDir = f.writeProject(a, "ep-corrupt-record", {
+      name: "损坏记录工程",
+      platforms: { douyin: { title: "损坏1" }, xhs: { title: "损坏2" }, channels: { body: "损坏3" } },
+    });
+    writeFileSync(join(epCorruptDir, "发布记录.json"), "{ broken json", "utf8");
+
+    // 4. Episode with existing published URL and awaiting_user state MUST NEVER be overwritten
+    const epPreserveDir = f.writeProject(a, "ep-preserve-existing", {
+      name: "保留已有状态工程",
+      platforms: { douyin: { title: "保留1" }, xhs: { title: "保留2" }, channels: { body: "保留3" } },
+    });
+    f.runtime.registerPlannedDir(a, epPreserveDir);
+    f.runtime.store.setTask(a.id, "ep-preserve-existing", "xhs", "published", "人工核对已发布", {
+      url: xhsUrl,
+      publishedAt: "2026-12-10T01:00:00.000Z",
+      auditStatus: "limited",
+      auditReason: "保留原风控原因",
+    });
+    f.runtime.store.setTask(a.id, "ep-preserve-existing", "douyin", "awaiting_user", "等人工点发布");
+    writeFileSync(join(epPreserveDir, "发布记录.json"), JSON.stringify({
+      updatedAt: "2026-12-15T05:00:00.000Z",
+      platforms: {
+        xhs: { name: "小红书", state: "已发布", url: "https://www.xiaohongshu.com/explore/different999", detail: "覆盖尝试" },
+        douyin: { name: "抖音", state: "已发布", url: "https://www.douyin.com/video/7713932950965964067", detail: "覆盖尝试" },
+      },
+    }, null, 2), "utf8");
+
+    const scan1 = f.runtime.scanPlansForAccount(a);
+    expect(scan1.warnings.some((w) => w.includes("发布记录.json"))).toBe(true);
+    // Real mixed episode hydrated accurately
+    expect(f.runtime.store.getTask(a.id, "catcher-anything-shutdown-20261211", "xhs")?.state).toBe("planned");
+    expect(f.runtime.store.getTask(a.id, "catcher-anything-shutdown-20261211", "douyin")).toMatchObject({
+      state: "published",
+      url: "",
+      detail: "已自动点击发布",
+      publishedAt: "2026-12-14T02:20:10.213Z",
+    });
+    expect(f.runtime.store.getTask(a.id, "catcher-anything-shutdown-20261211", "channels")).toMatchObject({
+      state: "published",
+      url: chUrl,
+      detail: "已发布",
+      publishedAt: "2026-12-14T02:20:10.213Z",
+    });
+    // Draft / reviewing / pending states NEVER falsely promoted to published
+    expect(f.runtime.store.getTask(a.id, "ep-draft-only", "xhs")?.state).toBe("planned");
+    expect(f.runtime.store.getTask(a.id, "ep-draft-only", "douyin")?.state).toBe("planned");
+    expect(f.runtime.store.getTask(a.id, "ep-draft-only", "channels")?.state).toBe("planned");
+    // Corrupted JSON did not block scanning publish.json
+    expect(f.runtime.store.getTask(a.id, "ep-corrupt-record", "douyin")?.state).toBe("planned");
+    // Existing published URL/audit & awaiting_user state strictly preserved
+    expect(f.runtime.store.getTask(a.id, "ep-preserve-existing", "xhs")).toMatchObject({
+      state: "published",
+      url: xhsUrl,
+      detail: "人工核对已发布",
+      publishedAt: "2026-12-10T01:00:00.000Z",
+      auditStatus: "limited",
+      auditReason: "保留原风控原因",
+    });
+    expect(f.runtime.store.getTask(a.id, "ep-preserve-existing", "douyin")?.state).toBe("awaiting_user");
+
+    // Re-scan is idempotent (no churn)
+    const scan2 = f.runtime.scanPlansForAccount(a);
+    expect(scan2.updated).toEqual([]);
+
+    // Backfilling missing URL onto an already-published task works without clobbering detail
+    const dyBackfillUrl = "https://www.douyin.com/video/7713931372645059849";
+    writeFileSync(join(epDecDir, "发布记录.json"), JSON.stringify({
+      updatedAt: "2026-12-14T02:20:10.213Z",
+      platforms: {
+        xhs: { name: "小红书", state: "待你点发布", url: "", detail: "核对后点发布" },
+        douyin: { name: "抖音", state: "已发布", url: dyBackfillUrl, detail: "已发布" },
+        channels: { name: "视频号", state: "已发布", url: chUrl, detail: "已发布" },
+      },
+    }, null, 2), "utf8");
+    const scan3 = f.runtime.scanPlansForAccount(a);
+    expect(scan3.updated).toContain("12月真实混合状态作品");
+    expect(f.runtime.store.getTask(a.id, "catcher-anything-shutdown-20261211", "douyin")).toMatchObject({
+      state: "published",
+      url: dyBackfillUrl,
+      detail: "已自动点击发布",
+    });
+
+    // 5. executeMetrics refreshes ops_platform_health to ok for succeeded platforms (both batch and single-episode)
+    const oldCheckedAt = Date.parse("2026-12-11T03:27:00.000Z");
+    f.runtime.store.updatePlatformHealth(a.id, "channels", "expired", "跳转至登录页", oldCheckedAt);
+    f.runtime.store.updatePlatformHealth(a.id, "xhs", "error", "限时内未读取到已登录后台的证据", oldCheckedAt);
+    f.runtime.store.updatePlatformHealth(a.id, "douyin", "error", "旧抖音错误", oldCheckedAt);
+
+    // Batch metrics: channels & xhs succeed while douyin fails -> channels & xhs MUST refresh to ok immediately!
+    await expect(f.runtime.executeMetrics(a)).rejects.toThrow("模拟抖音临时异常");
+    const healthAfterBatch = Object.fromEntries(f.runtime.store.listPlatformHealth(a.id).map((h) => [h.platform, h]));
+    expect(healthAfterBatch.channels).toMatchObject({ loginStatus: "ok", lastError: "", loginCheckedAt: clockMs });
+    expect(healthAfterBatch.channels!.loginSince).toBe(clockMs);
+    expect(healthAfterBatch.xhs).toMatchObject({ loginStatus: "ok", lastError: "", loginCheckedAt: clockMs });
+    expect(healthAfterBatch.douyin).toMatchObject({ loginStatus: "error", lastError: "旧抖音错误", loginCheckedAt: oldCheckedAt });
+
+    // Single-episode metrics: douyin succeeds -> douyin MUST also refresh to ok!
+    failDouyin = false;
+    clockMs += 60_000;
+    const singleRes = await f.runtime.executeMetrics(a, "catcher-anything-shutdown-20261211", ["douyin"]);
+    expect(singleRes.updated).toBe(1);
+    const healthAfterSingle = Object.fromEntries(f.runtime.store.listPlatformHealth(a.id).map((h) => [h.platform, h]));
+    expect(healthAfterSingle.douyin).toMatchObject({ loginStatus: "ok", lastError: "", loginCheckedAt: clockMs });
+  } finally {
+    await f.close();
+  }
+});
+
+test("Review Blocker 1-5 guards: XHS scroll anchor/sidebar nav/parent-li disabled/duplicate-page error, Douyin item/list missing has_more, and item-level publishedAt", async () => {
+  const root = makeTempStateRoot();
+  mkdirSync(join(root, "lib"));
+  writeFileSync(join(root, "lib", "cdp.js"), "export {};");
+  writeFileSync(join(root, "lib", "publish.js"), 'export const ORDER = ["xhs","douyin"]; export const ADAPTERS = { xhs: {}, douyin: {} };');
+  const recentSec = Math.floor((Date.now() - 60_000) / 1000);
+  const visibleRects = () => [{ width: 100, height: 30 }];
+
+  // 1 & 2a: Top header with border-bottom/justify-end + sidebar [role="navigation"] + swiper-pagination MUST NOT scroll back to top or falsely return exhausted!
+  {
+    let topHeaderScrolled = false;
+    let cardFooterScrolled = false;
+    let tailSentinelScrolled = false;
+    let sidebarClicked = false;
+    let pageIdx = 0;
+    let currentWs: any = null;
+    const emitPage = (reqId: string, pageNum: number) => {
+      currentWs?.send(JSON.stringify({
+        method: "Network.responseReceived", sessionId: "s-adv1",
+        params: { requestId: reqId, type: "XHR", response: { url: `https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=${pageNum}&tab=0`, status: 200 } },
+      }));
+      currentWs?.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-adv1", params: { requestId: reqId } }));
+    };
+
+    const topHeader = {
+      className: "header border-bottom justify-end",
+      innerText: "创作者中心",
+      getClientRects: visibleRects,
+      scrollIntoView() { topHeaderScrolled = true; },
+    };
+    const cardFooter = {
+      className: "card-footer card-bottom",
+      innerText: "操作",
+      getClientRects: visibleRects,
+      scrollIntoView() { cardFooterScrolled = true; },
+    };
+    const tailSentinel = {
+      className: "list-load-more-sentinel",
+      innerText: "",
+      getClientRects: visibleRects,
+      scrollIntoView() { tailSentinelScrolled = true; },
+    };
+    const scrollContainer = {
+      scrollHeight: 2000,
+      clientHeight: 500,
+      scrollTop: 0,
+      parentElement: null as any,
+      dispatchEvent(ev: { type?: string }) {
+        if (ev?.type === "scroll" && pageIdx === 0) {
+          pageIdx = 1;
+          emitPage("req-adv-p1", 1);
+        }
+      },
+    };
+    const lastCard = {
+      parentElement: scrollContainer,
+      scrollIntoView() {},
+      contains: (node: unknown) => node === cardFooter,
+      compareDocumentPosition: (node: unknown) => {
+        if (node === topHeader) return 2; // DOCUMENT_POSITION_PRECEDING
+        if (node === cardFooter) return 20; // FOLLOWING | CONTAINED_BY
+        if (node === tailSentinel) return 4; // DOCUMENT_POSITION_FOLLOWING only
+        return 0;
+      },
+    };
+    const sidebarActiveItem = {
+      tagName: "LI",
+      className: "nav-item active",
+      innerText: "1",
+      getClientRects: visibleRects,
+      getAttribute: () => null,
+      click() { sidebarClicked = true; },
+    };
+    const sidebarNav = {
+      className: "sidebar-menu",
+      getClientRects: visibleRects,
+      getAttribute: (name: string) => name === "aria-label" ? "主导航" : null,
+      querySelectorAll: () => [sidebarActiveItem],
+    };
+    const swiperPager = {
+      className: "swiper-pagination",
+      getClientRects: visibleRects,
+      querySelectorAll: () => [sidebarActiveItem],
+    };
+    const vmCtx = createContext({
+      document: {
+        readyState: "complete",
+        body: { innerText: "笔记管理", scrollHeight: 2000, clientHeight: 500, scrollTop: 0, dispatchEvent() {} },
+        documentElement: { scrollHeight: 2000, clientHeight: 500, scrollTop: 0, dispatchEvent() {} },
+        scrollingElement: scrollContainer,
+        querySelectorAll(sel: string) {
+          if (sel === ".note-card") return [lastCard];
+          if (sel.includes("pagination")) {
+            // Confirm narrow selector does NOT contain unconstrained [role="navigation"]!
+            expect(sel).not.toMatch(/\[role="navigation"\](?!\[aria-label)/);
+            return [swiperPager];
+          }
+          if (sel.includes("bottom") || sel.includes("footer") || sel.includes("end")) {
+            return [topHeader, cardFooter, tailSentinel];
+          }
+          if (sel.includes("load-more") && sel.includes("sentinel")) {
+            return [tailSentinel];
+          }
+          if (sel.includes("role=\"navigation\"")) return [sidebarNav];
+          return [];
+        },
+      },
+      window: { scrollTo() {}, dispatchEvent() {} },
+      location: new URL("https://creator.xiaohongshu.com/new/note-manager"),
+      Event: class FakeEvent { constructor(public type: string) {} },
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", overflowY: "auto" }),
+    });
+
+    const srv = Bun.serve<undefined>({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req, s) { return s.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
+      websocket: {
+        message(ws, msg) {
+          currentWs = ws;
+          const m = JSON.parse(String(msg));
+          let result: unknown = {};
+          if (m.method === "Target.createTarget") result = { targetId: "adv1" };
+          else if (m.method === "Target.attachToTarget") result = { sessionId: "s-adv1" };
+          else if (m.method === "Target.getTargetInfo") result = { targetInfo: { url: "https://creator.xiaohongshu.com/new/note-manager", title: "创作者中心" } };
+          else if (m.method === "Target.getTargets") result = { targetInfos: [{ type: "page", targetId: "adv1", url: "https://creator.xiaohongshu.com/new/note-manager" }] };
+          else if (m.method === "Page.navigate") {
+            result = { frameId: "f1" };
+            ws.send(JSON.stringify({ id: m.id, result }));
+            emitPage("req-adv-p0", 0);
+            return;
+          } else if (m.method === "Network.getResponseBody") {
+            const isP1 = m.params?.requestId === "req-adv-p1";
+            result = {
+              body: JSON.stringify({
+                code: 0, success: true,
+                data: isP1
+                  ? { page: -1, has_more: false, notes: [{ id: "n-adv-p2", display_title: "第2页目标", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec }] }
+                  : { page: 1, has_more: true, notes: [{ id: "n-adv-p1", display_title: "第1页笔记", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec }] },
+              }),
+              base64Encoded: false,
+            };
+          } else if (m.method === "Runtime.evaluate") {
+            const expr = String(m.params?.expression || "");
+            if (expr.includes("triggerXhsPaginationStep")) {
+              result = { result: { value: runInContext(expr, vmCtx) } };
+            } else {
+              result = { result: { value: { url: "https://creator.xiaohongshu.com/new/note-manager", ready: true, login: false, error: "" } } };
+            }
+          }
+          ws.send(JSON.stringify({ id: m.id, result }));
+        },
+      },
+    });
+    try {
+      const out = await runMaitianIsolatedWorker({
+        op: "sync", wsUrl: `ws://127.0.0.1:${srv.port}`, pluginDir: root,
+        payload: { project: { platforms: { xhs: { title: "第2页目标" } } }, platforms: ["xhs"], workUrls: {} },
+      }).promise as any;
+      expect(out.xhs).toMatchObject({ status: "已发布", url: "https://www.xiaohongshu.com/explore/n-adv-p2" });
+      expect(topHeaderScrolled).toBe(false);
+      expect(cardFooterScrolled).toBe(false);
+      expect(tailSentinelScrolled).toBe(true);
+      expect(sidebarClicked).toBe(false);
+    } finally {
+      srv.stop(true);
+    }
+  }
+
+  // 2b: <li class="ant-pagination-disabled"><button aria-label="Next"> parent <li> disabled state MUST be recognized (returns exhausted, never clicks)!
+  {
+    let btnClicks = 0;
+    const parentLi = {
+      tagName: "LI",
+      className: "ant-pagination-next ant-pagination-disabled",
+      parentElement: null,
+      getAttribute: (name: string) => name === "aria-disabled" ? "true" : null,
+    };
+    const innerBtn = {
+      tagName: "BUTTON",
+      className: "ant-pagination-item-link",
+      innerText: "",
+      disabled: false,
+      parentElement: parentLi,
+      getClientRects: visibleRects,
+      getAttribute: (name: string) => name === "aria-label" ? "Next" : null,
+      querySelector: () => null,
+      scrollIntoView() {},
+      click() { btnClicks++; },
+    };
+    const pager = {
+      className: "ant-pagination",
+      getClientRects: visibleRects,
+      querySelectorAll: () => [innerBtn],
+    };
+    const vmCtx = createContext({
+      document: {
+        readyState: "complete",
+        body: { innerText: "笔记管理" },
+        querySelectorAll(sel: string) {
+          if (sel.includes("pagination")) return [pager];
+          return [];
+        },
+      },
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    });
+    const srv = Bun.serve<undefined>({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req, s) { return s.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
+      websocket: {
+        message(ws, msg) {
+          const m = JSON.parse(String(msg));
+          let result: unknown = {};
+          if (m.method === "Target.createTarget") result = { targetId: "adv2" };
+          else if (m.method === "Target.attachToTarget") result = { sessionId: "s-adv2" };
+          else if (m.method === "Target.getTargetInfo") result = { targetInfo: { url: "https://creator.xiaohongshu.com/new/note-manager", title: "创作者中心" } };
+          else if (m.method === "Target.getTargets") result = { targetInfos: [{ type: "page", targetId: "adv2", url: "https://creator.xiaohongshu.com/new/note-manager" }] };
+          else if (m.method === "Page.navigate") {
+            result = { frameId: "f1" };
+            ws.send(JSON.stringify({ id: m.id, result }));
+            ws.send(JSON.stringify({
+              method: "Network.responseReceived", sessionId: "s-adv2",
+              params: { requestId: "req-li-p0", type: "XHR", response: { url: "https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=0&tab=0", status: 200 } },
+            }));
+            ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-adv2", params: { requestId: "req-li-p0" } }));
+            return;
+          } else if (m.method === "Network.getResponseBody") {
+            result = { body: JSON.stringify({ code: 0, success: true, data: { page: 1, has_more: true, notes: [
+              { id: "only-note", display_title: "唯一笔记", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec },
+            ] } }), base64Encoded: false };
+          } else if (m.method === "Runtime.evaluate") {
+            const expr = String(m.params?.expression || "");
+            if (expr.includes("triggerXhsPaginationStep")) {
+              result = { result: { value: runInContext(expr, vmCtx) } };
+            } else {
+              result = { result: { value: { url: "https://creator.xiaohongshu.com/new/note-manager", ready: true, login: false, error: "" } } };
+            }
+          }
+          ws.send(JSON.stringify({ id: m.id, result }));
+        },
+      },
+    });
+    try {
+      const out = await runMaitianIsolatedWorker({
+        op: "sync", wsUrl: `ws://127.0.0.1:${srv.port}`, pluginDir: root,
+        payload: { project: { platforms: { xhs: { title: "唯一笔记" } } }, platforms: ["xhs"], workUrls: {} },
+      }).promise as any;
+      expect(btnClicks).toBe(0);
+      expect(out.xhs).toMatchObject({ status: "已发布", url: "https://www.xiaohongshu.com/explore/only-note" });
+    } finally {
+      srv.stop(true);
+    }
+  }
+
+  // 3: XHS consecutive duplicate non-empty pages MUST surface paginationError and NOT fake page=-1 / completed=true!
+  {
+    let dupReqCount = 0;
+    const srv = Bun.serve<undefined>({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req, s) { return s.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
+      websocket: {
+        message(ws, msg) {
+          const m = JSON.parse(String(msg));
+          let result: unknown = {};
+          if (m.method === "Target.createTarget") result = { targetId: "adv3" };
+          else if (m.method === "Target.attachToTarget") result = { sessionId: "s-adv3" };
+          else if (m.method === "Target.getTargetInfo") result = { targetInfo: { url: "https://creator.xiaohongshu.com/new/note-manager", title: "创作者中心" } };
+          else if (m.method === "Target.getTargets") result = { targetInfos: [{ type: "page", targetId: "adv3", url: "https://creator.xiaohongshu.com/new/note-manager" }] };
+          else if (m.method === "Page.navigate") {
+            result = { frameId: "f1" };
+            ws.send(JSON.stringify({ id: m.id, result }));
+            ws.send(JSON.stringify({
+              method: "Network.responseReceived", sessionId: "s-adv3",
+              params: { requestId: "req-dup-0", type: "XHR", response: { url: "https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=0&tab=0", status: 200 } },
+            }));
+            ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-adv3", params: { requestId: "req-dup-0" } }));
+            return;
+          } else if (m.method === "Network.getResponseBody") {
+            // Always returns the exact same non-empty page with page=1, has_more=true (stuck pagination!)
+            result = { body: JSON.stringify({ code: 0, success: true, data: { page: 1, has_more: true, notes: [
+              { id: "dup-note-1", display_title: "重复页笔记", permission_code: 0, tab_status: 1, schedule_post_time: 0, visible_time: recentSec },
+            ] } }), base64Encoded: false };
+          } else if (m.method === "Runtime.evaluate") {
+            const expr = String(m.params?.expression || "");
+            if (expr.includes("triggerXhsPaginationStep")) {
+              dupReqCount++;
+              const reqId = `req-dup-${dupReqCount}`;
+              result = { result: { value: { action: "clicked", mode: "pagination" } } };
+              ws.send(JSON.stringify({ id: m.id, result }));
+              ws.send(JSON.stringify({
+                method: "Network.responseReceived", sessionId: "s-adv3",
+                params: { requestId: reqId, type: "XHR", response: { url: `https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted?page=1&tab=0`, status: 200 } },
+              }));
+              ws.send(JSON.stringify({ method: "Network.loadingFinished", sessionId: "s-adv3", params: { requestId: reqId } }));
+              return;
+            }
+            result = { result: { value: { url: "https://creator.xiaohongshu.com/new/note-manager", ready: true, login: false, error: "" } } };
+          }
+          ws.send(JSON.stringify({ id: m.id, result }));
+        },
+      },
+    });
+    try {
+      // Title-only match on page 1 MUST NOT assume complete inventory when pagination got stuck returning duplicates!
+      const outTitle = await runMaitianIsolatedWorker({
+        op: "sync", wsUrl: `ws://127.0.0.1:${srv.port}`, pluginDir: root,
+        payload: { project: { platforms: { xhs: { title: "重复页笔记" } } }, platforms: ["xhs"], workUrls: {} },
+      }).promise as any;
+      expect(outTitle.xhs.status).toBe("状态未确认");
+      expect(outTitle.xhs.note).toContain("未确认加载完整");
+      expect(outTitle.xhs.note).toContain("重复数据");
+
+      // Missing note lookup ALSO surfaces the stuck-duplicate diagnostic!
+      const outMissing = await runMaitianIsolatedWorker({
+        op: "sync", wsUrl: `ws://127.0.0.1:${srv.port}`, pluginDir: root,
+        payload: { project: { platforms: { xhs: { title: "目标笔记" } } }, platforms: ["xhs"], workUrls: { xhs: "https://www.xiaohongshu.com/explore/not-in-p1" } },
+      }).promise as any;
+      expect(outMissing.xhs.status).toBe("状态未确认");
+      expect(outMissing.xhs.note).toContain("重复数据");
+    } finally {
+      srv.stop(true);
+    }
+  }
+
+  // 4: Douyin item/list response omitting `has_more` (undefined) MUST NOT set complete=true or falsely mark absent work as deleted!
+  {
+    let currentUrl = "about:blank";
+    const okWork = {
+      aweme_id: "7700000000000000101",
+      item_title: "正常作品",
+      publish_time: recentSec,
+      create_time: recentSec,
+      status_value: 102,
+      status: { is_delete: false, is_private: false, is_prohibited: false, in_reviewing: false },
+      statistics: { play_count: 500, digg_count: 10, comment_count: 1, collect_count: 2, share_count: 0 },
+    };
+    const itemListVm = createContext({
+      location: new URL("https://creator.douyin.com/janus/douyin/creator/pc/work_list"),
+      fetch: async () => ({
+        ok: true,
+        text: async () => JSON.stringify({ items: [{ id: "7700000000000000101", metrics: null, review: null }] }), // has_more intentionally undefined!
+      }),
+    });
+    const dySrv = Bun.serve<undefined>({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req, s) { return s.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
+      websocket: {
+        async message(ws, msg) {
+          const m = JSON.parse(String(msg));
+          let result: unknown = {};
+          if (m.method === "Target.createTarget") result = { targetId: "dy-hm" };
+          else if (m.method === "Target.attachToTarget") result = { sessionId: "s-dy-hm" };
+          else if (m.method === "Target.getTargetInfo") result = { targetInfo: { url: currentUrl, title: "抖音创作者中心" } };
+          else if (m.method === "Target.getTargets") result = { targetInfos: [{ type: "page", targetId: "dy-hm", url: currentUrl }] };
+          else if (m.method === "Page.navigate") {
+            currentUrl = String(m.params?.url || "");
+            result = { frameId: "f1" };
+          } else if (m.method === "Runtime.evaluate") {
+            const expr = String(m.params?.expression || "");
+            if (expr.includes("/web/api/creator/item/list")) {
+              const value = await runInContext(expr, itemListVm);
+              result = { result: { value } };
+            } else {
+              const st = URL.canParse(currentUrl) ? (new URL(currentUrl).searchParams.get("status") ?? "0") : "0";
+              result = { result: { value: { url: currentUrl, ready: true, data: { works: st === "0" ? [okWork] : [], hasMore: 0, cursor: 0 } } } };
+            }
+          }
+          ws.send(JSON.stringify({ id: m.id, result }));
+        },
+      },
+    });
+    const fx = opsFixture((req, onProgress) => runMaitianIsolatedWorker({ ...req, wsUrl: `ws://127.0.0.1:${dySrv.port}`, pluginDir: root }, onProgress));
+    try {
+      const a = fx.account({ platforms: ["douyin"] });
+      fx.runtime.registerPlannedDir(a, fx.writeProject(a, "ep-dy-absent", { platforms: { douyin: { title: "未确认作品" } } }));
+      fx.runtime.store.setTask(a.id, "ep-dy-absent", "douyin", "published", "已发布", {
+        url: "https://www.douyin.com/video/7700000000000000999",
+        auditStatus: "limited",
+        auditReason: "原限流状态",
+      });
+      // Because item/list omitted has_more, complete MUST be false -> fails safely instead of falsely marking deleted!
+      await expect(fx.runtime.executeMetrics(a)).rejects.toThrow("未找到精确匹配");
+      expect(fx.runtime.store.getTask(a.id, "ep-dy-absent", "douyin")?.auditStatus).toBe("limited");
+
+      // 5: Item-level publishedAt (without top-level updatedAt or detail) hydrates planned -> published cleanly
+      const epItemTsDir = fx.writeProject(a, "ep-item-published-at", { platforms: { douyin: { title: "单平台时间作品" } } });
+      writeFileSync(join(epItemTsDir, "发布记录.json"), JSON.stringify({
+        platforms: {
+          douyin: { name: "抖音", state: "已发布", url: "", detail: "", publishedAt: "2026-12-12T10:00:00.000Z" },
+        },
+      }, null, 2), "utf8");
+      fx.runtime.scanPlansForAccount(a);
+      expect(fx.runtime.store.getTask(a.id, "ep-item-published-at", "douyin")).toMatchObject({
+        state: "published",
+        detail: "已发布",
+        publishedAt: "2026-12-12T10:00:00.000Z",
+      });
+    } finally {
+      dySrv.stop(true);
+      await fx.close();
+    }
   }
 });
