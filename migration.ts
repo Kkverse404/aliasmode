@@ -371,19 +371,7 @@ export async function migrateLegacyState(
     if (existsSync(sourceExtensions)) assertNoLinks(sourceExtensions);
     if (existsSync(destination.root)) copyPreservedDestination(destination, staging);
     // Ensure migrated config is normalized in local mode on disk while preserving clean existing local config.
-    const stagedConfig = new AppConfigStore(staging.config);
-    let alreadyCleanLocal = false;
-    if (existsSync(staging.config)) {
-      try {
-        const raw = JSON.parse(readFileSync(staging.config, "utf8")) as Record<string, unknown>;
-        alreadyCleanLocal = Boolean(
-          raw && typeof raw === "object" && !Array.isArray(raw)
-          && raw.version === 1 && raw.mode === "local"
-          && raw.cloudUrl === undefined && raw.servicesHidden === undefined,
-        );
-      } catch {}
-    }
-    if (!alreadyCleanLocal) stagedConfig.write(stagedConfig.read());
+    new AppConfigStore(staging.config).ensureNormalizedLocal();
     const stagedDb = new Database(staging.database);
     try {
       integrityCheck(stagedDb);

@@ -2604,8 +2604,11 @@ test("GET /ui/api/profiles and /ui/api/proxy-health support strong ETag 304 and 
     const body3 = await r3!.json() as { profiles: Array<{ id: string; name: string }> };
     expect(body3.profiles[0]!.name).toBe("sophia-renamed");
 
-    // 4. Launch state change invalidates ETag
+    // 4. Launch state change invalidates ETag, and multi-running profiles still hit 304 (no comma collision in ETag)
+    const p2 = { ...s.getProfile("k1d0cd11")!, id: "k2d0cd22", name: "second" };
+    s.upsertProfile(p2);
     s.recordLaunch({ profileId: "k1d0cd11", pid: 99999, debugPort: 19222, ws: "ws://127.0.0.1:19222/devtools/browser/x", startedAt: Date.now() });
+    s.recordLaunch({ profileId: "k2d0cd22", pid: 99998, debugPort: 19223, ws: "ws://127.0.0.1:19223/devtools/browser/y", startedAt: Date.now() });
     const r4 = await handleUiRequest(
       new Request("http://127.0.0.1/ui/api/profiles", { headers: { "If-None-Match": etag3! } }),
       launcher,
@@ -2614,6 +2617,13 @@ test("GET /ui/api/profiles and /ui/api/proxy-health support strong ETag 304 and 
     expect(r4!.status).toBe(200);
     const etag4 = r4!.headers.get("etag")!;
     expect(etag4).not.toBe(etag3);
+    expect(etag4).not.toContain(",");
+    const r4Cached = await handleUiRequest(
+      new Request("http://127.0.0.1/ui/api/profiles", { headers: { "If-None-Match": etag4 } }),
+      launcher,
+      s,
+    );
+    expect(r4Cached!.status).toBe(304);
 
     // 5. External SQLite connection write invalidates ETag via PRAGMA data_version
     const external = new ProfileStore(dbPath);

@@ -109,25 +109,7 @@ export async function runCloakpitImportCommand(
  * silently to Local mode while preserving installedPlugins and localAnalytics.
  */
 export function ensureLocalAppConfig(appConfig: AppConfigStore): AppConfig {
-  const normalized = appConfig.read();
-  if (existsSync(appConfig.path)) {
-    try {
-      const raw = JSON.parse(readFileSync(appConfig.path, "utf8")) as Record<string, unknown>;
-      if (
-        raw
-        && typeof raw === "object"
-        && !Array.isArray(raw)
-        && raw.version === 1
-        && raw.mode === "local"
-        && raw.cloudUrl === undefined
-        && raw.servicesHidden === undefined
-        && raw.localAnalytics === normalized.localAnalytics
-      ) {
-        return normalized;
-      }
-    } catch {}
-  }
-  return appConfig.write(normalized);
+  return appConfig.ensureNormalizedLocal();
 }
 
 export function lifecycleAdmissionOptionsFromEnv(

@@ -59,6 +59,58 @@ describe("AliasMode app config", () => {
     expect(parseAppConfig(null)).toEqual({ version: 1, mode: "local", localAnalytics: false });
   });
 
+  test("ensureNormalizedLocal preserves clean local files, normalizes JSON null, and propagates write errors without overwriting defaults", () => {
+    const root = mkdtempSync(join(tmpdir(), "aliasmode-config-ensure-"));
+
+    // Clean local config is preserved byte-for-byte
+    const cleanPath = join(root, "clean.json");
+    const compact = '{"version":1,"mode":"local","localAnalytics":true,"installedPlugins":["maitian-ops"]}\n';
+    writeFileSync(cleanPath, compact, "utf8");
+    const cleanStore = new AppConfigStore(cleanPath);
+    expect(cleanStore.ensureNormalizedLocal()).toEqual({
+      version: 1,
+      mode: "local",
+      localAnalytics: true,
+      installedPlugins: ["maitian-ops"],
+    });
+    expect(readFileSync(cleanPath, "utf8")).toBe(compact);
+
+    // JSON literal null is normalized cleanly without TypeError
+    const nullPath = join(root, "null.json");
+    writeFileSync(nullPath, "null\n", "utf8");
+    expect(new AppConfigStore(nullPath).ensureNormalizedLocal()).toEqual({
+      version: 1,
+      mode: "local",
+      localAnalytics: false,
+    });
+
+    // Write failure on legacy cloud config propagates instead of falling back to DEFAULT_CONFIG
+    const legacyPath = join(root, "legacy.json");
+    const legacyPayload = JSON.stringify({
+      version: 1,
+      mode: "cloud",
+      cloudUrl: "https://cloud.aliasmode.test",
+      localAnalytics: true,
+      installedPlugins: ["maitian-ops"],
+    });
+    writeFileSync(legacyPath, legacyPayload, "utf8");
+    const legacyStore = new AppConfigStore(legacyPath);
+    const written: unknown[] = [];
+    legacyStore.write = (cfg) => {
+      written.push(cfg);
+      throw new Error("simulated EBUSY");
+    };
+    expect(() => legacyStore.ensureNormalizedLocal()).toThrow("simulated EBUSY");
+    expect(written).toHaveLength(1);
+    expect(written[0]).toEqual({
+      version: 1,
+      mode: "local",
+      localAnalytics: true,
+      installedPlugins: ["maitian-ops"],
+    });
+    expect(readFileSync(legacyPath, "utf8")).toBe(legacyPayload);
+  });
+
   test("writes normalized local config atomically", () => {
     const root = mkdtempSync(join(tmpdir(), "aliasmode-config-"));
     const path = join(root, "config.json");

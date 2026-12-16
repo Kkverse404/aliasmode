@@ -191,7 +191,7 @@ export class ProfileStore {
       const r = rows[i]!;
       parts[i] = `${r.profile_id}:${r.started_at}:${r.debug_port}`;
     }
-    const raw = parts.join(",");
+    const raw = parts.join(";");
     return raw.length <= 64 ? raw : new Bun.CryptoHasher("sha256").update(raw).digest("hex").slice(0, 16);
   }
 
@@ -1155,6 +1155,7 @@ export class ProfileStore {
   /** Narrow-projection filter: return active (non-trashed) IDs from `ids` without loading full profile rows. */
   filterActiveProfileIds(ids: readonly string[]): string[] {
     if (ids.length === 0) return [];
+    this.syncDirtyProjections();
     const found = new Set<string>();
     const uniqueIds = ids.length === 1 ? [ids[0]!] : [...new Set(ids)];
     const CHUNK = 400;
@@ -1173,6 +1174,7 @@ export class ProfileStore {
   /** Narrow-projection filter: return active IDs from `ids` whose browser engine matches `engine`. */
   filterProfileIdsByEngine(ids: readonly string[], engine: ProfileEngine): string[] {
     if (ids.length === 0) return [];
+    this.syncDirtyProjections();
     const found = new Set<string>();
     const uniqueIds = ids.length === 1 ? [ids[0]!] : [...new Set(ids)];
     const CHUNK = 400;
