@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "productVersion": "0.1.0-beta.75.16",
+  "productVersion": "0.1.0-beta.80",
   "openapi": {
     "path": "local-api.openapi.json",
-    "sha256": "da6266490a11ada719c6df6b88a47cb54be422c9cd5fe6fff1b4e9d396d9f319"
+    "sha256": "2e41ba819ddeab8c8dc5e71c97827162d83ff88cecc7872eff893a858e25248e"
   },
   "mcpCatalogs": {
     "current-source": {
       "path": "mcp-tools/current-source.json",
-      "sha256": "bd741df8821f35b87c4c64a3b6f5025a32ee98fa1839fe542e66deb9fa3eef12"
+      "sha256": "c5ab895b45b8c9112a9deef531385fdbdd38be226cbd43a32ec5eb7006d622b6"
     },
     "0.1.0-beta.42": {
       "path": "mcp-tools/0.1.0-beta.42.json",
@@ -129,6 +129,26 @@
     "0.1.0-beta.75": {
       "path": "mcp-tools/0.1.0-beta.75.json",
       "sha256": "f7904dd9d2331a883a4e0425bc10958a01d8daa5bf51263d1f22b7c39feb2ae2"
+    },
+    "0.1.0-beta.76": {
+      "path": "mcp-tools/0.1.0-beta.76.json",
+      "sha256": "43a01a2bcb2d17ff4141aa13c4810d5cc437d2be7c6ccb1d81cd8df56ab073d4"
+    },
+    "0.1.0-beta.77": {
+      "path": "mcp-tools/0.1.0-beta.77.json",
+      "sha256": "d4d2f0df5d0f6df6b5092907cb1f8d480067a655a0b3b02ebec30177665406de"
+    },
+    "0.1.0-beta.78": {
+      "path": "mcp-tools/0.1.0-beta.78.json",
+      "sha256": "74fef634aa8dc2dd3b982403ae102f17ac1c199a209a206438e8040e5080b00d"
+    },
+    "0.1.0-beta.79": {
+      "path": "mcp-tools/0.1.0-beta.79.json",
+      "sha256": "21537d2f5741ee5087e09d905e3edcc896572151c675045f5c6074bf64276da6"
+    },
+    "0.1.0-beta.80": {
+      "path": "mcp-tools/0.1.0-beta.80.json",
+      "sha256": "8a7410addd10c5aa7504ca72e0818cfe52c31f24dfe484dec69cf4c3e3f77c91"
     }
   },
   "releasedVersions": [
@@ -161,6 +181,11 @@
     "0.1.0-beta.72",
     "0.1.0-beta.73",
     "0.1.0-beta.74",
-    "0.1.0-beta.75"
+    "0.1.0-beta.75",
+    "0.1.0-beta.76",
+    "0.1.0-beta.77",
+    "0.1.0-beta.78",
+    "0.1.0-beta.79",
+    "0.1.0-beta.80"
   ]
 }

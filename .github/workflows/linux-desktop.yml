@@ -35,7 +35,7 @@ jobs:
       - name: Install the build libraries
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev build-essential pkg-config
+          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libssl-dev build-essential pkg-config
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.21
@@ -162,6 +162,9 @@ jobs:
           set -euo pipefail
           root="$HOME/.local/share/aliasmode"
           data="$HOME/.local/share/com.aliasmode.desktop"
+          # Closing the window must quit; the first close would otherwise ask to keep running in the tray.
+          mkdir -p "$data"
+          printf '{"version":1,"closeToTray":false}\n' > "$data/tray.json"
           helper="$root/bin/aliasmode-mcp"
           evidence="$RUNNER_TEMP/evidence"
           mkdir -p "$evidence" "$data"
@@ -237,7 +240,8 @@ jobs:
           "$helper" browser open --profile "$chromium" --url https://example.com/ | jq -e '.ok and (.result.port | type == "number")'
           sleep 5
           shot chromium-155-profile
-          pgrep -af "runtimes/chromium-155.0.8059.85-aliasmode.5/chrome" | head -n 3 | tee "$evidence/chromium-155-processes.txt"
+          runtime_dir="$(bun --no-env-file -e 'const m = await import("./aliasmode-chromium.ts"); console.log(m.ALIASMODE_CHROMIUM_RUNTIME_DIR)')"
+          pgrep -af "runtimes/$runtime_dir/chrome" | head -n 3 | tee "$evidence/chromium-155-processes.txt"
           ! grep -q -- "--no-sandbox" "$evidence/chromium-155-processes.txt"
           observed="$(observe "$chromium" platform)"
           printf "%s" "$observed" > "$evidence/chromium-155-observed.json"
@@ -391,6 +395,9 @@ jobs:
           set -euo pipefail
           root="$HOME/.local/share/aliasmode"
           data="$HOME/.local/share/com.aliasmode.desktop"
+          # Closing the window must quit; the first close would otherwise ask to keep running in the tray.
+          mkdir -p "$data"
+          printf '{"version":1,"closeToTray":false}\n' > "$data/tray.json"
           evidence="$RUNNER_TEMP/evidence"
           sudo apt-get install -y -q webkit2gtk-driver
           # The app opens outside links with xdg-open; this one records the address instead.
@@ -431,6 +438,11 @@ jobs:
             echo "the app did not open $1 (it opened: $(tr '\n' ' ' < "$OPENED"))"
             return 1
           }
+          # The Telegram invitation opens 1.5 s after the dashboard is ready and covers the page: close it.
+          wait_element "css selector" 'a[href*="src=sidebar-cart"]' >/dev/null
+          sleep 3
+          later="$(element xpath "//button[normalize-space()='Not now']" 2>/dev/null || true)"
+          if [[ -n "$later" ]]; then click "$later"; sleep 1; fi
           click "$(wait_element "css selector" 'a[href*="src=sidebar-cart"]')"
           opened "https://nobleproxy.com/t/aliasmode?src=sidebar-cart"
           click "$(wait_element xpath "//button[normalize-space()='New Profile']")"
@@ -471,7 +483,7 @@ jobs:
       - name: Install the build libraries and a desktop session
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev build-essential pkg-config \
+          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libssl-dev build-essential pkg-config \
             xvfb openbox wmctrl imagemagick dbus-x11 webkit2gtk-driver
       - uses: oven-sh/setup-bun@v2
         with:
@@ -569,6 +581,9 @@ jobs:
           root="$HOME/.local/share/aliasmode"
           helper="$root/bin/aliasmode-mcp"
           data="$HOME/.local/share/com.aliasmode.desktop"
+          # Closing the window must quit; the first close would otherwise ask to keep running in the tray.
+          mkdir -p "$data"
+          printf '{"version":1,"closeToTray":false}\n' > "$data/tray.json"
           mkdir -p "$data"
           printf '{"version":1,"mode":"local","localAnalytics":false}\n' > "$data/config.json"
           Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > "$evidence/xvfb.log" 2>&1 &
@@ -592,6 +607,15 @@ jobs:
             [[ "$(sudo jq -r '.counts.manifest' "$work/fixture-state.json")" -ge 1 ]] && break
             sleep 1
           done
+          # The Telegram invitation opens 1.5 s after the dashboard is ready and covers the banner: close it.
+          sleep 3
+          later="$(jq -nc '{using: "xpath", value: "//button[normalize-space()=\"Not now\"]"}' \
+            | curl -sf -m 60 -X POST "$wd/session/$session/element" -H 'content-type: application/json' -d @- \
+            | jq -er '.value | to_entries[0].value' 2>/dev/null || true)"
+          if [[ -n "$later" ]]; then
+            curl -sf -m 60 -X POST "$wd/session/$session/element/$later/click" -H 'content-type: application/json' -d '{}' >/dev/null || true
+            sleep 1
+          fi
           button=""
           for attempt in $(seq 1 60); do
             button="$(jq -nc '{using: "xpath", value: "//button[normalize-space()=\"Update now\"]"}' \

@@ -6,6 +6,7 @@ import {
   resolveDesktopStartupMode,
   createCloudCrossDeviceFixtureHandler,
   createCloudRestoreFixtureHandler,
+  serveCloudRestoreFixture,
   dispatchReadSessionWorker,
   drainRemoteShutdown,
   exerciseCloudLauncherSmoke,
@@ -764,7 +765,7 @@ test("Cloud cross-device acceptance preserves conflicts and blocks ambiguous loc
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch: createCloudRestoreFixtureHandler("cross-device"),
+    fetch: serveCloudRestoreFixture(createCloudRestoreFixtureHandler("cross-device")),
   });
   try {
     const state = await runCloudCrossDeviceAcceptance(

@@ -25,6 +25,7 @@ import type {
   ScriptSummary,
 } from "../contracts/cloud-v1.ts";
 import type { ScriptRun } from "../scripts.ts";
+import type { ScheduleJob, ScheduleState } from "../scheduler.ts";
 import type { AgentConversation, AgentConversationSummary, AgentMessage, AgentSettingsView } from "../agent-runner.ts";
 import type { PythonRuntimeStatus } from "../python-runtime.ts";
 import type { ServicesResult } from "../services-directory.ts";
@@ -144,6 +145,8 @@ export interface AppModeConfig {
   defaultChromiumRuntime?: "aliasmode";
   /** The engine of new profiles on this computer: Chromium on Windows, Firefox on macOS and Linux. Absent in legacy Remote mode. */
   defaultEngine?: "chromium" | "firefox";
+  /** This computer's operating system, which new profiles match unless the user picks another. Absent in legacy Remote mode. */
+  hostOs?: "windows" | "macos" | "linux";
 }
 
 export async function fetchAppMode(): Promise<AppModeConfig> {
@@ -436,6 +439,7 @@ export interface CloudTeamState {
   invitations: Array<{
     id: string; email: string; role: "admin" | "member"; expiresAt: number;
     acceptedAt: number | null; revokedAt: number | null; createdAt: number;
+    grants?: Array<{ folderName: string; permission: "view" | "edit" }>;
   }>;
 }
 
@@ -447,7 +451,7 @@ export async function fetchCloudTeam(): Promise<CloudTeamState> {
   return { folders: body.folders, members: body.members, invitations: body.invitations };
 }
 
-export async function cloudWorkspaceAction(action: string, input: Record<string, string | null>): Promise<any> {
+export async function cloudWorkspaceAction(action: string, input: Record<string, unknown>): Promise<any> {
   const path = "/ui/api/cloud-workspace";
   const response = await fetch(path, {
     method: "POST", headers: { "Content-Type": "application/json" },
@@ -635,6 +639,11 @@ export async function restartProfile(id: string): Promise<any> {
   return opened?.ok === false || opened?.warning ? opened : closed;
 }
 export const raiseProfile = (id: string) => post(`/ui/api/profiles/${encodeURIComponent(id)}/raise`);
+/** Delete a profile's cookies, logins and history and give it a new fingerprint. An open profile opens again. */
+export async function newProfileIdentity(id: string): Promise<any> {
+  const path = `/ui/api/profiles/${encodeURIComponent(id)}/new-identity`;
+  return apiJson(await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }), path);
+}
 /** Opens the AliasMode fingerprint test (`page`: en, ru or zh-cn) in a new tab of a running profile. */
 export async function checkFingerprint(id: string, page: string): Promise<any> {
   const path = `/ui/api/profiles/${encodeURIComponent(id)}/check-fingerprint`;
@@ -1189,12 +1198,57 @@ export interface NewProfileInput {
   platformOs?: string;
   /** Operator-chosen serial shown in the roster and the browser window title. */
   customNo?: string;
+  /** IANA timezone that stays when the proxy changes. Empty/omitted → the proxy's or this computer's. */
+  timezone?: string;
+  /** BCP-47 language that stays when the proxy changes. Empty/omitted → automatic. */
+  locale?: string;
+  /** Processor count, e.g. "8". Empty/omitted → automatic. */
+  cores?: string;
+  /** Save proxy traffic: no images, no autoplay. */
+  blockMedia?: boolean;
   username?: string;
   password?: string;
   email?: string;
   emailPassword?: string;
   twofa?: string;
 }
+
+// ---- Fingerprint presets (saved on this computer) ----------------------------
+export interface FingerprintPresetSettings {
+  screen?: string;
+  platformOs?: string;
+  timezone?: string;
+  locale?: string;
+  cores?: string;
+  blockMedia?: true;
+}
+
+export interface FingerprintPreset {
+  name: string;
+  settings: FingerprintPresetSettings;
+  isDefault: boolean;
+}
+
+async function presetRequest(path: string, init?: RequestInit): Promise<FingerprintPreset[]> {
+  const r = await fetch(path, init);
+  const body = await apiJson(r, path);
+  if (!body.ok) throw new Error(body.error || "preset request failed");
+  return body.presets as FingerprintPreset[];
+}
+
+export const fetchFingerprintPresets = () => presetRequest("/ui/api/fingerprint-presets");
+
+export const saveFingerprintPreset = (preset: FingerprintPreset) => presetRequest("/ui/api/fingerprint-presets", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(preset),
+});
+
+export const deleteFingerprintPreset = (name: string) => presetRequest("/ui/api/fingerprint-presets/delete", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ name }),
+});
 
 export async function createProfile(input: NewProfileInput): Promise<any> {
   const r = await fetch("/ui/api/profiles", {
@@ -1251,6 +1305,9 @@ export interface EditProfile {
   locale?: string;
   /** The user typed the timezone; launches keep it. */
   timezoneManual?: boolean;
+  /** The user typed the language. */
+  localeManual?: boolean;
+  blockMedia?: boolean;
   /** Processor count the profile reports, or "" when the engine chooses. */
   cores?: string;
   fingerprintSeed?: string;
@@ -1420,7 +1477,7 @@ export async function deleteGroup(name: string): Promise<any> {
 }
 
 // ---- Local scripts ------------------------------------------------------------
-export type { ScriptLanguage, ScriptRecord, ScriptRun, ScriptSummary };
+export type { ScheduleJob, ScheduleState, ScriptLanguage, ScriptRecord, ScriptRun, ScriptSummary };
 
 type ScriptInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 
@@ -1541,12 +1598,35 @@ export async function fetchScriptRun(): Promise<ScriptRun | null> {
   return body.run === null ? null : body.run as ScriptRun;
 }
 
-export async function startScriptRun(input: { scriptId: string; profileIds: string[]; inputs: object; useCredentials: boolean; concurrency?: number }): Promise<ScriptRun> {
+export async function startScriptRun(input: { scriptId: string; profileIds: string[]; inputs: object; useCredentials: boolean; headless?: boolean; concurrency?: number }): Promise<ScriptRun> {
   return (await scriptRequest("/ui/api/scripts/run", { method: "POST", body: JSON.stringify(input) })).run as ScriptRun;
 }
 
 export async function stopScriptRun(): Promise<ScriptRun> {
   return (await scriptRequest("/ui/api/scripts/stop", { method: "POST", body: "{}" })).run as ScriptRun;
+}
+
+export type ScheduleJobInput = Pick<ScheduleJob, "name" | "scriptId" | "profileIds" | "inputs" | "useCredentials" | "headless" | "everyHours" | "dailyAt" | "enabled">;
+
+export async function fetchSchedules(): Promise<ScheduleState> {
+  const { ok: _ok, ...state } = await scriptRequest("/ui/api/scripts/schedules");
+  return state as ScheduleState;
+}
+
+export async function saveSchedule(input: ScheduleJobInput, id?: string): Promise<ScheduleJob> {
+  return (await scriptRequest(id ? `/ui/api/scripts/schedules/${encodeURIComponent(id)}` : "/ui/api/scripts/schedules", {
+    method: id ? "PUT" : "POST", body: JSON.stringify(input),
+  })).job as ScheduleJob;
+}
+
+export async function deleteSchedule(id: string): Promise<void> {
+  await scriptRequest(`/ui/api/scripts/schedules/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
+}
+
+/** The script that runs after the profile opens from the dashboard; null clears it. */
+export async function setOnOpenScript(profileId: string, scriptId: string | null): Promise<void> {
+  const path = `/ui/api/scripts/on-open/${encodeURIComponent(profileId)}`;
+  await scriptRequest(path, scriptId ? { method: "PUT", body: JSON.stringify({ scriptId }) } : { method: "DELETE", body: "{}" });
 }
 
 function pythonRuntimeStatus(body: any): PythonRuntimeStatus | null {

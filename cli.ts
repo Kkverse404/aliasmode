@@ -69,6 +69,7 @@ import { encodePortableProfile } from "./portable-profile.ts";
 import { createFirefoxProfileConfig } from "./firefox-config.ts";
 import type { Profile, ProfileEngine } from "./types.ts";
 import { SupabaseAuthClient } from "./supabase-auth.ts";
+import { systemProxyFetch } from "./system-proxy.ts";
 import { runDiagnostics } from "./diagnose.ts";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -81,6 +82,8 @@ import { installFirefox } from "./firefox-install.ts";
 import { applySourceRuntime, setupSourceRuntime } from "./source-runtime.ts";
 import { resolveEgressEndpoints } from "./egress.ts";
 import { ALIASMODE_VERSION } from "./version.ts";
+import { waitForHostGpu } from "./host-gpu.ts";
+import { probeRenderer, softwareRendering } from "./software-host.ts";
 import {
   DESKTOP_PROTOCOL,
   DesktopCredentialBridge,
@@ -405,7 +408,7 @@ function makeLauncher(
   remoteMode = false,
   defaultDataRoot = "profiles",
   ensureSearchProvider = ensureDuckDuckGoDefault,
-  // Local and Cloud profiles share one downloaded Chromium 155 runtime.
+  // Local and Cloud profiles share one downloaded Chromium 159 runtime.
   chromiumRuntimeRoot?: string,
 ): Launcher {
   const unsafeCanary = has(rest, "unsafe-disable-identity-gates");
@@ -434,6 +437,9 @@ function makeLauncher(
       ...(noSandbox ? ["--no-sandbox"] : []),
     ],
     ...(process.platform === "linux" && !noSandbox ? { chromiumSandboxBlocked: () => linuxChromiumSandboxBlocked() } : {}),
+    // One headless launch per engine and run tells whether this computer draws in software.
+    softwareRendering: (kind, executable, hostOs) => softwareRendering(kind, executable, hostOs,
+      (k, e, os) => probeRenderer(k, e, os, k === "chromium" && noSandbox ? ["--no-sandbox"] : [])),
     ...(unsafeCanary ? {} : { ensureSearchProvider }),
     // In remote mode the coordinator injects the roamed session over CDP, so the launcher's own
     // bootstrap cookie injection is turned off — and because the login is re-injected from the hub,
@@ -958,6 +964,37 @@ export function createCloudCrossDeviceFixtureHandler(): (request: Request) => Pr
   };
 }
 
+/**
+ * A response that makes the HTTP server drop the connection. Bun before 1.4 closes the socket for
+ * Response.error(). Bun 1.4 refuses to send status 0 and answers with an error page instead; there
+ * a body that fails before its first byte resets the connection.
+ */
+function droppedConnection(): Response {
+  if (Bun.semver.order(Bun.version, "1.4.0") < 0) return Response.error();
+  return new Response(new ReadableStream({
+    pull(controller) {
+      controller.error(new Error("Cloud fixture dropped the connection"));
+    },
+  }));
+}
+
+/**
+ * Serves a fixture handler over HTTP. Its network errors (Response.error()) drop the connection.
+ * Every answer closes its connection: fetch sends a request again once when a reused connection
+ * drops, which would count one dropped request twice.
+ */
+export function serveCloudRestoreFixture(
+  handler: (request: Request) => Promise<Response>,
+): (request: Request) => Promise<Response> {
+  return async (request) => {
+    const response = await handler(request);
+    if (response.type === "error") return droppedConnection();
+    const headers = new Headers(response.headers);
+    headers.set("connection", "close");
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  };
+}
+
 export function createCloudRestoreFixtureHandler(
   mode: CloudRestoreFixtureMode,
   initialRefresh: "seeded" | "rotated" = "seeded",
@@ -1061,7 +1098,7 @@ async function runCloudRestoreFixture(args: string[]): Promise<void> {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port,
-    fetch: createCloudRestoreFixtureHandler(mode, initialRefresh),
+    fetch: serveCloudRestoreFixture(createCloudRestoreFixtureHandler(mode, initialRefresh)),
   });
   if (server.port !== port) {
     server.stop(true);
@@ -2100,6 +2137,9 @@ function createCloudCrossDeviceSyntheticRuntime(
     failedStartGeneration() { return undefined; },
     matchesCloudSession() { return false; },
     recordCloudSession() {},
+    newIdentityApplied() { return false; },
+    recordNewIdentity() {},
+    async resetUserData() {},
     async start(profileId, _launchArgs, options) {
       calls.start++;
       generation++;
@@ -2707,6 +2747,7 @@ async function main() {
         new SupabaseAuthClient({
           baseUrl: cloudConfig.authUrl,
           anonKey: cloudConfig.anonKey,
+          fetchFn: systemProxyFetch,
         }),
         undefined,
         desktopCredentials
@@ -2728,6 +2769,7 @@ async function main() {
     ? new CloudConnectionRuntime({
         baseUrl: cloudConfig.apiUrl,
         accessToken: () => cloudAuth.accessTokenOrRefresh(),
+        fetchFn: systemProxyFetch,
         installation: {
           installationId: defaultOperatorName(identityDbPath),
           label: hostname(),
@@ -2825,7 +2867,7 @@ async function main() {
         await launcher.reconcileOrphans();
         prefetchBrowserRuntimes(launcher, store);
         const coord = new RemoteCoordinator({
-          hub: new HubClient(hubUrl, password, owner),
+          hub: new HubClient(hubUrl, password, owner, systemProxyFetch),
           launcher,
           store,
           readSession: (endpoint, captureSeed) => readSessionInSubprocess(endpoint, { captureSeed }),
@@ -2848,6 +2890,7 @@ async function main() {
               remote: coord,
               lifecycleAdmission: lifecycleAdmission!,
               appConfig,
+              scriptBusy: (id) => server.scriptBusy(id),
             })
           : undefined;
         const server = serveDashboard({
@@ -2936,6 +2979,8 @@ async function main() {
       const cloudBrowser = makeCloudBrowser(launcher, store, cloudConnection, pendingSync);
       startMemoryAttributionLog();
       prefetchBrowserRuntimes(launcher, store);
+      // New profiles keep to this computer's GPU family: read it now, off the event loop.
+      void waitForHostGpu();
       if (configuredMode.mode === "cloud") {
         console.log("cloud mode: waiting for verified authentication before loading profiles");
         if (cloudBrowser && !desktopHealth) installCloudShutdown(cloudBrowser, mcpTunnel);
@@ -2944,8 +2989,10 @@ async function main() {
               launcher,
               store,
               cloudBrowser,
+              cloudConnection,
               lifecycleAdmission: lifecycleAdmission!,
               appConfig,
+              scriptBusy: (id) => server.scriptBusy(id),
             })
           : undefined;
         const server = serveDashboard({
@@ -3007,6 +3054,7 @@ async function main() {
             store,
             lifecycleAdmission: lifecycleAdmission!,
             appConfig,
+            scriptBusy: (id) => server.scriptBusy(id),
           })
         : undefined;
       const server = serveDashboard({

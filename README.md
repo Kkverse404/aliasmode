@@ -1,6 +1,6 @@
 # AliasMode（增强二开版）
 
-> **二开声明**：本项目基于开源指纹浏览器项目 [aliasmode/aliasmode](https://github.com/aliasmode/aliasmode)（`v0.1.0-beta.75`，Apache-2.0 协议）进行二次开发。完整保留上游的多引擎指纹浏览器（AliasMode Chromium / AliasMode Firefox / CloakBrowser）、Playwright 脚本自动化、Local API（兼容 AdsPower）与 MCP 能力，并围绕**自托管同步**与**多协议代理池**做了系统性增强。
+> **二开声明**：本项目基于开源指纹浏览器项目 [aliasmode/aliasmode](https://github.com/aliasmode/aliasmode)（`v0.1.0-beta.80`，Apache-2.0 协议）进行二次开发。完整保留上游的多引擎指纹浏览器（AliasMode Chromium / AliasMode Firefox / CloakBrowser）、Playwright 脚本自动化、Local API（兼容 AdsPower）与 MCP 能力，并围绕**自托管同步**与**多协议代理池**做了系统性增强。
 
 [![GitHub Releases](https://img.shields.io/github/v/release/Kkverse404/aliasmode?label=Release)](https://github.com/Kkverse404/aliasmode/releases)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)

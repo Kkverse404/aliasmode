@@ -174,7 +174,7 @@ const ALIAS_TOOLS = [
         chromiumRuntime: {
           type: "string",
           enum: ["aliasmode", "cloakbrowser"],
-          description: "Chromium profiles only. aliasmode (AliasMode Chromium 155) is the default where this computer can run it. CloakBrowser profiles on one computer can be linked to each other.",
+          description: "Chromium profiles only. aliasmode (AliasMode Chromium 159) is the default where this computer can run it. CloakBrowser profiles on one computer can be linked to each other.",
         },
         screen: { type: "string" },
         proxy: {
@@ -233,6 +233,7 @@ const ALIAS_TOOLS = [
             proxy: { type: "string", description: "host:port:user:pass, or an empty string to remove the proxy" },
             proxyType: { type: "string" },
             resolution: { type: "string", description: "WIDTH*HEIGHT" },
+            blockMedia: { type: "boolean", description: "Block images to save proxy traffic (Firefox profiles also stop video autoplay). Takes effect at next open." },
             extensions: { type: "array", items: { type: "string" } },
             tags: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }] },
           },
@@ -247,6 +248,17 @@ const ALIAS_TOOLS = [
     name: "aliasmode_profile_delete",
     description: "Move a closed AliasMode profile to Trash. Only the user can empty Trash.",
     annotations: toolAnnotations("Delete an AliasMode profile", { destructive: true }),
+    inputSchema: {
+      type: "object",
+      properties: { profileId: PROFILE_ID },
+      required: ["profileId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_profile_new_identity",
+    description: "Give an AliasMode profile a new identity, like Mullvad Browser's New Identity: delete its whole browser data on this computer (cookies, logins, history, bookmarks, saved passwords, site data and add-ons installed inside the browser) and give it a new fingerprint on the same system and browser. Name, folder, proxy, login details, tags and extensions assigned in AliasMode stay. An open profile is closed and opened again. An AliasMode Cloud profile is reset on every computer: other computers finish the reset when they next open it. There is no undo.",
+    annotations: toolAnnotations("Start a new identity for an AliasMode profile", { destructive: true }),
     inputSchema: {
       type: "object",
       properties: { profileId: PROFILE_ID },
@@ -301,6 +313,135 @@ const ALIAS_TOOLS = [
     inputSchema: {
       type: "object",
       properties: { profileId: PROFILE_ID },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_scripts_list",
+    description: "List the user's Script Library scripts (id, name, language, description; never source code). Use an id with aliasmode_scripts_run.",
+    annotations: toolAnnotations("List AliasMode library scripts", { readOnly: true }),
+    inputSchema: EMPTY_SCHEMA,
+  },
+  {
+    name: "aliasmode_scripts_get",
+    description: "Read one Script Library script: its metadata, revision and full source code. Use it before changing a script.",
+    annotations: toolAnnotations("Read an AliasMode library script", { readOnly: true }),
+    inputSchema: {
+      type: "object",
+      properties: { scriptId: { type: "string", minLength: 1 } },
+      required: ["scriptId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_scripts_save",
+    description: "Create a script in the user's own Script Library, or update one by passing its scriptId. On update, omitted fields keep their current value; source replaces the whole file. JavaScript scripts export a default async function receiving { browser, context, page, profile, inputs, credentials, log }; Python scripts define async def run(...) with the same names. Read an existing script first to match its shape.",
+    annotations: toolAnnotations("Save an AliasMode library script"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        scriptId: { type: "string", minLength: 1, description: "Omit to create a new script." },
+        name: { type: "string" },
+        description: { type: "string" },
+        language: { type: "string", enum: ["javascript", "python"] },
+        source: { type: "string" },
+        expectedRevision: { type: "integer", minimum: 1, description: "Revision you read; the save fails if the script changed since." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_scripts_run",
+    description: "Run a Script Library script on one or more profiles; AliasMode opens and closes each browser. Only one run can be active at a time, and a second request fails while one is running. Returns the run immediately: follow it with aliasmode_scripts_status and aliasmode_scripts_log.",
+    annotations: toolAnnotations("Run an AliasMode library script"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        scriptId: { type: "string", minLength: 1 },
+        profileIds: { type: "array", minItems: 1, items: PROFILE_ID },
+        inputs: { type: "object", description: "JSON inputs passed to the script." },
+        headless: { type: "boolean", description: "Run the browsers hidden." },
+        useCredentials: { type: "boolean", default: false, description: "Give the script the saved login details of each profile. They are shown as *** in the status and log." },
+      },
+      required: ["scriptId", "profileIds"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_scripts_status",
+    description: "Get the current or last script run: its id, status (running, stopping, finished) and the state of each profile. The run is null when none exists.",
+    annotations: toolAnnotations("Get AliasMode script run status", { readOnly: true }),
+    inputSchema: EMPTY_SCHEMA,
+  },
+  {
+    name: "aliasmode_scripts_log",
+    description: "Read the output log of a script run from a byte offset. Pass the nextOffset of the previous call to read only new output.",
+    annotations: toolAnnotations("Read AliasMode script run log", { readOnly: true }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string", minLength: 1 },
+        offset: { type: "integer", minimum: 0, default: 0 },
+      },
+      required: ["runId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_scripts_stop",
+    description: "Stop the running script and close its browsers. Returns the final run state.",
+    annotations: toolAnnotations("Stop the AliasMode script run", { destructive: true }),
+    inputSchema: EMPTY_SCHEMA,
+  },
+  {
+    name: "aliasmode_scripts_on_open",
+    description: "Set the script that runs each time a profile is opened from the AliasMode app, or omit scriptId to clear it.",
+    annotations: toolAnnotations("Set an AliasMode run-on-open script"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        profileId: PROFILE_ID,
+        scriptId: { type: "string", minLength: 1, description: "Omit to clear the profile's run-on-open script." },
+      },
+      required: ["profileId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_schedules_list",
+    description: "List script schedules (jobs with their next and last run), the recent schedule run history, and the run-on-open script of each profile.",
+    annotations: toolAnnotations("List AliasMode script schedules", { readOnly: true }),
+    inputSchema: EMPTY_SCHEMA,
+  },
+  {
+    name: "aliasmode_schedules_save",
+    description: "Create a schedule that runs a library script on profiles every few hours or daily at a set time, or update one by passing its scheduleId. On update, omitted fields keep their current value. Schedules run only while the AliasMode app is open.",
+    annotations: toolAnnotations("Save an AliasMode script schedule"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        scheduleId: { type: "string", minLength: 1, description: "Omit to create a new schedule." },
+        name: { type: "string" },
+        scriptId: { type: "string", minLength: 1 },
+        profileIds: { type: "array", minItems: 1, items: PROFILE_ID },
+        everyHours: { type: "number", exclusiveMinimum: 0, description: "Run every this many hours. Set this or dailyAt." },
+        dailyAt: { type: "string", pattern: "^([01]\\d|2[0-3]):[0-5]\\d$", description: "Run daily at HH:MM in the computer's local time. Set this or everyHours." },
+        inputs: { type: "object", description: "JSON inputs passed to the script." },
+        headless: { type: "boolean", description: "Run the browsers hidden." },
+        useCredentials: { type: "boolean", description: "Give the script the saved login details of each profile. Off for a new schedule." },
+        enabled: { type: "boolean", description: "On for a new schedule." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "aliasmode_schedules_delete",
+    description: "Delete a script schedule. The script itself stays in the library.",
+    annotations: toolAnnotations("Delete an AliasMode script schedule", { destructive: true }),
+    inputSchema: {
+      type: "object",
+      properties: { scheduleId: { type: "string", minLength: 1 } },
+      required: ["scheduleId"],
       additionalProperties: false,
     },
   },
@@ -621,8 +762,19 @@ export async function createAliasModeMcp(options = {}) {
     : "full";
   const playwright = options.playwright ?? new PlaywrightToolProxy(VERSION);
   await playwright.initialize();
-  const discovered = options.discovered ?? await discoverRuntime(options.runtime);
-  const runtime = discovered.client;
+  // Clients give up on a slow initialize, so the host answers at once and finds the app in the
+  // background. Tool calls wait for it, and a failed search reports its reason and starts again.
+  let discovering;
+  const discover = () => discovering ??= (options.discovered ? Promise.resolve(options.discovered) : discoverRuntime(options.runtime))
+    .catch((error) => {
+      discovering = undefined;
+      throw error;
+    });
+  discover().catch((error) => console.error(`AliasMode MCP could not reach AliasMode: ${safeError(error)}`));
+  const runtime = {
+    call: async (method, params) => (await discover()).client.call(method, params),
+    close: async () => { await discovering?.then((found) => found.client.close(), () => {}); },
+  };
   const server = new Server(
     { name: "aliasmode", version: VERSION },
     { capabilities: { tools: {} } },
@@ -729,6 +881,19 @@ export async function createAliasModeMcp(options = {}) {
       if (name === "aliasmode_profile_delete") {
         return toolResult(await runtime.call("profiles.delete", { profileId: args.profileId }));
       }
+      if (name === "aliasmode_profile_new_identity") {
+        const result = await runtime.call("profiles.newIdentity", { profileId: args.profileId });
+        // The browser closed and may have opened again, so the selection moves to the new one.
+        if (args.profileId === selectedProfileId) {
+          if (selectedEngine === "chromium") await playwright.detach();
+          selectedProfileId = undefined;
+          selectedEngine = undefined;
+          selectedFirefoxTools = [];
+          if (result.reopened) await selectBrowser(args.profileId).catch(() => {});
+        }
+        if (!result.reopened) ownedProfileIds.delete(args.profileId);
+        return toolResult(result);
+      }
       if (name === "aliasmode_browser_open") {
         const opened = await runtime.call("browser.open", {
           profileId: args.profileId,
@@ -766,6 +931,39 @@ export async function createAliasModeMcp(options = {}) {
           alreadyOpen: opened.alreadyOpen,
           selected: args.select !== false,
         }));
+      }
+      if (name === "aliasmode_scripts_list") {
+        return toolResult(await runtime.call("scripts.list"));
+      }
+      if (name === "aliasmode_scripts_get") {
+        return toolResult(await runtime.call("scripts.get", args));
+      }
+      if (name === "aliasmode_scripts_save") {
+        return toolResult(await runtime.call("scripts.save", args));
+      }
+      if (name === "aliasmode_scripts_run") {
+        return toolResult(await runtime.call("scripts.run", args));
+      }
+      if (name === "aliasmode_scripts_status") {
+        return toolResult(await runtime.call("scripts.status"));
+      }
+      if (name === "aliasmode_scripts_log") {
+        return toolResult(await runtime.call("scripts.log", args));
+      }
+      if (name === "aliasmode_scripts_stop") {
+        return toolResult(await runtime.call("scripts.stop"));
+      }
+      if (name === "aliasmode_scripts_on_open") {
+        return toolResult(await runtime.call("scripts.onOpen", args));
+      }
+      if (name === "aliasmode_schedules_list") {
+        return toolResult(await runtime.call("schedules.list"));
+      }
+      if (name === "aliasmode_schedules_save") {
+        return toolResult(await runtime.call("schedules.save", args));
+      }
+      if (name === "aliasmode_schedules_delete") {
+        return toolResult(await runtime.call("schedules.delete", args));
       }
       if (name === "aliasmode_browser_select") {
         return toolResult(await selectBrowser(args.profileId));
@@ -847,7 +1045,7 @@ export async function createAliasModeMcp(options = {}) {
         diagnose(`owned browser close finished closed=${closed}`);
         if (closed) ownedProfileIds.delete(profileId);
       }
-      runtime.close();
+      await runtime.close();
       diagnose("runtime closed");
     })();
     return closing;

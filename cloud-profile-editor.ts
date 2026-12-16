@@ -1,10 +1,10 @@
 import { CloudApiError, type CloudClient } from "./cloud-client.ts";
 import type { PortableProfile } from "./contracts/cloud-v1.ts";
 import { convertMobilePersonaToDesktop, editedProfileHardware, isMobileUserAgent } from "./fingerprint.ts";
-import { attachTimezones, type FetchLike } from "./geoip.ts";
+import { lookupExitLocation, type FetchLike } from "./geoip.ts";
 import { mergeCookies, parseStrictCores, parseStrictProxy, parseStrictResolution, parseStrictPlatformOs, parseStrictSeed, parseStrictTimezone } from "./parse.ts";
 import { completeProfileFingerprint, setFirefoxScreen, syncFirefoxTimezone } from "./firefox-config.ts";
-import { normalizeProfileLocale } from "./profile-locale.ts";
+import { localeAfterProxyExit, normalizeProfileLocale } from "./profile-locale.ts";
 import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
 import { flattenProxyChain } from "./mihomo-config.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
@@ -12,7 +12,7 @@ import { normalizeProxySpec, proxyIdentityKey, proxyLegacyString, type ProxyInpu
 import type { ProfileStore } from "./store.ts";
 import type { CookieRecord, Profile } from "./types.ts";
 
-type CloudProfileEditorClient = Pick<CloudClient, "getProfile" | "moveProfile" | "updateProfile">;
+export type CloudProfileEditorClient = Pick<CloudClient, "getProfile" | "moveProfile" | "updateProfile">;
 type CloudProfileEditorStore = Pick<ProfileStore, "getLaunch">;
 
 export interface CloudProfileEditView {
@@ -34,7 +34,9 @@ export interface CloudProfileEditView {
   platformOs: string;
   timezone: string;
   timezoneManual?: boolean;
+  blockMedia?: boolean;
   locale: string;
+  localeManual?: boolean;
   cores: string;
   fingerprintSeed: string;
   extensions: string[];
@@ -84,7 +86,9 @@ function editView(profile: Profile, expectedVersion: number): CloudProfileEditVi
     platformOs: profile.platformOs ?? "",
     timezone: profile.timezone,
     ...(profile.timezoneManual ? { timezoneManual: true } : {}),
+    ...(profile.blockMedia ? { blockMedia: true } : {}),
     locale: profile.locale ?? "",
+    ...(profile.localeManual ? { localeManual: true } : {}),
     cores: profile.hardware ? String(profile.hardware.cores) : "",
     fingerprintSeed: String(profile.fingerprintSeed),
     extensions: profile.extensions ?? [],
@@ -140,13 +144,23 @@ export function applyProfileEdits(
     }
     profile.platformOs = platformOs;
   }
-  if ("locale" in set) profile.locale = normalizeProfileLocale(set.locale) ?? profile.locale;
+  if ("locale" in set) {
+    const locale = normalizeProfileLocale(set.locale);
+    // A typed language stays when the proxy changes. A blank one goes back to the default rule.
+    if (locale) { profile.locale = locale; profile.localeManual = true; }
+    else delete profile.localeManual;
+  }
   if ("timezone" in set) {
     profile.timezone = parseStrictTimezone(set.timezone);
     // A typed timezone stays when the proxy changes and on every launch. A blank one follows the proxy.
     if (profile.timezone) profile.timezoneManual = true;
     else delete profile.timezoneManual;
     syncFirefoxTimezone(profile);
+  }
+  if ("blockMedia" in set) {
+    if (typeof set.blockMedia !== "boolean") throw new CloudProfileEditorError("blockMedia must be true or false", 400);
+    if (set.blockMedia) profile.blockMedia = true;
+    else delete profile.blockMedia;
   }
   if ("fingerprintSeed" in set) profile.fingerprintSeed = parseStrictSeed(set.fingerprintSeed);
   if ("cores" in set) {
@@ -292,7 +306,8 @@ export class CloudProfileEditor {
       throw new CloudProfileEditorError(err instanceof Error ? err.message : String(err), 400);
     }
     if (proxyChanged && profile.proxy && !("timezone" in set) && !profile.timezoneManual) {
-      await attachTimezones([profile], this.timezoneFetch, !("locale" in set)).catch(() => {});
+      const exit = await lookupExitLocation(profile.proxy, this.timezoneFetch).catch(() => null);
+      if (exit) { profile.locale = localeAfterProxyExit(profile, exit); profile.timezone = exit.timezone; }
       syncFirefoxTimezone(profile);
     }
 
@@ -304,6 +319,8 @@ export class CloudProfileEditor {
     if (!("proxyError" in encoded.profile)) delete encodedProfile.proxyError;
     if (!("platformOs" in encoded.profile)) delete encodedProfile.platformOs;
     if (!("timezoneManual" in encoded.profile)) delete encodedProfile.timezoneManual;
+    if (!("localeManual" in encoded.profile)) delete encodedProfile.localeManual;
+    if (!("blockMedia" in encoded.profile)) delete encodedProfile.blockMedia;
     if (!("hardware" in encoded.profile)) delete (encodedProfile as { hardware?: unknown }).hardware;
     const payload = {
       ...authoritative.payload,
@@ -330,6 +347,45 @@ export class CloudProfileEditor {
     // Refuse a payload this app could not open again.
     decodePortableProfile(payload);
     await this.cloud.updateProfile(profileId, { expectedVersion: authoritative.profile.version, payload });
+  }
+
+  /**
+   * "New identity" for a closed Cloud profile: an empty session and the identity `fresh` makes.
+   * Every device then opens the empty session, since it differs from the copy each device kept.
+   * `prepare` runs just before the save, so a refusal there leaves Cloud unchanged. Returns the saved profile.
+   */
+  async newIdentity(
+    profileId: string,
+    fresh: (profile: Profile) => Profile,
+    prepare: (next: Profile) => Promise<void> = async () => {},
+    token?: string,
+  ): Promise<Profile> {
+    assertSafeProfileId(profileId);
+    const authoritative = await this.cloud.getProfile(profileId);
+    this.assertClosed(profileId, authoritative.profile.activeOpens.length);
+    const { profile } = decodePortableProfile(authoritative.payload);
+    if (profile.id !== profileId) throw new Error("Cloud returned a mismatched profile payload");
+    let next = fresh(profile);
+    // Cloud never changes a profile's schema version, so a profile stored before V5 gets no stored identity.
+    if (authoritative.payload.schemaVersion < 5) {
+      const { identity: _identity, ...kept } = next;
+      next = kept;
+    }
+    await prepare(next);
+    try {
+      await this.cloud.updateProfile(profileId, {
+        expectedVersion: authoritative.profile.version,
+        payload: encodePortableProfile(next, JSON.stringify({ cookies: [] }), token),
+      });
+    } catch (error) {
+      if (error instanceof CloudApiError && error.status === 409) {
+        throw new CloudProfileEditorError(error.code === "profile_open"
+          ? "profile is currently open; close it before starting a new identity"
+          : "Cloud profile changed; reload it and try again", 409);
+      }
+      throw error;
+    }
+    return next;
   }
 
   private assertClosed(profileId: string, activeOpenCount: number): void {

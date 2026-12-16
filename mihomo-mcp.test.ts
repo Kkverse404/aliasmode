@@ -86,9 +86,9 @@ describe("Mihomo & Proxy Pool MCP tools", () => {
       const { tools } = await h.client.listTools();
       const aliasTools = tools.filter((t) => !t.name.startsWith("maitian_"));
       const maitianTools = tools.filter((t) => t.name.startsWith("maitian_"));
-      expect(aliasTools.length).toBe(18);
+      expect(aliasTools.length).toBe(30);
       expect(maitianTools.length).toBe(8);
-      expect(tools.length).toBe(26);
+      expect(tools.length).toBe(38);
       const byName = new Map(tools.map((t) => [t.name, t]));
       expect(byName.get("aliasmode_mihomo_status")?.annotations?.readOnlyHint).toBe(true);
       expect(byName.get("aliasmode_proxy_subscriptions_list")?.annotations?.readOnlyHint).toBe(true);

@@ -199,12 +199,17 @@ function parseMihomoClientUri(raw: string, scheme: string): ParsedProxyInput {
   });
 }
 
-/** Browser-side convenience parser; the API performs authoritative validation again. */
+/**
+ * Browser-side convenience parser; the API performs authoritative validation again.
+ * Accepts the same common pastes as the server (proxy.ts): a URL, Mihomo share URI,
+ * host:port:user:pass, a type word in front, user:pass@host:port, and spaces or tabs instead of colons.
+ */
 export function parsePastedProxy(
   value: string,
   fallbackType: "http" | "https" | "socks5" = "http",
 ): ParsedProxyInput {
-  const raw = value.trim();
+  // Copied text often carries invisible marks or no-break spaces.
+  const raw = value.replace(/[\u200b-\u200d\u2060\ufeff]/g, "").replace(/\u00a0/g, " ").trim();
   if (!raw) throw new Error("paste a proxy first");
   const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i);
   if (schemeMatch) {
@@ -212,6 +217,33 @@ export function parsePastedProxy(
     if (Object.hasOwn(MIHOMO_SCHEME_MAP, scheme)) {
       return parseMihomoClientUri(raw, scheme);
     }
+    return parseStructured(raw, fallbackType);
+  }
+  const typed = raw.match(/^(https?|socks5?)\s+(\S.*)$/i);
+  if (typed) return parsePastedProxy(typed[2]!, proxyType(typed[1]!, fallbackType));
+  try {
+    return parseStructured(raw, fallbackType);
+  } catch (error) {
+    const at = raw.lastIndexOf("@");
+    if (at > 0 && !/\s/.test(raw)) {
+      try {
+        const [user, ...pass] = raw.slice(0, at).split(":");
+        const target = parseStructured(raw.slice(at + 1), fallbackType);
+        if (user && !target.user) return { ...target, user, pass: pass.join(":") };
+      } catch {}
+    }
+    const words = raw.split(/\s+/);
+    if (words.length > 1) {
+      try {
+        return parseStructured(words.join(":"), fallbackType);
+      } catch {}
+    }
+    throw error;
+  }
+}
+
+function parseStructured(raw: string, fallbackType: "http" | "https" | "socks5"): ParsedProxyInput {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
     let url: URL;
     try {
       url = new URL(raw);

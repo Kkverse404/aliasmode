@@ -24,11 +24,13 @@ import type {
   ProxySubscription,
 } from "./types.ts";
 import { completeProfileFingerprint, normalizeChromiumRuntime, normalizeProfileEngine } from "./firefox-config.ts";
-import { normalizeProfileHardware } from "./fingerprint.ts";
+import { normalizeProfileHardware, normalizeProfileIdentity } from "./fingerprint.ts";
 import { normalizeProxySpec } from "./proxy.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
 import { assertValidProfile } from "./profile-validation.ts";
 import { mergeCookies } from "./parse.ts";
+import type { FingerprintPreset } from "./fingerprint-presets.ts";
+import type { SavedProxyCheck } from "./proxy-tools-types.ts";
 
 export class ProfileStore {
   private db: Database;
@@ -58,7 +60,10 @@ export class ProfileStore {
         ua TEXT NOT NULL DEFAULT '',
         timezone TEXT NOT NULL DEFAULT '',
         timezone_manual INTEGER NOT NULL DEFAULT 0,
+        locale_manual INTEGER NOT NULL DEFAULT 0,
         display_scale REAL NOT NULL DEFAULT 0,
+        block_media INTEGER NOT NULL DEFAULT 0,
+        identity_json TEXT NOT NULL DEFAULT '',
         locale TEXT NOT NULL DEFAULT '',
         screen_width INTEGER NOT NULL DEFAULT 1920,
         screen_height INTEGER NOT NULL DEFAULT 1080,
@@ -226,6 +231,32 @@ export class ProfileStore {
         /* column already exists */
       }
     }
+    // Named fingerprint presets (see fingerprint-presets.ts). Settings of this computer, never synced.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS fingerprint_presets (
+        name TEXT PRIMARY KEY,
+        settings_json TEXT NOT NULL DEFAULT '{}',
+        is_default INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS proxy_checks (
+        proxy_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        reason TEXT,
+        ip TEXT,
+        country TEXT,
+        checked_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS proxy_check_profiles (
+        profile_id TEXT PRIMARY KEY,
+        proxy_id TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS proxy_pool (
+        proxy_id TEXT PRIMARY KEY,
+        proxy_json TEXT NOT NULL,
+        added_at INTEGER NOT NULL
+      );
+    `);
     // Migration for persisted browser-engine identity. Legacy profiles are Chromium.
     for (const col of [
       "engine TEXT NOT NULL DEFAULT 'chromium'",
@@ -233,7 +264,10 @@ export class ProfileStore {
       "chromium_runtime TEXT NOT NULL DEFAULT ''",
       "hardware_json TEXT NOT NULL DEFAULT ''",
       "timezone_manual INTEGER NOT NULL DEFAULT 0",
+      "locale_manual INTEGER NOT NULL DEFAULT 0",
       "display_scale REAL NOT NULL DEFAULT 0",
+      "block_media INTEGER NOT NULL DEFAULT 0",
+      "identity_json TEXT NOT NULL DEFAULT ''",
     ]) {
       try {
         this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
@@ -402,15 +436,15 @@ export class ProfileStore {
     this.db
       .query(
         `INSERT INTO profiles
-           (id, engine, chromium_runtime, hardware_json, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone, timezone_manual, locale,
+           (id, engine, chromium_runtime, hardware_json, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone, timezone_manual, locale_manual, block_media, locale,
             screen_width, screen_height, fingerprint_seed, platform_os, fp_observed_json, fp_expected_json, fp_verdict_json, cookies_json, seeded, created_at)
          -- fp_verdict_json is literal '': a verdict is a COMPUTED fact, written
          -- only by saveObservedFingerprint from a real measurement. If a caller
          -- could supply one, an import could hand itself a "verified" badge and
          -- the badge would mean nothing.
-         VALUES ($id,$engine,$chromiumRuntime,$hardware,$firefox,$acc,$name,$group,$platform,$user,$pass,$email,$emailPass,$twofa,$proxy,$proxyError,$ext,$tags,$customNo,$ua,$tz,$tzManual,$locale,$w,$h,$seed,$platformOs,$fpObserved,$fpExpected,'',$cookies,$seeded,$created)
+         VALUES ($id,$engine,$chromiumRuntime,$hardware,$firefox,$acc,$name,$group,$platform,$user,$pass,$email,$emailPass,$twofa,$proxy,$proxyError,$ext,$tags,$customNo,$ua,$tz,$tzManual,$localeManual,$blockMedia,$locale,$w,$h,$seed,$platformOs,$fpObserved,$fpExpected,'',$cookies,$seeded,$created)
          ON CONFLICT(id) DO UPDATE SET
-           engine=$engine, firefox_config_json=$firefox, hardware_json=$hardware, timezone_manual=$tzManual,
+           engine=$engine, firefox_config_json=$firefox, hardware_json=$hardware, timezone_manual=$tzManual, locale_manual=$localeManual, block_media=$blockMedia,
            acc_id=$acc, name=$name, "group"=$group, platform=$platform, username=$user, password=$pass,
            email=$email, email_password=$emailPass, twofa=$twofa,
            -- An unrelated edit to a quarantined profile must preserve the raw
@@ -474,6 +508,8 @@ export class ProfileStore {
         $ua: p.ua,
         $tz: p.timezone ?? "",
         $tzManual: p.timezoneManual ? 1 : 0,
+        $localeManual: p.localeManual ? 1 : 0,
+        $blockMedia: p.blockMedia ? 1 : 0,
         $locale: p.locale ?? "",
         $w: p.screenWidth,
         $h: p.screenHeight,
@@ -490,8 +526,33 @@ export class ProfileStore {
       });
     // An edit or re-import that omits the display scale keeps it; a Cloud copy that carries one sets it.
     if (p.displayScale !== undefined) this.setDisplayScale(p.id, p.displayScale);
+    // The identity is fixed at creation: an edit or re-import that omits it keeps it; a Cloud copy that carries one sets it.
+    const identity = chromiumRuntime ? normalizeProfileIdentity(p.identity) : undefined;
+    if (identity) this.db.query("UPDATE profiles SET identity_json = ? WHERE id = ?").run(JSON.stringify(identity), p.id);
     if (p.group) this.registerGroup(p.group);
     this.onProfileSaved?.(p);
+  }
+
+  /**
+   * "New identity": save the profile's fresh fingerprint and forget what the old one left here:
+   * the saved session, cookies, cookies for the next start, the pinned display scale, stored
+   * hardware, the stored identity and measured or imported fingerprints. An upsert alone keeps those it
+   * is not given.
+   */
+  resetIdentity(p: Profile): void {
+    this.transaction(() => {
+      this.db.query(
+        `UPDATE profiles SET session_json = '', session_restore_pending = 0, cookies_json = '[]', pending_cookies_json = '[]',
+           seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '', fp_verdict_json = ''
+         WHERE id = ?`,
+      ).run(p.id);
+      this.upsertProfile(p);
+    })();
+  }
+
+  /** Whether another profile, in Trash or not, has this id in other letter case. */
+  hasCaseVariant(id: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM profiles WHERE lower(id) = lower(?) AND id <> ?`).get(id, id);
   }
 
   /** Pins the display scale a Chromium 155 profile's pages draw at. */
@@ -941,6 +1002,112 @@ export class ProfileStore {
 
   deleteExtension(id: string): void {
     this.db.query(`DELETE FROM extensions WHERE id = ?`).run(id);
+  }
+
+  listFingerprintPresets(): FingerprintPreset[] {
+    return this.db
+      .query<{ name: string; settings: string; isDefault: number }, []>(
+        `SELECT name, settings_json AS settings, is_default AS isDefault FROM fingerprint_presets ORDER BY name COLLATE NOCASE`,
+      )
+      .all()
+      .map((row) => {
+        let settings: FingerprintPreset["settings"] = {};
+        try { settings = JSON.parse(row.settings) ?? {}; } catch { /* a damaged row lists with no settings */ }
+        return { name: row.name, settings, isDefault: row.isDefault === 1 };
+      });
+  }
+
+  /** Create or replace a preset by name. Making it the default clears the previous default. */
+  saveFingerprintPreset(preset: FingerprintPreset): void {
+    this.transaction(() => {
+      if (preset.isDefault) this.db.query(`UPDATE fingerprint_presets SET is_default = 0`).run();
+      this.db
+        .query(
+          `INSERT INTO fingerprint_presets (name, settings_json, is_default, updated_at) VALUES (?,?,?,?)
+           ON CONFLICT(name) DO UPDATE SET settings_json=excluded.settings_json, is_default=excluded.is_default, updated_at=excluded.updated_at`,
+        )
+        .run(preset.name, JSON.stringify(preset.settings), preset.isDefault ? 1 : 0, Date.now());
+    })();
+  }
+
+  deleteFingerprintPreset(name: string): boolean {
+    return this.db.query(`DELETE FROM fingerprint_presets WHERE name = ?`).run(name).changes > 0;
+  }
+
+  // ---- Proxy check results and saved proxies: kept on this computer, in every mode. ----
+  // `proxy_id` is a hash of the proxy (see proxyId), so a check result holds no address and no login.
+
+  saveProxyCheck(id: string, check: SavedProxyCheck): void {
+    this.db
+      .query(
+        `INSERT INTO proxy_checks (proxy_id, status, reason, ip, country, checked_at) VALUES (?,?,?,?,?,?)
+         ON CONFLICT(proxy_id) DO UPDATE SET status=excluded.status, reason=excluded.reason, ip=excluded.ip, country=excluded.country, checked_at=excluded.checked_at`,
+      )
+      .run(id, check.status, check.reason ?? null, check.ip ?? null, check.country ?? null, check.checkedAt);
+  }
+
+  listProxyChecks(): Map<string, SavedProxyCheck> {
+    const rows = this.db
+      .query<{ id: string; status: SavedProxyCheck["status"]; reason: string | null; ip: string | null; country: string | null; checkedAt: number }, []>(
+        `SELECT proxy_id AS id, status, reason, ip, country, checked_at AS checkedAt FROM proxy_checks`,
+      )
+      .all();
+    return new Map(rows.map((row) => [row.id, {
+      status: row.status, checkedAt: row.checkedAt,
+      ...(row.reason ? { reason: row.reason } : {}), ...(row.ip ? { ip: row.ip } : {}), ...(row.country ? { country: row.country } : {}),
+    }]));
+  }
+
+  /** Drops the results of proxies that are gone. */
+  keepProxyChecks(ids: ReadonlySet<string>): void {
+    const gone = this.db.query<{ id: string }, []>(`SELECT proxy_id AS id FROM proxy_checks`).all().filter((row) => !ids.has(row.id));
+    if (!gone.length) return;
+    this.transaction(() => { for (const row of gone) this.db.query(`DELETE FROM proxy_checks WHERE proxy_id = ?`).run(row.id); })();
+  }
+
+  /** Which proxy each Cloud profile had at the last listing. Local profiles need no such record. */
+  setProxyCheckProfiles(proxies: ReadonlyMap<string, string>): void {
+    this.transaction(() => {
+      this.db.query(`DELETE FROM proxy_check_profiles`).run();
+      for (const [profileId, id] of proxies) this.db.query(`INSERT INTO proxy_check_profiles (profile_id, proxy_id) VALUES (?,?)`).run(profileId, id);
+    })();
+  }
+
+  listProxyCheckProfiles(): Map<string, string> {
+    return new Map(this.db.query<{ profileId: string; id: string }, []>(`SELECT profile_id AS profileId, proxy_id AS id FROM proxy_check_profiles`).all().map((row) => [row.profileId, row.id]));
+  }
+
+  /** Saves proxies that no profile uses yet. A proxy that is already saved is not added again. Returns the new ones. */
+  addPoolProxies(entries: ReadonlyArray<{ id: string; proxy: ProxySpec }>): string[] {
+    const added: string[] = [];
+    this.transaction(() => {
+      for (const entry of entries) {
+        const done = this.db.query(`INSERT OR IGNORE INTO proxy_pool (proxy_id, proxy_json, added_at) VALUES (?,?,?)`).run(entry.id, JSON.stringify(entry.proxy), Date.now());
+        if (done.changes > 0) added.push(entry.id);
+      }
+    })();
+    return added;
+  }
+
+  listPoolProxies(): Array<{ id: string; proxy: ProxySpec; addedAt: number }> {
+    return this.db
+      .query<{ id: string; proxy: string; addedAt: number }, []>(`SELECT proxy_id AS id, proxy_json AS proxy, added_at AS addedAt FROM proxy_pool ORDER BY added_at, rowid`)
+      .all()
+      .flatMap((row) => {
+        let proxy: ProxySpec | null = null;
+        try { proxy = normalizeProxySpec(JSON.parse(row.proxy)); } catch { /* a damaged row is not listed */ }
+        return proxy ? [{ id: row.id, proxy, addedAt: row.addedAt }] : [];
+      });
+  }
+
+  removePoolProxies(ids: readonly string[]): number {
+    let removed = 0;
+    this.transaction(() => { for (const id of ids) removed += this.db.query(`DELETE FROM proxy_pool WHERE proxy_id = ?`).run(id).changes; })();
+    return removed;
+  }
+
+  countPoolProxies(): number {
+    return this.db.query<{ total: number }, []>(`SELECT COUNT(*) AS total FROM proxy_pool`).get()?.total ?? 0;
   }
 
   /** Remove an extension id from every profile and group default that contains it. */
@@ -1399,6 +1566,7 @@ function rowToProfile(row: any): Profile {
     engine: browser.engine,
     ...(row.chromium_runtime ? { chromiumRuntime: normalizeChromiumRuntime(row.chromium_runtime, browser.engine) } : {}),
     ...(row.hardware_json ? { hardware: normalizeProfileHardware(JSON.parse(row.hardware_json)) } : {}),
+    ...(row.identity_json ? { identity: normalizeProfileIdentity(JSON.parse(row.identity_json)) } : {}),
     ...(browser.firefox ? { firefox: browser.firefox } : {}),
     accId: row.acc_id ?? "",
     name: row.name ?? "",
@@ -1417,6 +1585,8 @@ function rowToProfile(row: any): Profile {
     ua: row.ua ?? "",
     timezone: row.timezone ?? "",
     ...(row.timezone_manual ? { timezoneManual: true } : {}),
+    ...(row.locale_manual ? { localeManual: true } : {}),
+    ...(row.block_media ? { blockMedia: true as const } : {}),
     ...(row.display_scale >= 1 ? { displayScale: row.display_scale } : {}),
     ...(row.locale ? { locale: row.locale } : {}),
     screenWidth: row.screen_width ?? 1920,

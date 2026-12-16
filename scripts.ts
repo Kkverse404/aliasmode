@@ -6,9 +6,11 @@ import { AgentControlSession, AGENT_CONTROL_PROTOCOL, type AgentControlDeps } fr
 import { callFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
 import type { CloudConnectionRuntime } from "./cloud-connection.ts";
 import { CloudClient } from "./cloud-client.ts";
+import { systemProxyFetch } from "./system-proxy.ts";
 import type { ScriptInput, ScriptLanguage, ScriptRecord, ScriptSummary, PublishedScript, PublishScriptInput, PublishedScriptsQuery, ListPublishedScriptsResponse } from "./contracts/cloud-v1.ts";
 import { resolvePlaywrightRuntime, type PlaywrightRuntimeLayout } from "./playwright-runtime.ts";
 import { PYTHON_RUNTIME_FAILED, type PythonRuntime } from "./python-runtime.ts";
+import { CREDENTIAL_FIELDS, LOG_READ_BYTES } from "./script-secrets.ts";
 
 export class ScriptError extends Error {
   constructor(message: string, readonly status = 400) { super(message); }
@@ -32,7 +34,7 @@ export class ScriptLibrary {
   private readonly catalog?: CloudClient;
   constructor(root: string, readonly cloudMode: boolean, private readonly cloud?: CloudConnectionRuntime, catalogUrl?: string) {
     this.directory = join(root, "custom-scripts");
-    this.catalog = cloud?.client ?? (catalogUrl ? new CloudClient({ baseUrl: catalogUrl, accessToken: () => undefined }) : undefined);
+    this.catalog = cloud?.client ?? (catalogUrl ? new CloudClient({ baseUrl: catalogUrl, accessToken: () => undefined, fetchFn: systemProxyFetch }) : undefined);
   }
 
   scope(): string {
@@ -152,12 +154,14 @@ export class ScriptLibrary {
 
 export interface ScriptRun {
   id: string;
+  scriptId: string;
   scriptName: string;
+  useCredentials: boolean;
   status: "running" | "stopping" | "finished";
   profiles: Array<{ id: string; name: string; status: "queued" | "running" | "succeeded" | "failed" | "cancelled"; error?: string; warning?: string }>;
 }
 
-interface RunRequest { scriptId: string; profileIds: string[]; inputs: Record<string, unknown>; useCredentials: boolean; concurrency?: number }
+interface RunRequest { scriptId: string; profileIds: string[]; inputs: Record<string, unknown>; useCredentials: boolean; headless?: boolean; concurrency?: number }
 interface RunnerInput {
   endpoint: string;
   engine?: "firefox";
@@ -296,6 +300,8 @@ interface ActiveRun {
   logPath: string;
   abort: AbortController;
   done: Promise<void>;
+  /** Saved login values of the profiles the run reached; AI clients get the log and errors with these masked. */
+  secrets: Set<string>;
 }
 
 export class ScriptSupervisor {
@@ -328,7 +334,8 @@ export class ScriptSupervisor {
     if (this.active && this.active.view.status !== "finished") throw new ScriptError("A script is already running", 409);
     if (!request || typeof request.scriptId !== "string" || !request.scriptId
       || !Array.isArray(request.profileIds) || !request.profileIds.length || !request.profileIds.every((id) => typeof id === "string" && id)
-      || !request.inputs || typeof request.inputs !== "object" || Array.isArray(request.inputs) || typeof request.useCredentials !== "boolean") {
+      || !request.inputs || typeof request.inputs !== "object" || Array.isArray(request.inputs) || typeof request.useCredentials !== "boolean"
+      || (request.headless !== undefined && typeof request.headless !== "boolean")) {
       throw new ScriptError("Choose a script, profiles, and a JSON object for inputs");
     }
     const concurrency = request.concurrency === undefined ? 10 : request.concurrency;
@@ -338,8 +345,8 @@ export class ScriptSupervisor {
     mkdirSync(this.options.library.directory, { recursive: true });
     const directory = mkdtempSync(join(this.options.library.directory, "run-"));
     const run: ActiveRun = {
-      view: { id: randomUUID(), scriptName: "Script", status: "running", profiles: [...new Set(request.profileIds)].map((id) => ({ id, name: id, status: "queued" })) },
-      scope, directory, logPath: join(directory, "output.log"), abort: new AbortController(), done: Promise.resolve(),
+      view: { id: randomUUID(), scriptId: request.scriptId, scriptName: "Script", useCredentials: request.useCredentials, status: "running", profiles: [...new Set(request.profileIds)].map((id) => ({ id, name: id, status: "queued" })) },
+      scope, directory, logPath: join(directory, "output.log"), abort: new AbortController(), done: Promise.resolve(), secrets: new Set(),
     };
     writeFileSync(run.logPath, "", { mode: 0o600 });
     this.active = run;
@@ -359,19 +366,45 @@ export class ScriptSupervisor {
 
   settled(): Promise<void> { return this.active?.done ?? Promise.resolve(); }
 
+  /** Up to `length` raw bytes of a run's log from `start`; for finding saved login values around an offset. */
+  logBytes(id: string, start: number, length: number): Buffer {
+    const fd = openSync(this.logRun(id, start).logPath, "r");
+    try {
+      const buffer = Buffer.alloc(Math.max(0, length));
+      return buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, start));
+    } finally { closeSync(fd); }
+  }
+
+  /** The saved login values of the run's profiles; empty for an unknown run. */
+  secrets(id: string): string[] {
+    return this.active?.view.id === id ? [...this.active.secrets] : [];
+  }
+
+  /** True while a run has this profile queued or running, in any account. */
+  usesProfile(profileId: string): boolean {
+    const run = this.active?.view;
+    return !!run && run.status !== "finished"
+      && run.profiles.some((item) => item.id === profileId && (item.status === "queued" || item.status === "running"));
+  }
+
   async shutdown(): Promise<void> {
     this.closing = true;
     const run = this.active;
     if (run) { run.abort.abort(); await run.done; rmSync(run.directory, { recursive: true, force: true }); }
   }
 
-  log(id: string, offset: number): { text: string; nextOffset: number } {
+  private logRun(id: string, offset: number): ActiveRun {
     const run = this.active;
     if (!run || run.scope !== this.options.library.scope() || run.view.id !== id) throw new ScriptError("Run not found", 404);
     if (!Number.isSafeInteger(offset) || offset < 0) throw new ScriptError("Invalid log offset");
+    return run;
+  }
+
+  log(id: string, offset: number): { text: string; nextOffset: number } {
+    const run = this.logRun(id, offset);
     const fd = openSync(run.logPath, "r");
     try {
-      const buffer = Buffer.alloc(64 * 1024);
+      const buffer = Buffer.alloc(LOG_READ_BYTES);
       const length = readSync(fd, buffer, 0, buffer.length, offset);
       // Keep an incomplete UTF-8 character for the next poll.
       let end = length;
@@ -435,12 +468,17 @@ export class ScriptSupervisor {
       const runProfile = async (item: ScriptRun["profiles"][number]) => {
         if (signal.aborted) { item.status = "cancelled"; return; }
         const session = new AgentControlSession(this.options, signal);
+        const warn = (text: string) => { item.warning = item.warning ? `${item.warning}; ${text}` : text; };
         let owned = false;
         let endpoint: string | undefined;
         const call = async (method: string) => {
           const response = await session.enqueue(JSON.stringify({
             protocol: AGENT_CONTROL_PROTOCOL, id: 1, method,
-            params: { profileId: item.id, ...(method === "browser.close" ? { expectedEndpoint: endpoint } : {}) },
+            params: {
+              profileId: item.id,
+              ...(method === "browser.close" ? { expectedEndpoint: endpoint } : {}),
+              ...(method === "browser.open" && request.headless !== undefined ? { headless: request.headless } : {}),
+            },
           }));
           if (!response.ok) throw new Error(response.error?.message ?? "Browser operation failed");
           return response.result as { ws: string; ownedByConnection: boolean; sync?: string };
@@ -456,19 +494,26 @@ export class ScriptSupervisor {
           signal.throwIfAborted();
           this.options.library.assertScope(run.scope);
           item.status = "running";
-          const opened = await call("browser.open") as { ws?: string; engine?: string; ownedByConnection: boolean };
+          const opened = await call("browser.open") as { ws?: string; engine?: string; ownedByConnection: boolean; warning?: string };
           owned = opened.ownedByConnection;
           endpoint = opened.ws;
+          // A hidden run shows no window, so the run keeps what the open warned about, such as a failed proxy timezone lookup.
+          if (opened.warning) warn(opened.warning);
           signal.throwIfAborted();
           this.options.library.assertScope(run.scope);
           const profile = this.options.store.getProfile(item.id) ?? cloudProfile;
           if (!profile) throw new ScriptError("Profile not found", 404);
+          for (const key of CREDENTIAL_FIELDS) {
+            const value = (profile as unknown as Record<string, unknown>)[key];
+            if (typeof value === "string" && value) run.secrets.add(value);
+          }
           item.name = profile.name;
           writeFileSync(fd, `\n--- ${profile.name || item.id} ---\n`);
+          if (opened.warning) writeFileSync(fd, `Warning: ${opened.warning}\n`);
           const input = {
             profile: { id: item.id, name: profile.name, group: profile.group, platform: profile.platform ?? "" },
             inputs: request.inputs,
-            credentials: request.useCredentials ? Object.fromEntries(["username", "password", "email", "emailPassword", "twofa"].map((key) => [key, (profile as unknown as Record<string, string>)[key] ?? ""])) : null,
+            credentials: request.useCredentials ? Object.fromEntries(CREDENTIAL_FIELDS.map((key) => [key, (profile as unknown as Record<string, string>)[key] ?? ""])) : null,
           };
           if (opened.engine === "firefox") {
             const launch = this.options.store.getLaunch(item.id) as { firefoxOwner?: FirefoxOwner } | null;
@@ -493,9 +538,9 @@ export class ScriptSupervisor {
           if (owned) {
             try {
               const closed = await call("browser.close");
-              if (closed.sync && closed.sync !== "complete") item.warning = `Profile session save: ${closed.sync}`;
+              if (closed.sync && closed.sync !== "complete") warn(`Profile session save: ${closed.sync}`);
             } catch (error) {
-              item.warning = error instanceof Error ? error.message : "Browser cleanup was not confirmed";
+              warn(error instanceof Error ? error.message : "Browser cleanup was not confirmed");
               // Durable browser ownership remains with the launcher; do not retry against a replacement browser.
               await call("browser.detach").catch(() => {});
             }

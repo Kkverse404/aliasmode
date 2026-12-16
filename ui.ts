@@ -35,14 +35,16 @@ import type { StatePaths } from "./paths.ts";
 import type { ChromiumRuntime, FingerprintVerdict, Profile, CookieRecord, ProxySpec } from "./types.ts";
 import { checkProxy as runProxyCheck, type ProxyCheckResult } from "./proxy-check.ts";
 import { handleProxyToolsRequest } from "./proxy-tools.ts";
-import { handleProxyPoolRequest } from "./proxy-pool.ts";
+import { handleProxyPoolRequest, proxyHealth } from "./proxy-pool.ts";
 import { handleTrashRequest } from "./trash.ts";
 import { importInbox, importBuffers, prepareImportBuffers, ProfileImportError, type ImportOverrides } from "./inbox.ts";
 import { hostChromiumRuntime, supportsChromium155Host } from "./aliasmode-chromium.ts";
 import { buildNewProfile, defaultProfileEngine, type NewProfileInput } from "./create.ts";
+import { waitForHostGpu } from "./host-gpu.ts";
 import { firefoxGraphicsRenderer } from "./firefox-config.ts";
-import { attachTimezones, lookupExitLocation, type FetchLike } from "./geoip.ts";
-import { localeForCountry, localeForTimezone, normalizeProfileLocale } from "./profile-locale.ts";
+import { attachTimezones, lookupExitLocation, type ExitLocation, type FetchLike } from "./geoip.ts";
+import { creationFingerprintEdits, normalizePresetName, normalizePresetSettings } from "./fingerprint-presets.ts";
+import { localeAfterProxyExit, localeForCountry, localeForTimezone, normalizeProfileLocale } from "./profile-locale.ts";
 import { parseUpdateFile, rowsToUpdates, serializeCsv, serializeAdsTxt, serializeXlsxRows, parseStrictProxy, parseStrictResolution, parseStrictPlatformOs, parseStrictTimezone, parseStrictCustomNo, parseStrictCores, parseStrictSeed, decodeText, parseCookieText, cookiesForEngine } from "./parse.ts";
 import type { ProfileExport } from "./parse.ts";
 import { writeXlsx, readXlsx } from "./xlsx.ts";
@@ -85,18 +87,21 @@ import {
   type WebDavSyncConfigPatch,
   type WebDavSyncMode,
 } from "./webdav-sync.ts";
-import { convertMobilePersonaToDesktop, editedProfileHardware, isMobileUserAgent } from "./fingerprint.ts";
+import { convertMobilePersonaToDesktop, editedProfileHardware, hostPlatformOs, isMobileUserAgent } from "./fingerprint.ts";
 import { setFirefoxScreen, syncFirefoxTimezone } from "./firefox-config.ts";
 import { join, resolve, dirname } from "node:path";
 import { readdirSync, readFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { validAgentAuthorization } from "./agent-control.ts";
 import { ScriptError, prefetchPythonFor, type ScriptLibrary, type ScriptSupervisor } from "./scripts.ts";
+import type { Scheduler } from "./scheduler.ts";
 import { AgentError, type AgentRunner } from "./agent-runner.ts";
 import type { PythonRuntime } from "./python-runtime.ts";
 import { runtimeDownloads } from "./runtime-download.ts";
 import { loadServices } from "./services-directory.ts";
 import { BuiltInPluginHost } from "./app-plugins/registry.ts";
 import { BUILTIN_PLUGIN_DEFINITIONS } from "./app-plugins/maitian/engine.ts";
+import { newIdentityErrorStatus, startNewIdentity } from "./new-identity.ts";
+import { payerDeviceId } from "./payer-device.ts";
 
 /** Readiness metadata supplied by the desktop parent process. */
 export interface UiHealthMetadata {
@@ -652,7 +657,9 @@ function profileEditView(p: Profile) {
     platformOs: p.platformOs ?? "",
     timezone: p.timezone,
     ...(p.timezoneManual ? { timezoneManual: true } : {}),
+    ...(p.blockMedia ? { blockMedia: true } : {}),
     locale: p.locale ?? "",
+    ...(p.localeManual ? { localeManual: true } : {}),
     cores: p.hardware ? String(p.hardware.cores) : "",
     fingerprintSeed: String(p.fingerprintSeed),
     cookieCount: p.cookies.length, seeded: p.seeded,
@@ -704,13 +711,23 @@ function applyEdits(p: Profile, set: Record<string, unknown>): boolean {
     }
     p.platformOs = platformOs;
   }
-  if ("locale" in set) p.locale = normalizeProfileLocale(set.locale) ?? p.locale;
+  if ("locale" in set) {
+    const locale = normalizeProfileLocale(set.locale);
+    // A typed language stays when the proxy changes. A blank one goes back to the default rule.
+    if (locale) { p.locale = locale; p.localeManual = true; }
+    else delete p.localeManual;
+  }
   if ("timezone" in set) {
     p.timezone = parseStrictTimezone(set.timezone);
     // A typed timezone stays when the proxy changes and on every launch. A blank one follows the proxy.
     if (p.timezone) p.timezoneManual = true;
     else delete p.timezoneManual;
     syncFirefoxTimezone(p);
+  }
+  if ("blockMedia" in set) {
+    if (typeof set.blockMedia !== "boolean") throw new Error("blockMedia must be true or false");
+    if (set.blockMedia) p.blockMedia = true;
+    else delete p.blockMedia;
   }
   if ("fingerprintSeed" in set) p.fingerprintSeed = parseStrictSeed(set.fingerprintSeed);
   if ("cores" in set) {
@@ -801,7 +818,7 @@ function legalAcceptanceIsCurrent(legal: {
 }
 
 export interface UiRuntimeOptions {
-  scripts?: { library: ScriptLibrary; runner: ScriptSupervisor; nonce: string; python?: PythonRuntime };
+  scripts?: { library: ScriptLibrary; runner: ScriptSupervisor; scheduler?: Scheduler; nonce: string; python?: PythonRuntime };
   /** The in-app AI agent; desktop only, authorized like scripts. */
   agent?: AgentRunner;
   appConfig?: AppConfigStore;
@@ -914,6 +931,38 @@ export async function handleUiRequest(
       }
       if (pathname === "/ui/api/scripts/stop" && req.method === "POST") {
         return noStoreJson({ ok: true, run: await scripts.runner.stop() });
+      }
+      if (pathname === "/ui/api/scripts/schedules" || pathname.startsWith("/ui/api/scripts/schedules/") || pathname.startsWith("/ui/api/scripts/on-open/")) {
+        const scheduler = scripts.scheduler;
+        if (!scheduler) throw new ScriptError("Schedules are unavailable", 503);
+        if (pathname === "/ui/api/scripts/schedules") {
+          if (req.method === "GET") return noStoreJson({ ok: true, ...scheduler.list() });
+          if (req.method === "POST") return noStoreJson({ ok: true, job: scheduler.save(await req.json()) });
+        }
+        const jobMatch = pathname.match(/^\/ui\/api\/scripts\/schedules\/([^/]+)$/);
+        if (jobMatch) {
+          const id = decodeURIComponent(jobMatch[1]!);
+          if (req.method === "PUT") return noStoreJson({ ok: true, job: scheduler.save(await req.json(), id) });
+          if (req.method === "DELETE") {
+            scheduler.remove(id);
+            return noStoreJson({ ok: true });
+          }
+        }
+        const openMatch = pathname.match(/^\/ui\/api\/scripts\/on-open\/([^/]+)$/);
+        if (openMatch) {
+          const profileId = decodeURIComponent(openMatch[1]!);
+          if (req.method === "PUT") {
+            const body = await req.json();
+            if (typeof body?.scriptId !== "string") throw new ScriptError("Choose a script");
+            scheduler.setOnOpen(profileId, body.scriptId);
+            return noStoreJson({ ok: true });
+          }
+          if (req.method === "DELETE") {
+            scheduler.setOnOpen(profileId, null);
+            return noStoreJson({ ok: true });
+          }
+        }
+        return noStoreJson({ ok: false, error: "Unknown script operation" }, 404);
       }
       if (pathname === "/ui/api/scripts/python-runtime") {
         // null: a source checkout runs Python scripts on python3 and downloads nothing.
@@ -1084,7 +1133,7 @@ export async function handleUiRequest(
       ...(options.runtimeMode ? { restartRequired: config.mode !== options.runtimeMode } : {}),
       ...(hostChromiumRuntime() ? { chromiumRuntime: hostChromiumRuntime() } : {}),
       ...(!remote && supportsChromium155Host(process.platform, process.arch) ? { defaultChromiumRuntime: "aliasmode" } : {}),
-      ...(!remote ? { defaultEngine: defaultProfileEngine() } : {}),
+      ...(!remote ? { defaultEngine: defaultProfileEngine(), hostOs: hostPlatformOs() } : {}),
     });
   }
 
@@ -1710,7 +1759,18 @@ export async function handleUiRequest(
       if (rejected) return rejected;
       const body = await req.json() as Record<string, unknown>;
       const action = String(body.action ?? "");
-      if (action === "invite") return Response.json(await cloud.createInvitation(String(body.email ?? ""), body.role === "admin" ? "admin" : "member"));
+      if (action === "invite") {
+        const email = String(body.email ?? ""), role = body.role === "admin" ? "admin" : "member";
+        const grants = (Array.isArray(body.grants) ? body.grants : []).flatMap((grant: any) =>
+          typeof grant?.folderName === "string" && grant.folderName ? [{ folderName: grant.folderName as string, permission: grant.permission === "edit" ? "edit" as const : "view" as const }] : []);
+        try {
+          return Response.json(await cloud.createInvitation(email, role, grants));
+        } catch (error) {
+          // A Cloud without invitation grants rejects the field before it creates anything: invite without it.
+          if (!grants.length || !(error instanceof CloudApiError && error.code === "validation_failed")) throw error;
+          return Response.json({ ...await cloud.createInvitation(email, role), grantsSkipped: true });
+        }
+      }
       if (action === "create-folder") return Response.json(await cloud.createFolder(String(body.name ?? ""), typeof body.parentName === "string" ? body.parentName : null));
       if (action === "move-folder") return Response.json(await cloud.moveFolder(String(body.name ?? ""), typeof body.parentName === "string" ? body.parentName : null));
       if (action === "profile-grant") return Response.json(await cloud.setProfileGrant(String(body.profileId ?? ""), String(body.accountId ?? ""), body.permission === "edit" ? "edit" : "view"));
@@ -1754,7 +1814,8 @@ export async function handleUiRequest(
       if (body.action === "deposit") {
         const amountCents = count(body.amountCents);
         if (!amountCents || (body.method !== "card" && body.method !== "crypto")) return noStoreJson({ ok: false, error: "Enter an amount and a payment method" }, 400);
-        return noStoreJson(await cloud.createDeposit({ amountCents, method: body.method }));
+        const deviceId = await payerDeviceId(options.paths?.database);
+        return noStoreJson(await cloud.createDeposit({ amountCents, method: body.method, ...(deviceId ? { deviceId } : {}) }));
       }
       if (body.action === "deposit-status") {
         const depositId = text(body.depositId);
@@ -1829,7 +1890,10 @@ export async function handleUiRequest(
       const method = body.method === "balance" || body.method === "card" || body.method === "crypto" ? body.method : null;
       const source = storeSrc(body.source);
       if (!amountCents || !method || !source) return noStoreJson({ ok: false, error: "Enter an amount, a payment method and a source" }, 400);
-      return noStoreJson(await cloud.createSupport({ amountCents, method, source, ...profile, ...(body.monthly === true ? { monthly: true } : {}) }));
+      const deviceId = method === "balance" ? undefined : await payerDeviceId(options.paths?.database);
+      return noStoreJson(await cloud.createSupport({
+        amountCents, method, source, ...profile, ...(body.monthly === true ? { monthly: true } : {}), ...(deviceId ? { deviceId } : {}),
+      }));
     } catch (error) {
       // An older Cloud has no support yet: the app links to aliasmode.com/supporters/ instead.
       if (req.method === "GET" && error instanceof CloudApiError && error.status === 404) return noStoreJson({ ok: true, available: false });
@@ -1858,6 +1922,12 @@ export async function handleUiRequest(
     return handleProxyPoolRequest(req, store, launcher, options);
   }
 
+  // Which profiles have a proxy that failed its last check: saved results only, so this is cheap to ask often.
+  if (pathname === "/ui/api/proxy-health" && req.method === "GET") {
+    if (remote) return noStoreJson({ ok: true, profiles: {}, saved: 0 });
+    return noStoreJson(proxyHealth(store, !!options.cloudBrowser));
+  }
+
   if (pathname.startsWith("/ui/api/proxies/")) {
     if (remote) return noStoreJson({ ok: false, error: "Bulk proxy tools are unavailable in legacy remote mode" }, 400);
     if (req.method !== "POST") return noStoreJson({ ok: false, error: "POST is required" }, 405);
@@ -1865,6 +1935,27 @@ export async function handleUiRequest(
     if (rejected) return rejected;
     if (options.cloudBrowser && !options.cloudConnection) return noStoreJson({ ok: false, error: "Cloud connection is unavailable" }, 503);
     return handleProxyToolsRequest(req, store, launcher, options);
+  }
+
+  // Fingerprint presets are settings of this computer: the same in Local, Cloud and Remote mode.
+  if (pathname === "/ui/api/fingerprint-presets" && req.method === "GET") {
+    return noStoreJson({ ok: true, presets: store.listFingerprintPresets() });
+  }
+  if ((pathname === "/ui/api/fingerprint-presets" || pathname === "/ui/api/fingerprint-presets/delete") && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    try {
+      const body = (await req.json()) as { name?: unknown; settings?: unknown; isDefault?: unknown };
+      const name = normalizePresetName(body.name);
+      if (pathname.endsWith("/delete")) {
+        if (!store.deleteFingerprintPreset(name)) return noStoreJson({ ok: false, error: "no such preset" }, 404);
+      } else {
+        store.saveFingerprintPreset({ name, settings: normalizePresetSettings(body.settings), isDefault: body.isDefault === true });
+      }
+      return noStoreJson({ ok: true, presets: store.listFingerprintPresets() });
+    } catch (error) {
+      return noStoreJson({ ok: false, error: msg(error) }, 400);
+    }
   }
 
   if (pathname === "/ui/api/trash" || pathname.startsWith("/ui/api/trash/")) {
@@ -1886,7 +1977,7 @@ export async function handleUiRequest(
     (pathname === "/ui/api/import/upload" && req.method === "POST") ||
     (pathname === "/ui/api/groups/rename" && req.method === "POST") ||
     (req.method === "POST" &&
-      /^\/ui\/api\/profiles\/[^/]+\/(open|close|clear-cache|raise|cookies|restore-session|check-fingerprint)$/.test(pathname)) ||
+      /^\/ui\/api\/profiles\/[^/]+\/(open|close|clear-cache|raise|cookies|restore-session|check-fingerprint|new-identity)$/.test(pathname)) ||
     (pathname === "/ui/api/profiles/cookies" && req.method === "POST");
   const cloudEditorRoute =
     (req.method === "GET" && /^\/ui\/api\/profiles\/[^/]+$/.test(pathname)) ||
@@ -1962,15 +2053,21 @@ export async function handleUiRequest(
         const { id } = await remote.createProfile(input);
         return Response.json({ ok: true, id });
       }
+      await waitForHostGpu();
       const profile = buildNewProfile(input, (id) => !!store.getProfile(id));
       if (options.cloudBrowser) assertCloudAllowedProxy(profile.proxy);
       if (!options.cloudBrowser) store.applyGroupExtensionDefaults(profile, null, false);
+      // Timezone, language, CPU and save-traffic typed in the form or taken from a fingerprint preset.
+      // Validate them before the lookup; they are applied after it, so a typed value wins over the proxy's.
+      const fingerprintEdits = creationFingerprintEdits(input);
+      applyEdits(structuredClone(profile), fingerprintEdits);
       // Best-effort: match the browser clock to the proxy's exit location. A
       // failed lookup keeps the host timezone.
-      if (profile.proxy) {
+      if (profile.proxy && !("timezone" in fingerprintEdits && "locale" in fingerprintEdits)) {
         await attachTimezones([profile], options.timezoneFetch, true).catch(() => {});
         syncFirefoxTimezone(profile);
       }
+      applyEdits(profile, fingerprintEdits);
       const created = options.cloudBrowser ? await options.cloudBrowser.create(profile) : undefined;
       if (!created) store.upsertProfile(profile);
       launcher.prefetchFirefoxFontPacks?.([profile]);
@@ -2073,6 +2170,23 @@ export async function handleUiRequest(
       return Response.json({ ok: true, deleted, locked: [] });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
+    }
+  }
+
+  const newIdentity = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/new-identity$/);
+  if (newIdentity && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    try {
+      const result = await startNewIdentity({
+        launcher, store, remote,
+        cloudBrowser: options.cloudBrowser,
+        cloudClient: options.cloudConnection?.client,
+        scriptBusy: (id) => options.scripts?.runner.usesProfile(id) ?? false,
+      }, decodeURIComponent(newIdentity[1]!));
+      return Response.json({ ok: true, ...result });
+    } catch (error) {
+      return Response.json({ ok: false, error: msg(error) }, { status: newIdentityErrorStatus(error) });
     }
   }
 
@@ -2392,13 +2506,19 @@ export async function handleUiRequest(
         return Response.json({ ok: errors.length === 0, updated, skipped, notFound, errors });
       }
       // Open profiles change too. Their browsers keep the identity they launched with until the next start.
-      // A new proxy gets its exit timezone. A failed lookup keeps the saved one.
+      // A new proxy gets its exit timezone and language. A failed lookup keeps the saved ones.
       const located = [...proxyChanged]
         .map((id) => pending.get(id))
         .filter((profile): profile is Profile => !!profile?.proxy && !profile.timezoneManual)
-        .map((profile) => ({ ...profile, timezone: "" }));
+        .map((profile) => ({ id: profile.id, proxy: profile.proxy!, exit: null as ExitLocation | null }));
       if (located.length > 0) {
-        await attachTimezones(located, options.timezoneFetch).catch(() => {});
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(16, located.length) }, async () => {
+          while (next < located.length) {
+            const item = located[next++]!;
+            item.exit = await lookupExitLocation(item.proxy, options.timezoneFetch);
+          }
+        }));
         // Apply the rows again to current copies, so changes saved during the lookups are kept.
         pending.clear();
         for (const { id, set } of applied) {
@@ -2409,10 +2529,11 @@ export async function handleUiRequest(
           store.applyGroupExtensionDefaults(p, previousGroup, "extensions" in set);
           pending.set(id, p);
         }
-        for (const { id, timezone } of located) {
+        for (const { id, exit } of located) {
           const p = pending.get(id);
-          if (p && timezone) {
-            p.timezone = timezone;
+          if (p && exit) {
+            p.locale = localeAfterProxyExit(p, exit);
+            p.timezone = exit.timezone;
             syncFirefoxTimezone(p);
           }
         }
@@ -2684,6 +2805,7 @@ export async function handleUiRequest(
       }
       current.timezone = location.timezone;
       delete current.timezoneManual;
+      delete current.localeManual;
       current.locale = localeForCountry(location.country) ?? localeForTimezone(location.timezone);
       syncFirefoxTimezone(current);
       store.upsertProfile(current);
@@ -2835,6 +2957,24 @@ export async function handleUiRequest(
       return Response.json({ ok: true });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
+    }
+  }
+
+  if (pathname === "/ui/api/tray/tabs" && req.method === "GET") {
+    return noStoreJson({ groups: await launcher.listTrayTabs() });
+  }
+  if (pathname === "/ui/api/tray/activate" && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    const body = await req.json().catch(() => null);
+    if (!body || !isSafeProfileId(body.profileId) || typeof body.id !== "string" || !body.id || !Number.isSafeInteger(body.startedAt)) {
+      return noStoreJson({ error: "Invalid tab" }, 400);
+    }
+    try {
+      const result = await launcher.bringToFront(body.profileId, { id: body.id, startedAt: body.startedAt });
+      return noStoreJson({ ok: true, ...result });
+    } catch {
+      return noStoreJson({ error: "Tab unavailable" }, 409);
     }
   }
 
@@ -3033,7 +3173,7 @@ export async function handleUiRequest(
           assertCloudAllowedProxy(live.proxy);
           if (liveProxyChanged && live.proxy && !("timezone" in set)) {
             const location = await lookupExitLocation(live.proxy, options.timezoneFetch);
-            if (location) live.timezone = location.timezone;
+            if (location) { live.locale = localeAfterProxyExit(live, location); live.timezone = location.timezone; }
             syncFirefoxTimezone(live);
           } else if (liveProxyChanged && !("timezone" in set)) {
             live.timezone = "";
@@ -3072,7 +3212,7 @@ export async function handleUiRequest(
       if (!p) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
       let previousGroup = p.group;
       const proxyChanged = applyEdits(p, set);
-      // A new proxy gets its exit timezone, like a Cloud edit. A failed lookup keeps the saved one.
+      // A new proxy gets its exit timezone and language, like a Cloud edit. A failed lookup keeps the saved ones.
       if (!remote && proxyChanged && p.proxy && !("timezone" in set) && !p.timezoneManual) {
         const location = await lookupExitLocation(p.proxy, options.timezoneFetch);
         // Apply the edit to the current copy, so changes saved during the lookup are kept.
@@ -3081,6 +3221,7 @@ export async function handleUiRequest(
         previousGroup = p.group;
         applyEdits(p, set);
         if (location) {
+          p.locale = localeAfterProxyExit(p, location);
           p.timezone = location.timezone;
           syncFirefoxTimezone(p);
         }
@@ -3164,6 +3305,7 @@ export async function handleUiRequest(
       try {
         if (action[2] === "open") {
           const result = await options.cloudBrowser.open(id);
+          if (result.ok) options.scripts?.scheduler?.enqueueOpen(id);
           return result.ok
             ? openResponse(store.getProfile(id), result)
             : Response.json({ ok: false, error: result.error ?? "open failed" }, { status: 500 });
@@ -3184,7 +3326,10 @@ export async function handleUiRequest(
             ? await remote.getProfile(id).catch(() => null)
             : null;
           const r = await remote.open(id, [], force);
-          if (r.ok) return openResponse(profile, r);
+          if (r.ok) {
+            options.scripts?.scheduler?.enqueueOpen(id);
+            return openResponse(profile, r);
+          }
           return Response.json(
             { ok: false, error: r.lockedBy ? `in use by ${r.lockedBy}` : (r.error ?? "open failed"), lockedBy: r.lockedBy },
             { status: r.lockedBy ? 409 : 500 },
@@ -3205,6 +3350,7 @@ export async function handleUiRequest(
     try {
       if (action[2] === "open") {
         const r = await launcher.start(id);
+        options.scripts?.scheduler?.enqueueOpen(id);
         return openResponse(profile, r);
       }
       if (action[2] === "close") {

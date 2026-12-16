@@ -25,7 +25,9 @@ import type { ProfileStore } from "./store.ts";
 import type { RemoteCoordinator } from "./remote.ts";
 import type { Profile, ProxySpec } from "./types.ts";
 import { buildNewProfile, type NewProfileInput } from "./create.ts";
-import { attachTimezones, lookupExitLocation } from "./geoip.ts";
+import { waitForHostGpu } from "./host-gpu.ts";
+import { attachTimezones, lookupExitLocation, type ExitLocation } from "./geoip.ts";
+import { localeAfterProxyExit } from "./profile-locale.ts";
 import { flattenProxyChain } from "./mihomo-config.ts";
 import { normalizeProxySpec, proxyIdentityKey } from "./proxy.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
@@ -137,10 +139,10 @@ function editsFromUpdateBody(body: any): ProfileEdits {
   return edits;
 }
 
-/** A new proxy's exit timezone, as the Edit dialog looks it up. Null when the proxy stays or the user typed a timezone. */
-export async function exitTimezoneForEdit(profile: Profile, edits: ProfileEdits, geoipFetch?: GeoipFetch): Promise<string | null> {
+/** The exit location of a new proxy, as the Edit dialog looks it up. Null when the proxy stays or the user typed a timezone. */
+export async function exitLocationForEdit(profile: Profile, edits: ProfileEdits, geoipFetch?: GeoipFetch): Promise<ExitLocation | null> {
   if (!edits.proxy || profile.timezoneManual || proxyIdentityKey(edits.proxy) === proxyIdentityKey(profile.proxy)) return null;
-  return (await lookupExitLocation(edits.proxy, geoipFetch))?.timezone ?? null;
+  return lookupExitLocation(edits.proxy, geoipFetch);
 }
 
 export function profileWithEdits(profile: Profile, edits: ProfileEdits, timezone: string | null = null): Profile {
@@ -271,6 +273,7 @@ export async function handleUserApi(
         const { id } = await remote.createProfile(input);
         return ok({ id });
       }
+      await waitForHostGpu();
       const profile = buildNewProfile(input, (id) => !!store.getProfile(id));
       // Reject Cloud-forbidden local-clash BEFORE GeoIP lookup so no local 127.0.0.1 probe fires (R8 P1-6 fix).
       if (roster?.createProfile && profile.proxy && flattenProxyChain(profile.proxy).some((hop) => hop.mode === "local-clash")) {
@@ -368,12 +371,15 @@ export async function handleUserApi(
     try {
       const profile = store.getProfile(id);
       if (!profile) return fail(`no such profile: ${id}`);
-      // An open browser keeps the timezone it launched with; its next launch looks the new proxy up.
-      const timezone = store.getLaunch(id) ? null : await exitTimezoneForEdit(profile, edits, geoipFetch);
+      // An open browser keeps the timezone and language it launched with; its next launch looks the new proxy up.
+      let exit = store.getLaunch(id) ? null : await exitLocationForEdit(profile, edits, geoipFetch);
       // Apply to the current copy, so changes saved during the lookup are kept.
       const current = store.getProfile(id);
       if (!current) return fail(`no such profile: ${id}`);
-      store.upsertProfile(profileWithEdits(current, edits, store.getLaunch(id) ? null : timezone));
+      if (store.getLaunch(id)) exit = null;
+      const next = profileWithEdits(current, edits, exit?.timezone ?? null);
+      if (exit) next.locale = localeAfterProxyExit(current, exit);
+      store.upsertProfile(next);
       return ok({});
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);

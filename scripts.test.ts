@@ -3,8 +3,12 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AgentControlSession } from "./agent-control.ts";
+import { LOG_READ_BYTES } from "./script-secrets.ts";
 import { ScriptLibrary, ScriptSupervisor, resolveScriptRunner, verifyScriptRuntime, type ScriptExecution } from "./scripts.ts";
 import { handleUiRequest } from "./ui.ts";
+import { serveAutomationApi } from "./web.ts";
+import { Scheduler } from "./scheduler.ts";
 import { CloudClient } from "./cloud-client.ts";
 import { LifecycleAdmissionController } from "./lifecycle-admission.ts";
 import { PYTHON_RUNTIME_FAILED, PythonRuntime } from "./python-runtime.ts";
@@ -14,9 +18,10 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function root() { const dir = mkdtempSync(join(tmpdir(), "aliasmode-scripts-")); roots.push(dir); return dir; }
 const input = { name: "Visit", description: "Example", language: "javascript" as const, source: "export default async () => {};" };
 
-function harness(execute: ScriptExecution = async () => {}, options: { active?: string[]; profileIds?: string[]; admission?: LifecycleAdmissionController; close?: (id: string) => Promise<void>; cloud?: any; firefoxOwner?: any; realExecute?: boolean; python?: PythonRuntime } = {}) {
+function harness(execute: ScriptExecution = async () => {}, options: { active?: string[]; profileIds?: string[]; admission?: LifecycleAdmissionController; close?: (id: string) => Promise<void>; cloud?: any; firefoxOwner?: any; realExecute?: boolean; python?: PythonRuntime; openWarning?: string } = {}) {
   const directory = root();
   const events: string[] = [];
+  const startOptions: unknown[] = [];
   const launch = (id: string) => options.firefoxOwner
     ? { ws: `firefox://127.0.0.1:9000/${options.firefoxOwner.generation}`, debugPort: 9000, engine: "firefox", firefoxOwner: options.firefoxOwner }
     : { ws: `ws://test/${id}`, debugPort: 9000 };
@@ -28,13 +33,13 @@ function harness(execute: ScriptExecution = async () => {}, options: { active?: 
     store: { getProfile: (id: string) => profiles.find((p) => p.id === id), getLaunch: (id: string) => launches.get(id), listAgentTemporary: () => [] } as any,
     launcher: {
       certifiedActive: async (id: string) => launches.has(id),
-      start: async (id: string) => { events.push(`open:${id}`); const value = launch(id); launches.set(id, value); return { ws: value.ws, port: 9000 }; },
+      start: async (id: string, _urls?: string[], opened?: unknown) => { events.push(`open:${id}`); startOptions.push(opened); const value = launch(id); launches.set(id, value); return { ws: value.ws, port: 9000, ...(options.openWarning ? { warning: options.openWarning } : {}) }; },
       stop: async (id: string) => { await options.close?.(id); events.push(`close:${id}`); launches.delete(id); return true; },
     } as any,
     admission: options.admission ?? { run: async (_: unknown, work: () => Promise<unknown>) => work() } as any,
     cloudConnection: options.cloud,
   });
-  return { library, supervisor, events, directory, launches };
+  return { library, supervisor, events, directory, launches, startOptions };
 }
 
 const sourceRuntime = {
@@ -468,6 +473,51 @@ test("a browser reopened outside the run is not closed by script cleanup", async
   expect(h.supervisor.status()?.profiles[0]?.warning).toContain("left open");
 });
 
+test("an open warning is kept on the run, in its log, and in the schedule history", async () => {
+  const warning = "This profile shows your computer's timezone because the proxy location lookup failed. Set a timezone in the profile settings.";
+  const h = harness(async () => {}, { openWarning: warning });
+  const script = await h.library.save(input);
+  let now = Date.now();
+  const scheduler = new Scheduler({ root: h.directory, runner: h.supervisor, scope: () => h.library.scope(), now: () => now });
+  scheduler.save({ scriptId: script.id, profileIds: ["a"], inputs: {}, headless: true, everyHours: 1 });
+  now += 3_600_000;
+  await scheduler.tick();
+  const run = h.supervisor.status()!;
+  expect(run.profiles[0]).toMatchObject({ status: "succeeded", warning });
+  expect(h.supervisor.log(run.id, 0).text).toContain(`--- a ---\nWarning: ${warning}\n`);
+  expect(scheduler.list().history[0]!.profiles).toEqual([{ id: "a", name: "a", status: "succeeded", warning }]);
+});
+
+test("New identity is refused while a script run has the profile queued or running", async () => {
+  const release = Promise.withResolvers<void>();
+  const h = harness(async () => { await release.promise; });
+  const script = await h.library.save(input);
+  h.supervisor.start({ scriptId: script.id, profileIds: ["a", "b"], inputs: {}, useCredentials: false, concurrency: 1 });
+  await until(() => h.supervisor.status()?.profiles[0]?.status === "running");
+  expect(["a", "b", "c"].map((id) => h.supervisor.usesProfile(id))).toEqual([true, true, false]);
+  const refusal = "A script is using this profile; stop it first";
+  const store = { getProfile: () => null, getLaunch: () => null } as any;
+  const scripts = { library: h.library, runner: h.supervisor };
+
+  const ui = await handleUiRequest(new Request("http://x/ui/api/profiles/b/new-identity", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), {} as any, store, null, { scripts: scripts as any });
+  expect(ui!.status).toBe(409);
+  expect((await ui!.json()).error).toBe(refusal);
+  const session = new AgentControlSession({ store, admission: { run: async (_: unknown, work: () => Promise<unknown>) => work() }, scripts } as any);
+  expect(await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method: "profiles.newIdentity", params: { profileId: "a" } })))
+    .toMatchObject({ ok: false, error: { code: "conflict", message: refusal } });
+  const server = serveAutomationApi({ port: 0, launcher: {} as any, store, scriptBusy: (id) => h.supervisor.usesProfile(id), log: () => {} });
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/v2/browser-profile/new-identity`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ profile_id: "a" }),
+    });
+    expect(await response.json()).toMatchObject({ code: -1, msg: refusal });
+  } finally { await server.stop(true); }
+
+  release.resolve();
+  await h.supervisor.settled();
+  expect(h.supervisor.usesProfile("a")).toBe(false);
+});
+
 test("saved login fields require opt-in and never enter status or cached scripts", async () => {
   const calls: any[] = [];
   const h = harness(async ({ input: data }) => { calls.push(data); });
@@ -548,7 +598,7 @@ test("all script API operations require the desktop nonce and trusted origin", a
   const h = harness();
   const nonce = "a".repeat(64);
   const options = { scripts: { library: h.library, runner: h.supervisor, nonce } };
-  for (const [method, path] of [["GET", ""], ["POST", ""], ["GET", "/run"], ["POST", "/run"], ["POST", "/stop"], ["GET", "/log"], ["GET", "/id"], ["PATCH", "/id"], ["DELETE", "/id"], ["GET", "/library"], ["GET", "/library/id"], ["POST", "/library/id/import"], ["PUT", "/id/publication"], ["DELETE", "/id/publication"], ["GET", "/python-runtime"], ["POST", "/python-runtime"]]) {
+  for (const [method, path] of [["GET", ""], ["POST", ""], ["GET", "/run"], ["POST", "/run"], ["POST", "/stop"], ["GET", "/log"], ["GET", "/id"], ["PATCH", "/id"], ["DELETE", "/id"], ["GET", "/library"], ["GET", "/library/id"], ["POST", "/library/id/import"], ["PUT", "/id/publication"], ["DELETE", "/id/publication"], ["GET", "/python-runtime"], ["POST", "/python-runtime"], ["GET", "/schedules"], ["POST", "/schedules"], ["PUT", "/schedules/id"], ["DELETE", "/schedules/id"], ["PUT", "/on-open/p1"], ["DELETE", "/on-open/p1"]]) {
     const response = await handleUiRequest(new Request(`http://127.0.0.1/ui/api/scripts${path}`, { method }), {} as any, {} as any, null, options);
     expect(response?.status).toBe(401);
   }
@@ -742,4 +792,230 @@ test("account transitions pause new script runs until the transition finishes", 
   h.supervisor.start(request);
   await h.supervisor.settled();
   expect(h.supervisor.status()?.profiles[0]?.status).toBe("succeeded");
+});
+
+test("agent control lists, runs, follows and stops library scripts", async () => {
+  const credentials: unknown[] = [];
+  const h = harness(async ({ input: data }) => { credentials.push(data.credentials); });
+  const script = await h.library.save(input);
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor } } as any);
+  const call = async (method: string, params: Record<string, unknown> = {}) => {
+    const response = await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method, params }));
+    return response.ok ? response.result as any : response.error!;
+  };
+  expect(await call("scripts.list")).toEqual({ scripts: [{ id: script.id, name: "Visit", language: "javascript", description: "Example" }] });
+  const started = await call("scripts.run", { scriptId: script.id, profileIds: ["a"], headless: true });
+  expect(started.run.status).toBe("running");
+  await h.supervisor.settled();
+  expect(h.startOptions).toEqual([{ headless: true }]);
+  expect((await call("scripts.status")).run.profiles.map((p: any) => p.status)).toEqual(["succeeded"]);
+  expect(await call("scripts.log", { runId: started.run.id })).toMatchObject({ nextOffset: expect.any(Number) });
+  await call("scripts.run", { scriptId: script.id, profileIds: ["a"], headless: false });
+  await h.supervisor.settled();
+  expect(h.startOptions.at(-1)).toEqual({ headless: false });
+  await call("scripts.run", { scriptId: script.id, profileIds: ["a"], useCredentials: true });
+  await h.supervisor.settled();
+  expect(credentials).toEqual([null, null, expect.objectContaining({ username: "user-a", password: "test-password-a" })]);
+  expect((await call("scripts.stop")).run.status).toBe("finished");
+});
+
+test("agent control reports a busy runner and missing script support", async () => {
+  const release = Promise.withResolvers<void>();
+  const h = harness(async () => { await release.promise; });
+  const script = await h.library.save(input);
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor } } as any);
+  const run = () => session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method: "scripts.run", params: { scriptId: script.id, profileIds: ["a"] } }));
+  expect((await run()).ok).toBe(true);
+  expect(await run()).toMatchObject({ ok: false, error: { message: "A script is already running" } });
+  release.resolve();
+  await h.supervisor.settled();
+  const bare = await new AgentControlSession({} as any).enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method: "scripts.list" }));
+  expect(bare).toMatchObject({ ok: false, error: { code: "scripts_unavailable" } });
+});
+
+test("agent control reads, creates and updates library scripts", async () => {
+  const h = harness();
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor } } as any);
+  const call = async (method: string, params: Record<string, unknown> = {}) => {
+    const response = await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method, params }));
+    return response.ok ? response.result as any : response.error!;
+  };
+  const created = (await call("scripts.save", input)).script;
+  expect(created).toMatchObject({ name: "Visit", revision: 1 });
+  expect(created.source).toBeUndefined();
+  // An update keeps the fields it leaves out.
+  const updated = (await call("scripts.save", { scriptId: created.id, source: "export default async () => { /* v2 */ };" })).script;
+  expect(updated).toMatchObject({ id: created.id, name: "Visit", description: "Example", revision: 2 });
+  expect((await call("scripts.get", { scriptId: created.id })).script.source).toContain("v2");
+  expect(await call("scripts.save", { scriptId: created.id, source: "x", expectedRevision: 1 })).toMatchObject({ message: expect.stringContaining("changed") });
+  expect(await call("scripts.get", { scriptId: "missing" })).toMatchObject({ message: "Script not found" });
+});
+
+test("AI clients get script logs and errors with saved login values masked; the dashboard log is not", async () => {
+  const h = harness(async ({ logFd }) => {
+    writeFileSync(logFd, "signed in as user-a with test-password-a, then user-b\n");
+    throw new Error("login failed for user-a");
+  }, { profileIds: ["a", "b"] });
+  const script = await h.library.save(input);
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor } } as any);
+  const call = async (method: string, params: Record<string, unknown> = {}) =>
+    (await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method, params }))).result as any;
+  const started = await call("scripts.run", { scriptId: script.id, profileIds: ["a"], useCredentials: true });
+  await h.supervisor.settled();
+  const log = await call("scripts.log", { runId: started.run.id });
+  expect(log.text).toContain("signed in as *** with ***, then user-b");
+  expect(log.text).not.toContain("test-password");
+  expect((await call("scripts.status")).run.profiles[0].error).toBe("login failed for ***");
+  expect((await call("scripts.stop")).run.profiles[0].error).toBe("login failed for ***");
+  expect(h.supervisor.log(started.run.id, 0).text).toContain("test-password-a");
+  expect(h.supervisor.status()!.profiles[0]!.error).toBe("login failed for user-a");
+});
+
+test("schedule history keeps saved login values masked, and AI clients get older entries masked too", async () => {
+  const h = harness(async () => { throw new Error("login failed for user-b with test-password-b"); });
+  const script = await h.library.save(input);
+  const due = (runner: any) => {
+    const scheduler = new Scheduler({ root: h.directory, runner, scope: () => h.library.scope() });
+    scheduler.save({ scriptId: script.id, profileIds: ["b"], inputs: {}, useCredentials: true, everyHours: 1 });
+    const job = scheduler.list().jobs.at(-1)!;
+    return new Scheduler({ root: h.directory, runner, scope: () => h.library.scope(), now: () => job.nextRun + 1 });
+  };
+  const scheduler = due(h.supervisor);
+  await scheduler.tick();
+  expect(scheduler.list().history[0]!.profiles[0]!.error).toBe("login failed for *** with ***");
+  // A runner without saved values (an entry from an older version) is masked when read, from the stored profile.
+  const older = due({ start: (request: any) => h.supervisor.start(request), settled: () => h.supervisor.settled(), status: () => h.supervisor.status(), shutdown: async () => {} });
+  await older.tick();
+  expect(older.list().history[0]!.profiles[0]!.error).toContain("test-password-b");
+  const session = new AgentControlSession({ store: { getProfile: (id: string) => ({ id, username: `user-${id}`, password: `test-password-${id}` }) }, scripts: { library: h.library, runner: h.supervisor, scheduler: older } } as any);
+  const listed = (await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method: "schedules.list" }))).result as any;
+  expect(listed.history.map((entry: any) => entry.profiles[0].error)).toEqual(Array(2).fill("login failed for *** with ***"));
+});
+
+test("a log offset inside a saved login value reads from the value's start", async () => {
+  const h = harness(async ({ logFd }) => { writeFileSync(logFd, "password: test-password-a\n"); });
+  const script = await h.library.save(input);
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor } } as any);
+  const call = async (method: string, params: Record<string, unknown> = {}) =>
+    (await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method, params }))).result as any;
+  const run = (await call("scripts.run", { scriptId: script.id, profileIds: ["a"], useCredentials: true })).run;
+  await h.supervisor.settled();
+  const full = h.supervisor.log(run.id, 0).text;
+  const at = Buffer.byteLength(full.slice(0, full.indexOf("test-password-a")));
+  for (const offset of [at + 1, at + 7, at + 14]) {
+    expect(await call("scripts.log", { runId: run.id, offset })).toEqual({ text: "***\n", nextOffset: Buffer.byteLength(full) });
+  }
+});
+
+test("a saved login value split by the read limit of a finished log is held back until it is whole", async () => {
+  const head = "x".repeat(LOG_READ_BYTES - 5);
+  const h = harness(async ({ logFd }) => { writeFileSync(logFd, `${head}test-password-a end\n`); });
+  const script = await h.library.save(input);
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor } } as any);
+  const call = async (method: string, params: Record<string, unknown> = {}) =>
+    (await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method, params }))).result as any;
+  const run = (await call("scripts.run", { scriptId: script.id, profileIds: ["a"], useCredentials: true })).run;
+  await h.supervisor.settled();
+  const first = await call("scripts.log", { runId: run.id });
+  expect(first.text).not.toContain("test-");
+  const second = await call("scripts.log", { runId: run.id, offset: first.nextOffset });
+  expect(first.text + second.text).toEndWith(`${"x".repeat(10)}*** end\n`);
+  expect(second.text).not.toContain("password");
+});
+
+test("a saved login value cut at the end of a live log is held back until it is whole", async () => {
+  const release = Promise.withResolvers<void>();
+  let fd = 0;
+  const h = harness(async ({ logFd }) => {
+    fd = logFd;
+    writeFileSync(logFd, "password: test-pass");
+    await release.promise;
+  });
+  const script = await h.library.save(input);
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor } } as any);
+  const call = async (method: string, params: Record<string, unknown> = {}) =>
+    (await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method, params }))).result as any;
+  const run = (await call("scripts.run", { scriptId: script.id, profileIds: ["a"] })).run;
+  while (!fd) await Bun.sleep(5);
+  const first = await call("scripts.log", { runId: run.id });
+  expect(first.text).toEndWith("password: ");
+  writeFileSync(fd, "word-a done\n");
+  release.resolve();
+  await h.supervisor.settled();
+  expect((await call("scripts.log", { runId: run.id, offset: first.nextOffset })).text).toBe("*** done\n");
+});
+
+test("an agent edit of a scheduled script saves in place", async () => {
+  const h = harness();
+  const scheduler = new Scheduler({ root: h.directory, runner: h.supervisor, scope: () => h.library.scope() });
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor, scheduler } } as any);
+  const scheduled = await h.library.save(input);
+  scheduler.save({ scriptId: scheduled.id, profileIds: ["a"], inputs: {}, useCredentials: true, everyHours: 6 });
+  const result = (await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method: "scripts.save", params: { scriptId: scheduled.id, source: "export default async () => { /* agent */ };" } }))).result as any;
+  expect(result).toEqual({ script: expect.objectContaining({ id: scheduled.id, name: "Visit", revision: 2 }) });
+  expect((await h.library.get(scheduled.id)).source).toContain("agent");
+});
+
+test("agent control creates, updates, lists and deletes schedules and run-on-open scripts", async () => {
+  const h = harness();
+  const scheduler = new Scheduler({ root: h.directory, runner: h.supervisor, scope: () => h.library.scope() });
+  const session = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor, scheduler } } as any);
+  const call = async (method: string, params: Record<string, unknown> = {}) => {
+    const response = await session.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method, params }));
+    return response.ok ? response.result as any : response.error!;
+  };
+  const script = await h.library.save(input);
+  const created = (await call("schedules.save", { scriptId: script.id, profileIds: ["a"], everyHours: 6, useCredentials: true, headless: true })).job;
+  expect(created).toMatchObject({ scriptId: script.id, profileIds: ["a"], inputs: {}, everyHours: 6, useCredentials: true, headless: true, enabled: true });
+  // An update keeps omitted fields, and a new cadence replaces the old one.
+  const updated = (await call("schedules.save", { scheduleId: created.id, dailyAt: "09:30", enabled: false })).job;
+  expect(updated).toMatchObject({ id: created.id, scriptId: script.id, profileIds: ["a"], dailyAt: "09:30", useCredentials: true, headless: true, enabled: false });
+  expect(updated.everyHours).toBeUndefined();
+  expect(await call("schedules.save", { scheduleId: "missing", everyHours: 1 })).toMatchObject({ code: "schedule_not_found" });
+  expect(await call("schedules.save", { scriptId: "missing", profileIds: ["a"], everyHours: 1 })).toMatchObject({ message: "Script not found" });
+  expect(await call("schedules.save", { scriptId: script.id, profileIds: ["a"], everyHours: 1, dailyAt: "09:00" })).toMatchObject({ message: expect.stringContaining("either") });
+  expect(await call("scripts.onOpen", { profileId: "b", scriptId: script.id })).toEqual({ profileId: "b", scriptId: script.id });
+  expect(await call("scripts.onOpen", { profileId: "c", scriptId: "missing" })).toMatchObject({ message: "Script not found" });
+  expect(await call("schedules.list")).toMatchObject({ jobs: [{ id: created.id }], onOpen: { b: script.id } });
+  expect(await call("scripts.onOpen", { profileId: "b" })).toEqual({ profileId: "b", scriptId: null });
+  expect(await call("schedules.delete", { scheduleId: created.id })).toEqual({ scheduleId: created.id, deleted: true });
+  expect(await call("schedules.list")).toMatchObject({ jobs: [], onOpen: {} });
+  const bare = new AgentControlSession({ scripts: { library: h.library, runner: h.supervisor } } as any);
+  expect(await bare.enqueue(JSON.stringify({ protocol: "aliasmode-agent-v1", id: 1, method: "schedules.list" }))).toMatchObject({ ok: false, error: { code: "schedules_unavailable" } });
+});
+
+test("schedule and run-on-open routes save, list, and delete under the nonce", async () => {
+  const h = harness();
+  const nonce = "e".repeat(64);
+  const scheduler = new Scheduler({ root: h.directory, runner: h.supervisor, scope: () => h.library.scope() });
+  const options = { scripts: { library: h.library, runner: h.supervisor, scheduler, nonce } };
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = (await handleUiRequest(new Request(`http://127.0.0.1/ui/api/scripts${path}`, {
+      method, headers: { authorization: `Bearer ${nonce}`, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+    }), {} as any, {} as any, null, options))!;
+    return { status: response.status, body: await response.json() as any };
+  };
+  const job = { scriptId: "s1", profileIds: ["a"], inputs: {}, everyHours: 6 };
+  const created = await call("POST", "/schedules", job);
+  expect(created.status).toBe(200);
+  const id = created.body.job.id;
+  expect((await call("PUT", `/schedules/${id}`, { ...job, enabled: false })).body.job.enabled).toBe(false);
+  expect((await call("POST", "/schedules", { ...job, everyHours: 0 })).status).toBe(400);
+  expect((await call("PUT", "/schedules/missing", job)).status).toBe(404);
+  expect((await call("PUT", "/on-open/p1", { scriptId: "s1" })).status).toBe(200);
+  expect((await call("GET", "/schedules")).body).toMatchObject({ jobs: [{ id, enabled: false }], history: [], onOpen: { p1: "s1" } });
+  expect((await call("DELETE", "/on-open/p1")).status).toBe(200);
+  expect((await call("DELETE", `/schedules/${id}`)).status).toBe(200);
+  expect((await call("GET", "/schedules")).body).toMatchObject({ jobs: [], onOpen: {} });
+});
+
+test("opening a profile from the dashboard queues its run-on-open script", async () => {
+  const queued: string[] = [];
+  const scheduler = { enqueueOpen: (id: string) => { queued.push(id); } } as unknown as Scheduler;
+  const launcher = { start: async () => ({ ws: "ws://test/p1", port: 9000 }) } as any;
+  const store = { getProfile: (id: string) => ({ id, name: id }) } as any;
+  const options = { scripts: { scheduler } as any };
+  const response = await handleUiRequest(new Request("http://127.0.0.1/ui/api/profiles/p1/open", { method: "POST" }), launcher, store, null, options);
+  expect(response?.status).toBe(200);
+  expect(queued).toEqual(["p1"]);
 });

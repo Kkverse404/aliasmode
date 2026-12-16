@@ -99,6 +99,7 @@ function setup(options: {
   const captureSeeds: any[] = [];
   const startOptionsSeen: any[] = [];
   let cloudSessionSignature: string | null = null;
+  let newIdentityMarker: string | null = null;
   const store = new ProfileStore(":memory:");
   const queuePath = join(mkdtempSync(join(tmpdir(), "aliasmode-cloud-browser-")), "pending.sqlite");
   const queue = new PendingSyncQueue(queuePath, new Uint8Array(32).fill(5));
@@ -217,6 +218,19 @@ function setup(options: {
     },
     recordCloudSession(_profileId: string, signature: string | null) {
       cloudSessionSignature = signature;
+    },
+    // The marker sits in the profile's data folder, so a reset deletes it.
+    async resetUserData() {
+      events.push("reset");
+      newIdentityMarker = null;
+      cloudSessionSignature = null;
+    },
+    newIdentityApplied(_profileId: string, token: string) {
+      return newIdentityMarker === token;
+    },
+    recordNewIdentity(_profileId: string, token: string) {
+      events.push("new-identity-marker");
+      newIdentityMarker = token;
     },
     failedStartGeneration(error: unknown) {
       return error === retainedStartFailure
@@ -339,6 +353,7 @@ function setup(options: {
     queue,
     closeCalls: () => closeCalls,
     abandonCalls: () => abandonCalls,
+    newIdentityMarker: () => newIdentityMarker,
     getProfileCalls: () => getProfileCalls,
     startCalls: () => startCalls,
     startedProxy: () => startedProxy,
@@ -5084,4 +5099,191 @@ test("a Cloud capture keeps the checkpoint storage of an origin the worker could
   ]);
   state.queue.close();
   state.store.close();
+});
+
+test("a saved session Cloud refused does not block a new identity here, an upload still under way does, and discarding drops only the refused one", async () => {
+  const state = setup({ closeConflict: true });
+  const parked = await parkRejectedSession(state);
+  expect(state.coordinator.newIdentityBlocked("profile1")).toBeUndefined();
+  const uploading = state.queue.enqueue({ accountId: "account1", profileId: "profile1", registrationId: "r2", expectedVersion: 4, payload: payload(), readyToSubmit: true });
+  expect(state.coordinator.newIdentityBlocked("profile1")).toContain("still saving");
+  state.coordinator.discardSessions("profile1");
+  expect(state.queue.get(parked.id, "account1")).toBeNull();
+  expect(state.queue.get(uploading, "account1")).not.toBeNull();
+  state.queue.close();
+  state.store.close();
+});
+
+test("an open profile's own checkpoint does not block a new identity before its close", async () => {
+  const state = setup();
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(state.queue.list("account1").some((pending) => !pending.readyToSubmit)).toBe(true);
+  expect(state.coordinator.newIdentityBlocked("profile1")).toBeUndefined();
+  await state.coordinator.close("profile1");
+  expect(state.coordinator.newIdentityBlocked("profile1")).toBeUndefined();
+  state.queue.close();
+  state.store.close();
+});
+
+test("a saved session from before a new identity cannot be restored onto the new fingerprint", async () => {
+  const state = setup({ closeConflict: true });
+  const parked = await parkRejectedSession(state);
+  cloudMovedOn(state);
+  const options = (state.coordinator as any).options;
+  const open = options.cloud.openProfile;
+  options.cloud.openProfile = async () => {
+    const opened = await open();
+    return { ...opened, payload: { ...opened.payload, profile: { ...opened.payload.profile, fingerprintSeed: 2 } } };
+  };
+  options.cloud.closeOpen = async () => { throw new Error("must not upload the old session"); };
+  const result = await state.coordinator.restoreParkedSession("profile1");
+  expect(result).toMatchObject({ ok: false, error: expect.stringContaining("new fingerprint") });
+  expect(state.queue.get(parked.id, "account1")?.status).toBe("conflict");
+  expect(state.events.at(-1)).toBe("abandon");
+  state.queue.close();
+  state.store.close();
+});
+
+const NEW_IDENTITY_TOKEN = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+function newIdentitySession(): PortableProfileV1["session"] {
+  return { cookies: [], newIdentity: NEW_IDENTITY_TOKEN };
+}
+
+/** Checkpoint and close uploads of the state's open, as Cloud receives them. */
+function recordUploads(state: ReturnType<typeof setup>) {
+  const uploads: PortableProfileV1[] = [];
+  const cloud = (state.coordinator as any).options.cloud;
+  cloud.checkpointOpen = async (_registrationId: string, request: { expectedVersion: number; payload: PortableProfileV1 }) => {
+    uploads.push(structuredClone(request.payload));
+    return { ok: true, status: "saved", version: request.expectedVersion + 1 };
+  };
+  cloud.closeOpen = async (_registrationId: string, request: { expectedVersion: number; payload: PortableProfileV1 }) => {
+    uploads.push(structuredClone(request.payload));
+    return { ok: true, status: "accepted", version: request.expectedVersion + 1 };
+  };
+  return uploads;
+}
+
+/** Another device opens the copy that Cloud holds now. */
+function deviceOpening(cloudCopy: PortableProfileV1, marker?: string) {
+  const state = setup({ session: cloudCopy.session });
+  if (marker) (state.coordinator as any).options.launcher.recordNewIdentity("profile1", marker);
+  state.events.length = 0;
+  return state;
+}
+
+test("New identity reaches every device: A keeps the token through its reopen, then B and C wipe once each", async () => {
+  // A ran New identity: its marker holds T, and it reopens the empty session that carries T.
+  const a = deviceOpening({ ...payload(), session: newIdentitySession() }, NEW_IDENTITY_TOKEN);
+  const aUploads = recordUploads(a);
+  expect((await a.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(a.events).not.toContain("reset");
+  changeSession(a, "new-login");
+  await a.coordinator.heartbeatOnce("profile1");
+  expect(await a.coordinator.close("profile1")).toMatchObject({ closed: true });
+  // The checkpoint and the close keep exactly T, beside the new session.
+  expect(aUploads.length).toBeGreaterThanOrEqual(2);
+  for (const uploaded of aUploads) expect(uploaded.session.newIdentity).toBe(NEW_IDENTITY_TOKEN);
+  const cloudCopy = aUploads.at(-1)!;
+  expect(cloudCopy.session.cookies[0]!.value).toBe("new-login");
+
+  // B never applied T: it wipes once on open, before its browser starts, and writes the marker.
+  const b = deviceOpening(cloudCopy);
+  const bUploads = recordUploads(b);
+  expect((await b.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(b.events.filter((event) => event === "reset")).toHaveLength(1);
+  expect(b.events.indexOf("reset")).toBeLessThan(b.events.indexOf("new-identity-marker"));
+  expect(b.events.indexOf("new-identity-marker")).toBeLessThan(b.events.indexOf("start"));
+  expect(b.newIdentityMarker()).toBe(NEW_IDENTITY_TOKEN);
+  expect(await b.coordinator.close("profile1")).toMatchObject({ closed: true });
+  // B's open downloaded T, so its own close keeps it for the devices still to come.
+  expect(bUploads.at(-1)!.session.newIdentity).toBe(NEW_IDENTITY_TOKEN);
+  // With the marker, B never wipes again.
+  b.events.length = 0;
+  expect((await b.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(b.events).not.toContain("reset");
+
+  // C still holds old data of the profile, and the marker of an earlier New identity: it wipes once.
+  const c = deviceOpening(bUploads.at(-1)!, "0f8fad5b-d9cb-469f-a165-70867728950e");
+  c.store.upsertProfile(decodePortableProfile(payload()).profile);
+  expect((await c.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(c.events.filter((event) => event === "reset")).toHaveLength(1);
+  expect(c.newIdentityMarker()).toBe(NEW_IDENTITY_TOKEN);
+  expect(await c.coordinator.close("profile1")).toMatchObject({ closed: true });
+  c.events.length = 0;
+  expect((await c.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(c.events).not.toContain("reset");
+});
+
+test("a later New identity's token replaces the earlier one, so a device with the old marker wipes once more", async () => {
+  const t2 = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const b = deviceOpening({ ...payload(), session: { cookies: [], newIdentity: t2 } }, NEW_IDENTITY_TOKEN);
+  const uploads = recordUploads(b);
+  expect((await b.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(b.events.filter((event) => event === "reset")).toHaveLength(1);
+  expect(b.newIdentityMarker()).toBe(t2);
+  expect(await b.coordinator.close("profile1")).toMatchObject({ closed: true });
+  expect(uploads.at(-1)!.session.newIdentity).toBe(t2);
+});
+
+test("an unreadable New identity marker fails the open and deletes nothing", async () => {
+  const state = deviceOpening({ ...payload(), session: newIdentitySession() });
+  (state.coordinator as any).options.launcher.newIdentityApplied = () => {
+    throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+  };
+  const opened = await state.coordinator.open("profile1", ["--window-size=1200,800"]);
+  expect(opened.ok).toBe(false);
+  expect(state.events).not.toContain("reset");
+  expect(state.events).not.toContain("start");
+  expect(state.logs.some((line) => line.includes("Cloud open failed at new_identity"))).toBe(true);
+});
+
+test("a parked session never carries the token, even one captured during an open that downloaded it", async () => {
+  const state = setup({ closeConflict: true, session: newIdentitySession() });
+  const parked = await parkRejectedSession(state);
+  expect(state.queue.get(parked.id, "account1")!.payload.session.newIdentity).toBe(NEW_IDENTITY_TOKEN);
+  const saved = cloudMovedOn(state);
+  expect(await state.coordinator.restoreParkedSession("profile1")).toEqual({ ok: true, version: 6 });
+  expect(saved[0]!.session.cookies[0]!.value).toBe("rescued-session");
+  expect("newIdentity" in saved[0]!.session).toBe(false);
+});
+
+test("a New identity from another device discards this device's parked sessions", async () => {
+  const state = setup({ closeConflict: true });
+  await parkRejectedSession(state);
+  expect(state.queue.list("account1")).toHaveLength(1);
+  const options = (state.coordinator as any).options;
+  const current = payload();
+  current.session = newIdentitySession();
+  options.cloud.openProfile = async () => {
+    state.events.push("cloud-open");
+    return { ok: true, registrationId: "registration2", baseVersion: 5, payload: current, activeOpens: [] };
+  };
+
+  const opened = await state.coordinator.open("profile1", ["--window-size=1200,800"]);
+  expect(opened.ok).toBe(true);
+  expect(opened.warning ?? "").not.toContain("Cloud rejected it");
+  expect(state.events).toContain("reset");
+  expect(state.queue.list("account1").filter((pending) => pending.status === "conflict")).toEqual([]);
+});
+
+test("a Cloud session without the token never deletes this device's data, even with no marker", async () => {
+  // Another device's normal close, or an older client's upload, carries no token.
+  const state = setup();
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(await state.coordinator.close("profile1")).toMatchObject({ closed: true });
+  expect((await state.coordinator.open("profile1", ["--window-size=1200,800"])).ok).toBe(true);
+  expect(state.events).not.toContain("reset");
+  expect(state.newIdentityMarker()).toBeNull();
+});
+
+test("the roster's background refresh never applies a New identity", async () => {
+  const state = setup({ session: newIdentitySession() });
+  await rosterReconciled(state.coordinator);
+  await (state.coordinator as any).proxyBackfillTask;
+  expect(state.getProfileCalls()).toBeGreaterThan(0);
+  expect(state.store.getProfile("profile1")).not.toBeNull();
+  expect(state.events).not.toContain("reset");
+  expect(state.newIdentityMarker()).toBeNull();
 });

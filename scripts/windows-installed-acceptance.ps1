@@ -106,7 +106,7 @@ function Install-AcceptanceArtifact(
     throw "candidate browser metadata still names a bundled CloakBrowser"
   }
   if (
-    $metadata.firefox.version -ne "156.0.1-beta.36" -or
+    $metadata.firefox.version -ne "159.0-beta.43" -or
     [string]$metadata.firefox.executable -notmatch '(?i)(?:^|[\\/])aliasmode\.exe$' -or
     [string]$metadata.firefox.sha256 -notmatch '^[a-f0-9]{64}$'
   ) {
@@ -567,6 +567,17 @@ function Read-ValidRuntimeDescriptor([string]$Path, [string]$BundleVersion) {
   return $descriptor
 }
 
+function Wait-ValidRuntimeDescriptor([string]$Path, [string]$BundleVersion, [int]$TimeoutSeconds = 60) {
+  # The MCP host answers at once and starts AliasMode in the background, so the descriptor can appear later.
+  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  while ($true) {
+    try { return Read-ValidRuntimeDescriptor $Path $BundleVersion } catch {
+      if ((Get-Date) -ge $deadline) { throw }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+}
+
 if (-not $IsWindows) { throw "Windows installed acceptance requires Windows" }
 
 $DiagnosticsPath = [IO.Path]::GetFullPath($DiagnosticsPath)
@@ -690,6 +701,8 @@ try {
     @{ version = 1; mode = "local"; localAnalytics = $false } |
       ConvertTo-Json -Compress |
       Set-Content (Join-Path $appDataRoot "config.json")
+    # Closing the window must quit; without this the first close asks to keep running in the tray.
+    @{ version = 1; closeToTray = $false } | ConvertTo-Json -Compress | Set-Content (Join-Path $appDataRoot "tray.json")
     $descriptorPath = Join-Path $appDataRoot "agent-runtime.json"
     $bundleVersion = $installation.Version
     $appPath = $installation.AppPath
@@ -852,7 +865,7 @@ public static class AliasModeWindow {
         }
         $initialToolSchemas = ConvertTo-Json -InputObject @($toolResponse.result.tools) -Compress -Depth 100
 
-        $descriptor = Read-ValidRuntimeDescriptor $descriptorPath $bundleVersion
+        $descriptor = Wait-ValidRuntimeDescriptor $descriptorPath $bundleVersion
         $backgroundProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($descriptor.desktopPid)"
         if (-not $backgroundProcess -or $backgroundProcess.CommandLine -notmatch '(?:^|\s)--background(?:\s|$)') {
           throw "MCP host did not launch AliasMode in background mode"
@@ -1253,30 +1266,39 @@ async def run(*, log, **_):
       $checks.nativeNetworkObservation = $true
 
       Set-AcceptanceStage "runtime-desktop-chromium-beta"
+      # The pinned AliasMode Chromium build, read from its one pin block in aliasmode-chromium.ts.
+      $chromiumSource = Get-Content -LiteralPath (Join-Path $repoRoot "aliasmode-chromium.ts") -Raw
+      $chromiumVersion = [regex]::Match($chromiumSource, 'const OWN_VERSION = "([^"]+)"').Groups[1].Value
+      $chromiumRelease = [regex]::Match($chromiumSource, 'const OWN_RELEASE = "([^"]+)"').Groups[1].Value
+      $chromiumExecutableSha256 = [regex]::Match($chromiumSource, '(?s)windows: \{.*?executableSha256: "([0-9a-f]{64})"').Groups[1].Value
+      if (-not $chromiumVersion -or -not $chromiumRelease -or -not $chromiumExecutableSha256) {
+        throw "could not read the AliasMode Chromium pin from aliasmode-chromium.ts"
+      }
+      $chromiumMajor = $chromiumVersion.Split(".")[0]
       $betaProfile = (& $helper profiles create --name ci-chromium-beta --temporary --chromium-runtime aliasmode | ConvertFrom-Json)
       if ($LASTEXITCODE -ne 0 -or -not $betaProfile.ok -or -not $betaProfile.result.id) {
-        throw "installed JSON CLI could not create a temporary Chromium 155 beta profile: $($betaProfile.error)"
+        throw "installed JSON CLI could not create a temporary Chromium $chromiumMajor profile: $($betaProfile.error)"
       }
       $betaProfileId = $betaProfile.result.id
       $betaOpened = (& $helper browser open --profile $betaProfileId --headless | ConvertFrom-Json)
       if ($LASTEXITCODE -ne 0 -or -not $betaOpened.ok -or -not $betaOpened.result.port -or $betaOpened.result.alreadyOpen) {
-        throw "installed JSON CLI could not download and open Chromium 155 beta: $($betaOpened.error)"
+        throw "installed JSON CLI could not download and open Chromium ${chromiumMajor}: $($betaOpened.error)"
       }
       $betaVersion = Invoke-RestMethod "http://127.0.0.1:$($betaOpened.result.port)/json/version" -TimeoutSec 10
-      if ($betaVersion.'User-Agent' -notmatch 'Chrome/155\.') {
-        throw "Chromium 155 beta reported an unexpected browser version: $($betaVersion.'User-Agent')"
+      if ($betaVersion.'User-Agent' -notmatch "Chrome/$chromiumMajor\.") {
+        throw "Chromium $chromiumMajor reported an unexpected browser version: $($betaVersion.'User-Agent')"
       }
-      $betaRuntime = Join-Path $appDataRoot "runtimes\chromium-155.0.8059.85-aliasmode.5"
-      if (-not (Test-Path -LiteralPath (Join-Path $betaRuntime "155.0.8059.85.manifest") -PathType Leaf)) {
-        throw "Chromium 155 beta runtime is missing its version manifest"
+      $betaRuntime = Join-Path $appDataRoot "runtimes\chromium-$chromiumVersion-$chromiumRelease"
+      if (-not (Test-Path -LiteralPath (Join-Path $betaRuntime "$chromiumVersion.manifest") -PathType Leaf)) {
+        throw "Chromium $chromiumMajor runtime is missing its version manifest"
       }
       $betaHash = (Get-FileHash -LiteralPath (Join-Path $betaRuntime "chrome.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
-      if ($betaHash -ne "0ef4de1bef7c12534031318e07ac89fa7942916a3abc89057985aafefbca619f") {
-        throw "Chromium 155 beta chrome.exe does not match its pin"
+      if ($betaHash -ne $chromiumExecutableSha256) {
+        throw "Chromium $chromiumMajor chrome.exe does not match its pin"
       }
       $betaClosed = (& $helper browser close --profile $betaProfileId | ConvertFrom-Json)
       if ($LASTEXITCODE -ne 0 -or -not $betaClosed.ok -or -not $betaClosed.result.closed -or -not $betaClosed.result.deleted) {
-        throw "installed JSON CLI did not close and delete its temporary Chromium 155 beta profile: $($betaClosed.error)"
+        throw "installed JSON CLI did not close and delete its temporary Chromium $chromiumMajor profile: $($betaClosed.error)"
       }
       $checks.chromiumBetaLifecycle = $true
 
@@ -1665,6 +1687,7 @@ public static class AliasModeAcceptanceCredentials {
         throw "installed Cloud acceptance state root was not clean"
       }
       New-Item -ItemType Directory -Force $isolatedState | Out-Null
+      @{ version = 1; closeToTray = $false } | ConvertTo-Json -Compress | Set-Content (Join-Path $isolatedState "tray.json")
       $config = @{
         version = 1
         mode = "cloud"
@@ -1841,11 +1864,19 @@ try {
   }
   if (!page) throw new Error("installed AliasMode dashboard target was not found");
   await page.waitForFunction(() => typeof window.__TAURI_INTERNALS__?.invoke === "function", undefined, { timeout: 30_000 });
-  const waitForText = (values) => page.waitForFunction(
-    (expectedText) => expectedText.every((value) => document.body?.innerText.includes(value)),
-    values,
-    { timeout: 30_000 },
-  );
+  const waitForText = async (values) => {
+    try {
+      await page.waitForFunction(
+        (expectedText) => expectedText.every((value) => document.body?.innerText.includes(value)),
+        values,
+        { timeout: 30_000 },
+      );
+    } catch (error) {
+      // Name the missing text and show what the page shows instead, so a failed run explains itself.
+      const seen = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "");
+      throw new Error(`waiting for ${JSON.stringify(values)}: ${error.message}\nvisible text: ${seen.slice(0, 1500)}`);
+    }
+  };
   const releaseRestore = async (count = 1) => {
     for (let index = 0; index < count; index++) {
       const deadline = Date.now() + 30_000;
@@ -1882,13 +1913,21 @@ try {
       throw new Error("installed Credential Manager persistence did not match the expected structure");
     }
   };
+  const dismissCommunityPrompt = async () => {
+    // The Telegram invitation opens 1.5 s after the dashboard is ready and covers the page.
+    const later = page.locator(".tg-backdrop .tg-later");
+    try { await later.waitFor({ state: "visible", timeout: 5_000 }); } catch { return; }
+    await later.click();
+    await later.waitFor({ state: "hidden", timeout: 5_000 });
+  };
   const openMemberSettings = async () => {
+    await dismissCommunityPrompt();
     await page.getByRole("button", { name: "Open Account and Settings" }).click();
     await waitForText(["Fixture workspace"]);
     await page.getByRole("tab", { name: "Team", exact: true }).click();
-    const roleRow = page.locator(".settings-row").filter({ has: page.getByText("Role", { exact: true }) });
-    await roleRow.waitFor({ state: "visible", timeout: 30_000 });
-    if ((await roleRow.locator(":scope > strong").innerText()).trim() !== "member") {
+    const role = page.locator(".team-role");
+    await role.waitFor({ state: "visible", timeout: 30_000 });
+    if ((await role.innerText()).trim() !== "Your role: member") {
       throw new Error("restored Cloud workspace role was not member");
     }
   };
@@ -1986,9 +2025,13 @@ try {
             throw "installed desktop $Action probe timed out"
           }
           [void]$probeOutput.GetAwaiter().GetResult()
-          [void]$probeError.GetAwaiter().GetResult()
+          $probeErrorText = [string]$probeError.GetAwaiter().GetResult()
           if ($probe.ExitCode -ne 0) {
-            throw "installed desktop $Action probe exited with code $($probe.ExitCode)"
+            foreach ($canary in $acceptanceCredentialCanaries.Values) {
+              $probeErrorText = $probeErrorText.Replace([string]$canary, "<redacted>")
+            }
+            if ($probeErrorText.Length -gt 3000) { $probeErrorText = $probeErrorText.Substring($probeErrorText.Length - 3000) }
+            throw "installed desktop $Action probe exited with code $($probe.ExitCode): $probeErrorText"
           }
         } finally {
           if (-not $probe.HasExited) {

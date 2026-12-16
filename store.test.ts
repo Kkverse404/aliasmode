@@ -41,6 +41,18 @@ test("upsert + get round-trips a full profile", () => {
   store.close();
 });
 
+test("blockMedia persists, clears on edit, and defaults to absent", () => {
+  const store = memStore();
+  const p = parseExport(SAMPLE).profiles[0]!;
+  store.upsertProfile(p);
+  expect(store.getProfile("k1d0cd11")!.blockMedia).toBeUndefined();
+  store.upsertProfile({ ...p, blockMedia: true });
+  expect(store.getProfile("k1d0cd11")!.blockMedia).toBe(true);
+  store.upsertProfile(p);
+  expect(store.getProfile("k1d0cd11")!.blockMedia).toBeUndefined();
+  store.close();
+});
+
 test("store persists a Firefox identity and rejects in-place engine conversion", () => {
   const store = memStore();
   const chromium = parseExport(SAMPLE).profiles[0]!;
@@ -49,8 +61,8 @@ test("store persists a Firefox identity and rejects in-place engine conversion",
     engine: "firefox",
     firefox: {
       version: 1,
-      runtimeVersion: "156.0.1-beta.36",
-      config: { "navigator.userAgent": "Mozilla/5.0 Firefox/156.0", nested: { value: true } },
+      runtimeVersion: "159.0-beta.43",
+      config: { "navigator.userAgent": "Mozilla/5.0 Firefox/159.0", nested: { value: true } },
     },
   };
 
@@ -66,11 +78,11 @@ test("store persists a Firefox identity and rejects in-place engine conversion",
   store.close();
 });
 
-test("a Firefox 152 profile moves to the 156 engine when the store opens or the profile closes, never while it runs", () => {
-  const dir = mkdtempSync(join(tmpdir(), "aliasmode-firefox-156-"));
+test("a Firefox 152 profile moves to the current engine when the store opens or the profile closes, never while it runs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aliasmode-firefox-current-"));
   const path = join(dir, "profiles.sqlite");
   const ua152 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0";
-  const ua156 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:156.0) Gecko/20100101 Firefox/156.0";
+  const uaCurrent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0";
   const legacy = {
     version: 1 as const, runtimeVersion: "152.0.4-beta.30",
     config: { "navigator.userAgent": ua152, "navigator.platform": "Win32", "screen.width": 1920, timezone: "UTC", fonts: ["Arial"] },
@@ -78,8 +90,8 @@ test("a Firefox 152 profile moves to the 156 engine when the store opens or the 
   try {
     let store = new ProfileStore(path);
     for (const id of ["closed152", "running152"]) {
-      store.upsertProfile({ ...parseExport(SAMPLE).profiles[0]!, id, ua: ua156, engine: "firefox", locale: "de-DE",
-        firefox: { ...legacy, runtimeVersion: "156.0.1-beta.36", config: { ...legacy.config, "navigator.userAgent": ua156 } } });
+      store.upsertProfile({ ...parseExport(SAMPLE).profiles[0]!, id, ua: uaCurrent, engine: "firefox", locale: "de-DE",
+        firefox: { ...legacy, runtimeVersion: "159.0-beta.43", config: { ...legacy.config, "navigator.userAgent": uaCurrent } } });
     }
     store.recordLaunch({ profileId: "running152", pid: 1, debugPort: 4321, ws: "firefox://x", startedAt: 1, engine: "firefox" } as any);
     store.close();
@@ -90,10 +102,10 @@ test("a Firefox 152 profile moves to the 156 engine when the store opens or the 
 
     store = new ProfileStore(path);
     const closed = store.getProfile("closed152")!;
-    expect(closed.ua).toBe(ua156);
-    expect(closed.firefox!.runtimeVersion).toBe("156.0.1-beta.36");
+    expect(closed.ua).toBe(uaCurrent);
+    expect(closed.firefox!.runtimeVersion).toBe("159.0-beta.43");
     const { "navigator.userAgent": migratedUa, ...rest } = closed.firefox!.config;
-    expect(migratedUa).toBe(ua156);
+    expect(migratedUa).toBe(uaCurrent);
     // Everything else of the identity stays, apart from the usual locale completion.
     expect(rest).toMatchObject({ "navigator.platform": "Win32", "screen.width": 1920, timezone: "UTC", fonts: ["Arial"] });
     expect(closed.locale).toBe("de-DE");
@@ -102,7 +114,7 @@ test("a Firefox 152 profile moves to the 156 engine when the store opens or the 
     expect(store.getProfile("running152")!.ua).toBe(ua152);
     store.clearLaunch("running152");
     expect(store.getProfile("running152")!.firefox).toEqual(closed.firefox);
-    expect(store.getProfile("running152")!.ua).toBe(ua156);
+    expect(store.getProfile("running152")!.ua).toBe(uaCurrent);
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -655,4 +667,27 @@ test("a launch row keeps the identity the browser was launched with", () => {
   expect(store.getLaunch("k1d0cd11")!.persona).toEqual(persona);
   store.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://x", startedAt: 1 });
   expect(store.getLaunch("k1d0cd11")!.persona).toBeUndefined();
+});
+
+test("resetIdentity clears the saved session and cookies and keeps the account fields", () => {
+  const store = memStore();
+  const p = parseExport(SAMPLE).profiles[0]!;
+  store.upsertProfile({ ...p, tags: ["t"], extensions: ["ext"], hardware: { cores: 8 } });
+  store.markSeeded(p.id);
+  store.saveSessionBundle(p.id, JSON.stringify({ cookies: [{ name: "a", value: "b", domain: ".x.com", path: "/" }] }));
+  store.addPendingCookies(p.id, [{ name: "ct0", value: "c", domain: ".x.com", path: "/" }]);
+  store.setDisplayScale(p.id, 1.5);
+  store.saveObservedFingerprint(p.id, { ua: "old" }, { status: "match" } as any);
+
+  const saved = store.getProfile(p.id)!;
+  const { hardware: _hardware, displayScale: _scale, fpObserved: _observed, fpVerdict: _verdict, ...rest } = saved;
+  store.resetIdentity({ ...rest, fingerprintSeed: 424242, screenWidth: 1920, screenHeight: 1080, cookies: [], seeded: false });
+
+  const reset = store.getProfile(p.id)!;
+  expect(store.getSessionBundle(p.id)).toBeNull();
+  expect(store.getPendingCookies(p.id)).toEqual([]);
+  expect(reset).toMatchObject({ cookies: [], seeded: false, fingerprintSeed: 424242, screenWidth: 1920, screenHeight: 1080 });
+  for (const key of ["hardware", "displayScale", "fpObserved", "fpExpected", "fpVerdict"]) expect(reset).not.toHaveProperty(key);
+  expect(reset).toMatchObject({ name: saved.name, group: saved.group, password: saved.password, twofa: saved.twofa, proxy: saved.proxy, tags: ["t"], extensions: ["ext"] });
+  store.close();
 });

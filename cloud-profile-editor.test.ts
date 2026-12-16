@@ -4,6 +4,8 @@ import { CloudProfileEditor } from "./cloud-profile-editor.ts";
 import type { PortableProfileV1, PortableProfileV2 } from "./contracts/cloud-v1.ts";
 import { completeProfileFingerprint } from "./firefox-config.ts";
 import { decodePortableProfile } from "./portable-profile.ts";
+import { localeForTimezone } from "./profile-locale.ts";
+import { sessionBundleSignature } from "./session.ts";
 
 function payload(): PortableProfileV1 {
   return {
@@ -107,6 +109,20 @@ test("a typed Cloud timezone and CPU count travel to every device and survive a 
   expect(authoritative.payload.profile.hardware.cores).not.toBe(6);
 });
 
+test("the Cloud blockMedia switch travels in the payload and clears when turned off", async () => {
+  const authoritative = { ...response(), payload: payload() as any };
+  const editor = new CloudProfileEditor({
+    getProfile: async () => authoritative,
+    updateProfile: async (_id: string, request: any) => { authoritative.payload = request.payload; },
+  } as any, readOnlyStore());
+  await editor.save("cloud1", 7, { blockMedia: true });
+  expect(authoritative.payload.profile.blockMedia).toBe(true);
+  expect(await editor.get("cloud1")).toMatchObject({ blockMedia: true });
+  await editor.save("cloud1", 7, { blockMedia: false });
+  expect("blockMedia" in authoritative.payload.profile).toBe(false);
+  await expect(editor.save("cloud1", 7, { blockMedia: "yes" })).rejects.toThrow("blockMedia");
+});
+
 test("Firefox Cloud edits set a new proxy's timezone in the saved config", async () => {
   const authoritative = { ...response(), payload: firefoxPayload() };
   let updated: any;
@@ -121,7 +137,7 @@ test("Firefox Cloud edits set a new proxy's timezone in the saved config", async
 
 test("Cloud proxy edits set the language from the proxy country", async () => {
   const authoritative = { ...response(), payload: firefoxPayload() };
-  authoritative.payload.profile.locale = "en-GB";
+  authoritative.payload.profile.locale = localeForTimezone(authoritative.payload.profile.timezone);
   let updated: any;
   const editor = new CloudProfileEditor({
     getProfile: async () => authoritative,
@@ -129,6 +145,12 @@ test("Cloud proxy edits set the language from the proxy country", async () => {
   } as any, readOnlyStore(), timezoneFetch({ "new-proxy.example": "America/New_York" }));
   await editor.save("cloud1", 7, { proxy: "new-proxy.example:8080" });
   expect(updated.payload.profile.locale).toBe("en-US");
+  expect(updated.payload.profile).not.toHaveProperty("localeManual");
+
+  // A typed language stays.
+  authoritative.payload.profile.locale = "en-US";
+  await editor.save("cloud1", 7, { locale: "de-DE", proxy: "new-proxy.example:8081" });
+  expect(updated.payload.profile).toMatchObject({ locale: "de-DE", localeManual: true });
 });
 
 test("Firefox Cloud edits keep saved identity and session when the timezone lookup fails", async () => {
@@ -160,7 +182,7 @@ test("a Firefox Cloud screen edit saves the screen with its usable area and a wi
   expect([updated.payload.profile.screenWidth, updated.payload.profile.screenHeight]).toEqual([1536, 864]);
   expect(updated.payload.profile.firefox.config).toMatchObject({
     "screen.width": 1536, "screen.height": 864, "screen.availWidth": 1536, "screen.availHeight": 816,
-    "window.outerWidth": 998, "window.outerHeight": 778,
+    "window.outerWidth": 1024, "window.outerHeight": 778,
   });
   expect(updated.payload.session).toEqual(authoritative.payload.session);
 });
@@ -500,4 +522,72 @@ test("cookies added to a closed Cloud profile join its Cloud session with the ve
 
   const open = new CloudProfileEditor({ getProfile: async () => ({ ...response(7, [{}]), payload: payload() }), updateProfile: async () => { throw new Error("must not write"); } } as any, readOnlyStore());
   await expect(open.addSessionCookies("cloud1", [{ name: "a", value: "b", domain: "x.com", path: "/" }])).rejects.toMatchObject({ status: 409 });
+});
+
+test("a new identity keeps a Cloud profile's schema version: identity only on V5, as on this computer", async () => {
+  const legacy = payload();
+  const v3 = { ...legacy, schemaVersion: 3, profile: { ...legacy.profile, chromiumRuntime: "aliasmode" } } as any;
+  const v5 = { ...v3, schemaVersion: 5, profile: { ...v3.profile, identity: { gpu: { vendor: "intel", anchor: "host" } } } };
+  const identity = { gpu: { vendor: "nvidia", anchor: "host" }, mediaCatalogue: 2 };
+  for (const [stored, savedVersion, savedIdentity] of [[v3, 3, undefined], [v5, 5, identity]] as const) {
+    const updates: any[] = [];
+    const prepared: any[] = [];
+    const editor = new CloudProfileEditor({
+      getProfile: async () => ({ ...response(7), payload: stored }),
+      updateProfile: async (_id: string, request: any) => { updates.push(request); },
+    } as any, readOnlyStore());
+    const saved = await editor.newIdentity("cloud1", (profile) => ({ ...profile, fingerprintSeed: 98765, identity }), async (next) => { prepared.push(next); });
+    expect(updates[0].payload.schemaVersion).toBe(savedVersion);
+    expect(updates[0].payload.profile.identity).toEqual(savedIdentity);
+    // This computer stores the same profile as Cloud.
+    expect(prepared[0].identity).toEqual(savedIdentity);
+    expect(saved.identity).toEqual(savedIdentity);
+    expect(saved.fingerprintSeed).toBe(98765);
+  }
+});
+
+test("a new identity saves an empty Cloud session and the fresh fingerprint with the version check", async () => {
+  const authoritative = { ...response(7), payload: payload() };
+  const updates: any[] = [];
+  const editor = new CloudProfileEditor({
+    getProfile: async () => authoritative,
+    updateProfile: async (_id: string, request: any) => { updates.push(request); },
+  } as any, readOnlyStore());
+  const order: string[] = [];
+  const saved = await editor.newIdentity(
+    "cloud1",
+    (profile) => ({ ...profile, fingerprintSeed: 98765, screenWidth: 1920, screenHeight: 1080, cookies: [] }),
+    async (next) => { order.push(`prepare:${next.fingerprintSeed}:${updates.length}`); },
+  );
+  // This device is reset before Cloud is written, and a refusal there writes nothing.
+  expect(order).toEqual(["prepare:98765:0"]);
+  await expect(editor.newIdentity("cloud1", (profile) => profile, async () => { throw new Error("folder busy"); })).rejects.toThrow("folder busy");
+  expect(updates).toHaveLength(1);
+  expect(updates[0].expectedVersion).toBe(7);
+  expect(updates[0].payload.session).toEqual({ cookies: [] });
+  expect(updates[0].payload.profile).toMatchObject({
+    fingerprintSeed: 98765, screenWidth: 1920, screenHeight: 1080,
+    name: "Cloud profile", group: "group-1", username: "account-user", password: "account-password", tags: ["tag-1"],
+    extensionAssignments: ["ext-1"], proxy: authoritative.payload.profile.proxy,
+  });
+  expect(saved.fingerprintSeed).toBe(98765);
+  // Another device's copy no longer matches, so it restores this empty session.
+  expect(sessionBundleSignature(JSON.stringify(updates[0].payload.session)))
+    .not.toBe(sessionBundleSignature(JSON.stringify(authoritative.payload.session)));
+
+  const conflict = (code: string) => new CloudProfileEditor({
+    getProfile: async () => authoritative,
+    updateProfile: async () => { throw new CloudApiError("conflict", code as any, 409); },
+  } as any, readOnlyStore());
+  await expect(conflict("version_conflict").newIdentity("cloud1", (profile) => profile))
+    .rejects.toMatchObject({ status: 409, message: "Cloud profile changed; reload it and try again" });
+  await expect(conflict("profile_open").newIdentity("cloud1", (profile) => profile))
+    .rejects.toMatchObject({ status: 409, message: expect.stringContaining("currently open") });
+
+  const noWrite = { updateProfile: async () => { throw new Error("must not write"); } };
+  const fresh = () => { throw new Error("must not build an identity for an open profile"); };
+  await expect(new CloudProfileEditor({ ...noWrite, getProfile: async () => ({ ...response(7, [{}]), payload: payload() }) } as any, readOnlyStore())
+    .newIdentity("cloud1", fresh)).rejects.toMatchObject({ status: 409 });
+  await expect(new CloudProfileEditor({ ...noWrite, getProfile: async () => authoritative } as any, readOnlyStore({ profileId: "cloud1" }))
+    .newIdentity("cloud1", fresh)).rejects.toMatchObject({ status: 409 });
 });

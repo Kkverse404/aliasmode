@@ -83,6 +83,8 @@ export class AgentCreditsError extends Error {}
 
 /** Results above this are cut: one page snapshot of a busy feed can be 100k+ characters. */
 export const TOOL_RESULT_MAX_CHARS = 40_000;
+/** A script the agent reads is never cut: a cut source saved back would destroy the rest of the script. */
+const SCRIPT_SOURCE_MAX_CHARS = 150_000;
 /** Above this transcript size, old tool output is dropped once (keeps the cached prefix stable afterwards). */
 const COMPACT_ABOVE_CHARS = 300_000;
 const KEEP_RECENT_TOOL_RESULTS = 2;
@@ -106,6 +108,8 @@ How to work:
 - Use aliasmode_profiles_list to find profiles by name, group, or proxy. When you create profiles that reuse proxies from other profiles, copy those proxy settings.
 - Deleting a profile moves it to Trash. You can list Trash and restore profiles from it. You cannot empty Trash; only the user can.
 - Close browsers you opened when the task no longer needs them, unless the user wants them open.
+- You can run library scripts on profiles. Pass useCredentials when a script needs the profiles' saved logins. You can also create schedules and set a profile's run-on-open script.
+- Use New identity only when the user asks for it and names the profile.
 - When you write posts or messages, write natural text that fits the site and the account. Follow any SOP the user gives step by step.
 - Finish with a brief report: the result first, then only what matters (findings, failures). Use a few short lines or a compact table; skip filler, step-by-step narration, side notes that do not change the result, and offers of further help.`;
 
@@ -417,6 +421,7 @@ export class AgentRunner {
   }
 
   private async callTool(tools: AgentToolSession, name: string, rawArgs: string | undefined, messages: AgentMessage[]): Promise<string> {
+    if (HIDDEN_TOOLS.has(name)) return "Error: this tool is not available.";
     let args: Record<string, unknown>;
     try {
       const parsed = JSON.parse(rawArgs || "{}");
@@ -431,11 +436,17 @@ export class AgentRunner {
       else if (name === "aliasmode_trash_restore") {
         const ids = Array.isArray(args.profileIds) ? args.profileIds.filter((id): id is string => typeof id === "string") : [];
         text = JSON.stringify(await this.options.trash("restore", ids));
+      } else if (name === "aliasmode_profile_new_identity") {
+        if (!(await namedByUser(tools, args.profileId, messages))) return "Error: New identity deletes a profile's data. Ask the user to name the profile they want reset.";
+        text = await tools.callTool(name, args);
       } else if (name === "browser_file_upload" && args.paths !== undefined) {
         const paths = uploadPaths(args.paths, this.filesDir(), messages);
         if (!paths) return `Error: upload only files the user named in this chat, or files inside ${this.filesDir()}.`;
         text = await tools.callTool(name, { ...args, paths });
       } else text = await tools.callTool(name, args);
+      if (name === "aliasmode_scripts_get") {
+        return text.length > SCRIPT_SOURCE_MAX_CHARS ? "Error: this script is too large for the agent to edit. Ask the user to edit it by hand." : text;
+      }
       return text.length > TOOL_RESULT_MAX_CHARS
         ? `${text.slice(0, TOOL_RESULT_MAX_CHARS)}\n[Output cut at ${TOOL_RESULT_MAX_CHARS} characters.]`
         : text;
@@ -452,6 +463,55 @@ function answerOpenToolCalls(messages: AgentMessage[]): void {
   for (const call of messages[index]!.tool_calls!) {
     if (!answered.has(call.id)) messages.push({ role: "tool", tool_call_id: call.id, content: "Stopped before this tool finished." });
   }
+}
+
+/**
+ * New identity deletes a profile's data, so it runs only on a profile whose id or name the user typed in one
+ * of their own messages; a web page cannot add to those. A name the agent gave in this chat does not count:
+ * it could be any word the user typed.
+ */
+async function namedByUser(tools: AgentToolSession, profileId: unknown, messages: AgentMessage[]): Promise<boolean> {
+  if (typeof profileId !== "string" || !profileId || renamedHere(profileId, messages)) return false;
+  let profiles: { id: string; name: string }[] = [];
+  try {
+    const listed = (JSON.parse(await tools.callTool("aliasmode_profiles_list", {})) as { profiles?: unknown }).profiles;
+    if (Array.isArray(listed)) profiles = listed;
+  } catch { /* an error text, not a list */ }
+  const name = profiles.find((profile) => profile.id === profileId)?.name;
+  const candidates = [profileId, ...profiles.flatMap((profile) => [profile.id, profile.name])].filter((value) => typeof value === "string" && value);
+  const named = new Set(messages.filter((message) => message.role === "user").flatMap((message) => namesIn(message.content ?? "", candidates)));
+  return named.has(normalized(profileId)) || (typeof name === "string" && !!name && named.has(normalized(name)));
+}
+
+function renamedHere(profileId: string, messages: AgentMessage[]): boolean {
+  return messages.some((message) => message.tool_calls?.some((call) => {
+    if (call.function.name !== "aliasmode_profile_update") return false;
+    try {
+      const args = JSON.parse(call.function.arguments || "{}");
+      return args?.profileId === profileId && !!args.set && typeof args.set === "object" && "name" in args.set;
+    } catch { return false; }
+  }));
+}
+
+function normalized(text: string): string {
+  return text.normalize("NFKC").toLowerCase();
+}
+
+/**
+ * The profile names and ids in `text`, compared case-insensitively. At each place only the longest one counts,
+ * and only with no letter or digit right before or after it: "Shop 1" names Shop 1, not Shop, and nothing in "Shop 12".
+ */
+function namesIn(text: string, candidates: string[]): string[] {
+  const word = /[\p{L}\p{N}]/u;
+  const source = normalized(text);
+  const values = [...new Set(candidates.map(normalized))].sort((a, b) => b.length - a.length);
+  const found: string[] = [];
+  for (let at = 0; at < source.length; at++) {
+    if (word.test(source[at - 1] ?? "")) continue;
+    const value = values.find((candidate) => source.startsWith(candidate, at));
+    if (value && !word.test(source[at + value.length] ?? "")) found.push(value);
+  }
+  return found;
 }
 
 /**

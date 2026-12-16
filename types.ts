@@ -137,6 +137,25 @@ export interface ProfileHardware {
   cores: number;
 }
 
+/**
+ * Identity inputs fixed when an AliasMode Chromium profile is made. Values are short lowercase
+ * ids; an id this version does not know is kept unchanged, and an unknown key is rejected.
+ * Profiles made before it have none.
+ */
+export interface ProfileIdentity {
+  /**
+   * The GPU vendor of the computer the profile was made on ("nvidia", "intel", "amd", "apple",
+   * "qualcomm"), and the GPU decision made then (GPU-family rule): `anchor` is the full engine family
+   * id sent as --fingerprint-anchor, or "host" for the engine's host-GPU switch. Without an anchor
+   * the launch gets no GPU flag. A launch never works out a new flag from the vendor.
+   */
+  gpu?: { vendor: string; anchor?: string };
+  /** Reserved for real variation: the profile's text rendering bucket. No version sets it yet. */
+  textBucket?: string;
+  /** The engine's media device catalogue of the profile (--fingerprint-media-catalogue), e.g. 2. */
+  mediaCatalogue?: number;
+}
+
 export interface Profile {
   /** AdsPower profile id, e.g. "k1d0cd11". Stays the same after migration. */
   id: string;
@@ -146,6 +165,8 @@ export interface Profile {
   chromiumRuntime?: ChromiumRuntime;
   /** Stored hardware of a CloakBrowser profile. Profiles made before it existed have none and keep the engine default. */
   hardware?: ProfileHardware;
+  /** AliasMode Chromium only: identity inputs fixed at creation (see ProfileIdentity). */
+  identity?: ProfileIdentity;
   /**
    * Firefox's complete Camoufox identity. It is generated once on creation and
    * must accompany every Firefox profile; Chromium profiles must not carry it.
@@ -199,6 +220,10 @@ export interface Profile {
   timezone: string;
   /** The user typed this timezone. Launches and proxy changes keep it instead of the proxy's. */
   timezoneManual?: boolean;
+  /** The user typed the language; it stays when the proxy changes. */
+  localeManual?: boolean;
+  /** Save proxy traffic: the browser loads no images and does not autoplay video. Absent when off. */
+  blockMedia?: true;
   /**
    * Chromium 155 on Windows: the display scale its pages draw at (1.25 at 125%), fixed at the first
    * open so the pages measure one screen on every computer. A site that sees a returning visitor's
@@ -286,7 +311,7 @@ export interface FingerprintVerdict {
 /** Profile fields a running browser took at launch (see LAUNCH_PERSONA_KEYS in launcher.ts). */
 export type LaunchPersona = Partial<Pick<Profile,
   | "engine" | "chromiumRuntime" | "firefox" | "hardware" | "ua" | "platformOs" | "platform" | "proxy" | "proxyError"
-  | "timezone" | "locale" | "screenWidth" | "screenHeight" | "displayScale" | "fingerprintSeed" | "extensions">> & {
+  | "timezone" | "locale" | "screenWidth" | "screenHeight" | "displayScale" | "fingerprintSeed" | "extensions" | "blockMedia">> & {
   /** SHA-256 of proxyIdentityKey(profile.proxy) so launches.persona_json never stores plaintext proxy credentials or URIs. */
   proxyDigest?: string;
   /** True when launch-time proxy secrets/URI were stripped from persona_json. */

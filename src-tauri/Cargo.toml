@@ -1,6 +1,6 @@
 [package]
 name = "aliasmode-desktop"
-version = "0.1.0-beta.75.16"
+version = "0.1.0-beta.80"
 description = "AliasMode Windows desktop shell"
 edition = "2021"
 rust-version = "1.89"
@@ -33,7 +33,7 @@ semver = "1.0.27"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10.9"
-tauri = { version = "=2.11.5", features = [] }
+tauri = { version = "=2.11.5", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "=2.7.2"
 tauri-plugin-shell = "=2.3.5"
 tauri-plugin-single-instance = "=2.4.3"
@@ -57,6 +57,7 @@ windows = { version = "0.62.2", features = [
 # The Linux update unpacks the app folder itself; the updater already uses both crates.
 [target.'cfg(target_os = "linux")'.dependencies]
 flate2 = "1.1.9"
+libc = "0.2.189"
 tar = "0.4.46"
 
 [patch.crates-io]
@@ -64,3 +65,10 @@ tauri-plugin-updater = { path = "../vendor/tauri-plugin-updater" }
 
 [dev-dependencies]
 tempfile = "3.23.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tauri = { version = "=2.11.5", features = ["macos-private-api"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSRunningApplication", "NSWindow", "NSScreen", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSGlassEffectView", "objc2-quartz-core", "NSVisualEffectView", "NSGraphics", "libc"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "objc2-core-foundation"] }

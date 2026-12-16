@@ -22,6 +22,7 @@ import { CloudApiError, CloudRequestError } from "./cloud-client.ts";
 import { encodePortableProfile } from "./portable-profile.ts";
 import type { ProxyCheckResult } from "./proxy-check.ts";
 import type { Profile, ProxySpec } from "./types.ts";
+import { payerDeviceId } from "./payer-device.ts";
 
 const SAMPLE = `id=k1d0cd11
 name=sophia
@@ -59,7 +60,7 @@ function firefoxProfile(s: ProfileStore, id: string): Profile {
 }
 
 /** One exit lookup asks GeoJS (MaxMind's data) and ip-api.com at once. */
-const EXIT_LOOKUP_CALLS = [["https://get.geojs.io/v1/ip/geo.json"], ["http://ip-api.com/json/?fields=status,timezone,countryCode,query"]];
+const EXIT_LOOKUP_CALLS = [["https://get.geojs.io/v1/ip/geo.json"], ["http://ip-api.com/json/?fields=status,timezone,countryCode,query,lat,lon,city"]];
 
 function timezoneFetch(timezones: Record<string, string>, calls?: string[][]) {
   return async (url: string, _init: RequestInit) => {
@@ -1456,7 +1457,7 @@ test("a Firefox screen edit saves the screen with its usable area and a window i
   expect([saved.screenWidth, saved.screenHeight]).toEqual([1366, 768]);
   expect(saved.firefox!.config).toMatchObject({
     "screen.width": 1366, "screen.height": 768, "screen.availWidth": 1366, "screen.availHeight": 720,
-    "window.outerWidth": 888, "window.outerHeight": 691, "window.innerWidth": 872, "window.innerHeight": 585, timezone: "UTC",
+    "window.outerWidth": 1024, "window.outerHeight": 691, "window.innerWidth": 1008, "window.innerHeight": 585, timezone: "UTC",
   });
   s.close();
 });
@@ -1511,6 +1512,159 @@ test("a changed proxy gets its exit timezone", async () => {
   s.close();
 });
 
+test("a changed proxy gets its exit language", async () => {
+  for (const engine of ["chromium", "firefox"] as const) {
+    const s = store();
+    const id = engine === "firefox" ? "firefox-language" : "k1d0cd11";
+    if (engine === "firefox") s.upsertProfile(firefoxProfile(s, id));
+    const before = s.getProfile(id)!;
+    before.timezone = "Asia/Kolkata";
+    before.locale = "hi-IN";
+    s.upsertProfile(before);
+
+    const res = await handleUiRequest(
+      new Request(`http://x/ui/api/profiles/${id}/update`, {
+        method: "POST",
+        body: JSON.stringify({ set: { proxyType: "http", proxy: "new-proxy.example:8080" } }),
+      }),
+      {} as any,
+      s,
+      null,
+      { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }) },
+    );
+
+    expect(res!.status).toBe(200);
+    expect(s.getProfile(id)).toMatchObject({ timezone: "Europe/Paris", locale: "fr-FR" });
+    if (engine === "firefox") {
+      expect(s.getProfile(id)!.firefox!.config).toMatchObject({
+        timezone: "Europe/Paris",
+        "navigator.language": "fr-FR",
+        "locale:all": "fr-FR, fr",
+      });
+    }
+    s.close();
+  }
+});
+
+test("a language the user set earlier stays when the proxy changes", async () => {
+  const s = store();
+  const before = s.getProfile("k1d0cd11")!;
+  before.timezone = "Asia/Kolkata";
+  before.locale = "en-GB";
+  s.upsertProfile(before);
+  const res = await handleUiRequest(
+    new Request("http://x/ui/api/profiles/k1d0cd11/update", {
+      method: "POST",
+      body: JSON.stringify({ set: { proxyType: "http", proxy: "new-proxy.example:8080" } }),
+    }),
+    {} as any,
+    s,
+    null,
+    { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }) },
+  );
+  expect(res!.status).toBe(200);
+  expect(s.getProfile("k1d0cd11")).toMatchObject({ timezone: "Europe/Paris", locale: "en-GB" });
+  s.close();
+});
+
+test("a typed language stays through several proxy changes, even when it matches the timezone's default", async () => {
+  for (const [startZone, typed, exits] of [
+    ["Asia/Kolkata", "de-DE", ["Europe/Berlin", "Europe/Paris"]],
+    ["America/New_York", "en-US", ["Europe/Berlin", "Europe/Paris"]],
+  ] as const) {
+    const s = store();
+    const before = s.getProfile("k1d0cd11")!;
+    before.timezone = startZone;
+    s.upsertProfile(before);
+    const update = (set: Record<string, unknown>, exit?: string) => handleUiRequest(
+      new Request("http://x/ui/api/profiles/k1d0cd11/update", { method: "POST", body: JSON.stringify({ set }) }),
+      {} as any, s, null, { timezoneFetch: timezoneFetch(exit ? { "next-proxy.example": exit } : {}) },
+    );
+    expect((await update({ locale: typed }))!.status).toBe(200);
+    expect(s.getProfile("k1d0cd11")!.localeManual).toBe(true);
+    for (const exit of exits) {
+      expect((await update({ proxyType: "http", proxy: "next-proxy.example:8080" }, exit))!.status).toBe(200);
+      expect(s.getProfile("k1d0cd11")).toMatchObject({ timezone: exit, locale: typed });
+      s.upsertProfile({ ...s.getProfile("k1d0cd11")!, proxy: null });
+    }
+    s.close();
+  }
+});
+
+test("a language typed with a new proxy stays", async () => {
+  const s = store();
+  const res = await handleUiRequest(
+    new Request("http://x/ui/api/profiles/k1d0cd11/update", {
+      method: "POST",
+      body: JSON.stringify({ set: { proxyType: "http", proxy: "new-proxy.example:8080", locale: "en-GB" } }),
+    }),
+    {} as any,
+    s,
+    null,
+    { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }) },
+  );
+
+  expect(res!.status).toBe(200);
+  expect(s.getProfile("k1d0cd11")).toMatchObject({ timezone: "Europe/Paris", locale: "en-GB" });
+  s.close();
+});
+
+test("a failed proxy lookup keeps the saved language", async () => {
+  const s = store();
+  const before = s.getProfile("k1d0cd11")!;
+  before.timezone = "Asia/Kolkata";
+  before.locale = "hi-IN";
+  s.upsertProfile(before);
+
+  const res = await handleUiRequest(
+    new Request("http://x/ui/api/profiles/k1d0cd11/update", {
+      method: "POST",
+      body: JSON.stringify({ set: { proxyType: "http", proxy: "new-proxy.example:8080" } }),
+    }),
+    {} as any,
+    s,
+    null,
+    { timezoneFetch: timezoneFetch({}) },
+  );
+
+  expect(res!.status).toBe(200);
+  expect(s.getProfile("k1d0cd11")).toMatchObject({
+    proxy: { host: "new-proxy.example" },
+    timezone: "Asia/Kolkata",
+    locale: "hi-IN",
+  });
+  s.close();
+});
+
+test("Cloud live and bulk proxy edits follow the exit language unless the user typed one", async () => {
+  const paris = async () => ({ json: async () => ({ status: "success", timezone: "Europe/Paris", countryCode: "FR" }) });
+  for (const typed of [false, true]) {
+    const s = store();
+    const before = s.getProfile("k1d0cd11")!;
+    s.upsertProfile({ ...before, timezone: "Asia/Kolkata", locale: "hi-IN", ...(typed ? { localeManual: true } : {}) });
+    const expected = typed ? "hi-IN" : "fr-FR";
+    const committed: Profile[] = [];
+    s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://x", startedAt: 123 });
+    const live = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/update", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ set: { proxy: "new-proxy.example:8080" } }),
+    }), {} as any, s, null, {
+      cloudBrowser: { canEditLive: () => true, commitLiveEdit: async (profile: Profile) => { committed.push(profile); return true; } } as any,
+      timezoneFetch: paris,
+    });
+    expect(live!.status).toBe(200);
+    expect(committed[0]).toMatchObject({ timezone: "Europe/Paris", locale: expected });
+    s.clearLaunch("k1d0cd11");
+
+    const form = new FormData();
+    form.append("files", new File(["id,proxy,proxytype\nk1d0cd11,next-proxy.example:8080,http"], "updates.csv", { type: "text/csv" }));
+    const bulk = await handleUiRequest(new Request("http://x/ui/api/profiles/update-file", { method: "POST", body: form }), {} as any, s, null, { timezoneFetch: paris });
+    expect(bulk!.status).toBe(200);
+    expect(s.getProfile("k1d0cd11")).toMatchObject({ proxy: { host: "next-proxy.example" }, timezone: "Europe/Paris", locale: expected });
+    s.close();
+  }
+});
+
 test("a typed timezone stays when the proxy changes, and a blank one follows the proxy again", async () => {
   const s = store();
   const update = (set: Record<string, unknown>) => handleUiRequest(
@@ -1525,6 +1679,11 @@ test("a typed timezone stays when the proxy changes, and a blank one follows the
   expect(s.getProfile("k1d0cd11")).toMatchObject({ timezone: "America/Chicago", timezoneManual: true });
   expect((await update({ proxyType: "http", proxy: "new-proxy.example:8080" }))!.status).toBe(200);
   expect(s.getProfile("k1d0cd11")).toMatchObject({ timezone: "America/Chicago", timezoneManual: true });
+
+  expect((await update({ blockMedia: true }))!.status).toBe(200);
+  expect(s.getProfile("k1d0cd11")!.blockMedia).toBe(true);
+  expect((await update({ blockMedia: false }))!.status).toBe(200);
+  expect(s.getProfile("k1d0cd11")!.blockMedia).toBeUndefined();
 
   expect((await update({ timezone: "" }))!.status).toBe(200);
   expect(s.getProfile("k1d0cd11")!.timezoneManual).toBeUndefined();
@@ -2909,6 +3068,166 @@ test("delete (standalone) keeps recoverable data without cleanup and is idempote
   s.close();
 });
 
+test("new identity (standalone) resets a closed profile without starting it, and an open one between stop and start", async () => {
+  const s = store();
+  const calls: string[] = [];
+  const launcher: any = {
+    stop: async (id: string, launch: any) => { calls.push(`stop:${launch.ws}`); s.clearLaunch(id); return true; },
+    resetUserDataRefusal: () => undefined,
+    resetUserData: async (id: string) => { calls.push(`reset:${id}:${s.getProfile(id)!.cookies.length}`); },
+    start: async (id: string, _args: string[], options: any) => { calls.push(`start:${JSON.stringify(options)}:${s.getProfile(id)!.cookies.length}`); return { ws: "ws://new", port: 1 }; },
+  };
+  const post = () => handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/new-identity", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), launcher, s);
+  const before = s.getProfile("k1d0cd11")!;
+  s.saveSessionBundle("k1d0cd11", JSON.stringify({ cookies: before.cookies }));
+
+  expect(await (await post())!.json()).toEqual({ ok: true, profileId: "k1d0cd11", reopened: false });
+  // The browser data goes before the stored identity changes.
+  expect(calls).toEqual(["reset:k1d0cd11:1"]);
+  const after = s.getProfile("k1d0cd11")!;
+  expect(after.fingerprintSeed).not.toBe(before.fingerprintSeed);
+  expect(after).toMatchObject({ cookies: [], name: before.name, group: before.group, password: before.password, proxy: before.proxy, ua: before.ua });
+  expect(s.getSessionBundle("k1d0cd11")).toBeNull();
+
+  calls.length = 0;
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://old", startedAt: 1, headless: true });
+  expect(await (await post())!.json()).toEqual({ ok: true, profileId: "k1d0cd11", reopened: true });
+  expect(calls).toEqual(["stop:ws://old", "reset:k1d0cd11:0", `start:${JSON.stringify({ headless: true })}:0`]);
+  expect(s.getProfile("k1d0cd11")!.fingerprintSeed).not.toBe(after.fingerprintSeed);
+  s.close();
+});
+
+test("new identity (standalone) keeps everything when the browser does not stop, and refuses Remote mode and unknown ids", async () => {
+  const s = store();
+  const seed = s.getProfile("k1d0cd11")!.fingerprintSeed;
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://old", startedAt: 1 });
+  let refusal: string | undefined;
+  const launcher: any = {
+    stop: async () => { if (refusal) throw new Error("a refusal must come before the stop"); return false; },
+    resetUserDataRefusal: () => refusal,
+    resetUserData: async () => { throw new Error("must not delete the data of a running browser"); },
+  };
+  const post = (id: string, remote: any = null) =>
+    handleUiRequest(new Request(`http://x/ui/api/profiles/${id}/new-identity`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), launcher, s, remote);
+  const unstopped = await post("k1d0cd11");
+  expect(unstopped!.status).toBe(500);
+  expect(s.getProfile("k1d0cd11")!.fingerprintSeed).toBe(seed);
+  refusal = "another profile's id differs from this one only in letter case; they share one folder";
+  expect((await post("k1d0cd11"))!.status).toBe(409);
+  expect(s.getLaunch("k1d0cd11")).not.toBeNull();
+  refusal = undefined;
+  expect((await post("missing"))!.status).toBe(404);
+  expect((await post("..%2F..%2Fetc"))!.status).toBe(400);
+  const remote = await post("k1d0cd11", { listRoster: async () => ({ profiles: [] }) });
+  expect(remote!.status).toBe(400);
+  expect((await remote!.json()).error).toContain("Remote");
+  // Another site's page cannot start it: it would need JSON and its own origin.
+  const page = (headers: Record<string, string>) => handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/new-identity", {
+    method: "POST", headers, body: "{}",
+  }), launcher, s);
+  expect((await page({ "content-type": "text/plain" }))!.status).toBe(415);
+  expect((await page({ "content-type": "application/json", origin: "https://evil.example" }))!.status).toBe(403);
+  expect(s.getProfile("k1d0cd11")!.fingerprintSeed).toBe(seed);
+  s.close();
+});
+
+test("new identity (Cloud) closes the open profile, saves an empty session, wipes this device and opens it again", async () => {
+  const s = store();
+  const appConfig = new AppConfigStore(join(mkdtempSync(join(tmpdir(), "aliasmode-ui-newid-")), "config.json"));
+  appConfig.setMode("cloud", "https://cloud.aliasmode.test");
+  const calls: string[] = [];
+  const updates: any[] = [];
+  const before = s.getProfile("k1d0cd11")!;
+  s.setDisplayScale("k1d0cd11", 1.25);
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://old", startedAt: 1 });
+  let blocked: string | undefined;
+  let activeOpens: unknown[] = [{ deviceId: "this-device" }];
+  const client = {
+    getProfile: async () => {
+      calls.push("cloud-get");
+      return { ok: true, profile: { id: "k1d0cd11", version: 3, activeOpens, permission: "edit" }, payload: encodePortableProfile(before) };
+    },
+    updateProfile: async (_id: string, request: any) => { calls.push("cloud-update"); updates.push(request); },
+  };
+  const cloudBrowser = {
+    newIdentityBlocked: () => blocked,
+    discardSessions: () => { calls.push("discard"); },
+    close: async (id: string) => { calls.push("close"); s.clearLaunch(id); activeOpens = []; return { closed: true, sync: "complete" }; },
+    open: async (_id: string, _args: string[], options: any) => { calls.push(`open:${JSON.stringify(options)}`); return { ok: true, ws: "ws://new", port: 2 }; },
+  };
+  let refusal: string | undefined;
+  let wipeError: Error | undefined;
+  let pushError: Error | undefined;
+  const launcher: any = {
+    resetUserDataRefusal: () => refusal,
+    resetUserData: async () => { calls.push("reset"); if (wipeError) throw wipeError; },
+    recordNewIdentity: (_id: string, token: string) => { calls.push("marker"); markers.push(token); },
+  };
+  const markers: string[] = [];
+  client.updateProfile = async (_id: string, request: any) => {
+    calls.push("cloud-update");
+    if (pushError) throw pushError;
+    updates.push(request);
+  };
+  const post = () => handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/new-identity", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), launcher, s, null, {
+    appConfig, cloudBrowser: cloudBrowser as any, cloudConnection: { client } as any,
+  } as any);
+
+  expect(await (await post())!.json()).toEqual({ ok: true, profileId: "k1d0cd11", reopened: true });
+  // This computer first, Cloud last.
+  expect(calls).toEqual(["cloud-get", "close", "cloud-get", "reset", "discard", "marker", "cloud-update", "open:{}"]);
+  expect(updates[0].expectedVersion).toBe(3);
+  // Only this upload carries the one-time token, and this computer noted it has applied it.
+  expect(updates[0].payload.session).toEqual({ cookies: [], newIdentity: markers[0] });
+  expect(markers[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  expect(updates[0].payload.profile.fingerprintSeed).not.toBe(before.fingerprintSeed);
+  expect(updates[0].payload.profile).toMatchObject({ name: before.name, username: before.username, password: before.password, proxy: before.proxy });
+  expect(s.getProfile("k1d0cd11")).toMatchObject({ fingerprintSeed: updates[0].payload.profile.fingerprintSeed, cookies: [] });
+  expect(s.getProfile("k1d0cd11")!.displayScale).toBeUndefined();
+
+  // A session this device still owes Cloud must land first, and the refusal leaves the browser open.
+  calls.length = 0;
+  blocked = "This device is still saving this profile to Cloud. Try again in a moment.";
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://new", startedAt: 2 });
+  activeOpens = [{ deviceId: "this-device" }];
+  const owed = await post();
+  expect(owed!.status).toBe(409);
+  expect((await owed!.json()).error).toContain("still saving");
+  expect(calls).toEqual(["cloud-get"]);
+  // So does a profile open on another device.
+  blocked = undefined;
+  activeOpens = [{ deviceId: "this-device" }, { deviceId: "other" }];
+  expect((await post())!.status).toBe(409);
+  expect(calls).toEqual(["cloud-get", "cloud-get"]);
+  // A folder this computer cannot reset refuses before the close, and Cloud is never written.
+  calls.length = 0;
+  activeOpens = [{ deviceId: "this-device" }];
+  refusal = "another profile's id differs from this one only in letter case; they share one folder";
+  expect((await post())!.status).toBe(409);
+  expect(calls).toEqual([]);
+  refusal = undefined;
+  // A wipe that fails after the close leaves Cloud as it was.
+  calls.length = 0;
+  wipeError = new Error("EBUSY: resource busy or locked");
+  const failedWipe = await post();
+  expect(failedWipe!.status).toBe(500);
+  expect(calls).toEqual(["cloud-get", "close", "cloud-get", "reset"]);
+  wipeError = undefined;
+  // A Cloud save that fails after the wipe says so; this computer keeps the empty folder.
+  calls.length = 0;
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://new", startedAt: 3 });
+  activeOpens = [{ deviceId: "this-device" }];
+  pushError = new Error("Cloud is offline");
+  const failedPush = await post();
+  expect(failedPush!.status).toBe(500);
+  expect((await failedPush!.json()).error).toMatch(/browser data on this computer was deleted, but Cloud did not save the new identity: Cloud is offline/);
+  expect(calls).toEqual(["cloud-get", "close", "cloud-get", "reset", "discard", "marker", "cloud-update"]);
+  expect(updates).toHaveLength(1);
+  // Every New identity gets its own token.
+  expect(new Set(markers).size).toBe(2);
+  s.close();
+});
+
 test("delete with an unknown id never touches the launcher (no rmSync on a crafted path)", async () => {
   const s = store();
   const launcher: any = {
@@ -2943,12 +3262,14 @@ test("app mode API exposes unconfigured first launch and persists Local selectio
     null,
     { appConfig },
   );
-  const { chromiumRuntime: _forcedRuntime, defaultChromiumRuntime, defaultEngine, ...config } = await initial!.json();
+  const { chromiumRuntime: _forcedRuntime, defaultChromiumRuntime, defaultEngine, hostOs, ...config } = await initial!.json();
   expect(config).toEqual({ version: 1, mode: "unconfigured", localAnalytics: false });
   // The dashboard starts new Chrome profiles on Chromium 155 only where this computer can run it.
   expect(defaultChromiumRuntime).toBe(supportsChromium155Host(process.platform, process.arch) ? "aliasmode" : undefined);
   // New profiles start on AliasMode Chromium on Windows and AliasMode Firefox on macOS and Linux.
   expect(defaultEngine).toBe(process.platform === "win32" ? "chromium" : "firefox");
+  // The New profile dialog warns when a profile's operating system is not this computer's.
+  expect(hostOs).toBe({ win32: "windows", darwin: "macos" }[process.platform as string] ?? "linux");
 
   const selected = await handleUiRequest(
     new Request("http://x/ui/api/app-mode", {
@@ -3365,6 +3686,30 @@ test("Cloud workspace forwards hierarchy and direct profile grants without local
     }
     expect(calls).toEqual([["create", "Fitness", "Facebook"], ["move", "Facebook/Fitness", null], ["grant", "p1", "member", "edit"], ["remove", "p1", "member"]]);
     expect(s.listFolders()).toEqual(before);
+  } finally { s.close(); }
+});
+
+test("Cloud workspace invite sends folder grants, and invites without them on a Cloud that rejects the field", async () => {
+  const s = store();
+  const calls: unknown[][] = [];
+  let acceptsGrants = true;
+  const client = {
+    async createInvitation(...args: unknown[]) {
+      calls.push(args);
+      if (!acceptsGrants && (args[2] as unknown[] | undefined)?.length) throw new CloudApiError("Unrecognized key: grants", "validation_failed", 400);
+      return { ok: true, invitation: { id: "i1" } };
+    },
+  };
+  const invite = async () => (await handleUiRequest(new Request("http://x/ui/api/cloud-workspace", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "invite", email: "va@example.com", role: "member", grants: [{ folderName: "Sales", permission: "edit" }, { folderName: "", permission: "view" }] }),
+  }), {} as any, s, null, { cloudConnection: { client } as unknown as CloudConnectionRuntime }))!.json();
+  try {
+    expect(await invite()).toEqual({ ok: true, invitation: { id: "i1" } });
+    acceptsGrants = false;
+    expect(await invite()).toEqual({ ok: true, invitation: { id: "i1" }, grantsSkipped: true });
+    const grants = [{ folderName: "Sales", permission: "edit" }];
+    expect(calls).toEqual([["va@example.com", "member", grants], ["va@example.com", "member", grants], ["va@example.com", "member"]]);
   } finally { s.close(); }
 });
 
@@ -4547,10 +4892,12 @@ test("Cloud profile routes use the Cloud browser coordinator without local fallb
   );
   expect(created!.status).toBe(200);
   const createdBody = await created!.json();
+  // Read the id first: Bun 1.4 toMatchObject replaces a value it matched with expect.any() by the matcher.
+  const createdId = createdBody.id;
   expect(createdBody).toMatchObject({ ok: true, id: expect.any(String) });
   expect(calls).toEqual(["list", "open:cloud1", "create:New Cloud profile"]);
   expect(createdProfile).toMatchObject({ engine: "firefox", firefox: expect.any(Object) });
-  expect(s.getProfile(createdBody.id)).toBeNull();
+  expect(s.getProfile(createdId)).toBeNull();
   s.close();
 });
 
@@ -5262,7 +5609,8 @@ test("Cloud support API forwards reads, payments and profile edits with only kno
     expect(calls).toEqual([
       ["create", { amountCents: 1000, method: "balance", source: "prompt-card", displayName: "Dana", public: false }],
       ["profile", { telegram: "@dana", logoUrl: "https://example.com/l.svg" }],
-      ["create", { amountCents: 2500, method: "card", source: "sidebar", monthly: true }],
+      // Card and crypto payments carry the install's device id; balance payments do not.
+      ["create", { amountCents: 2500, method: "card", source: "sidebar", monthly: true, deviceId: await payerDeviceId() }],
       ["profile", { directory: { name: "Acme", description: "Growth", url: "https://acme.example" } }],
       ["profile", {}],
       ["cancel"],

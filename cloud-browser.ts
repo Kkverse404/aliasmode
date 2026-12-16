@@ -5,6 +5,7 @@ import type {
   CloudProfileSummary,
   ImportProfilesResponse,
   OpenProfileResponse,
+  PortableSessionV1,
 } from "./contracts/cloud-v1.ts";
 import {
   CloudDiagnostics,
@@ -119,6 +120,10 @@ export interface CloudBrowserLifecycle {
   noteProfileEdited?(profileId: string): void;
   /** False while this device still owes Cloud a newer session of the profile, so its Cloud session must not change. */
   sessionSettled?(profileId: string): boolean;
+  /** Why a new identity must wait: this device still uploads a session of the profile. Saved sessions Cloud refused do not count. */
+  newIdentityBlocked?(profileId: string): string | undefined;
+  /** Forget this device's saved and unsaved sessions of the profile, which a new identity replaced. */
+  discardSessions?(profileId: string): void;
   create(profile: Profile): Promise<{ id: string }>;
   importProfiles(destination: string, profiles: ProfileExport[]): Promise<ImportProfilesResponse>;
   open(profileId: string, launchArgs?: string[], options?: BrowserOpenOptions): Promise<CloudBrowserOpenResult>;
@@ -143,7 +148,8 @@ type CloudBrowserLauncher = Pick<
   Launcher,
   "start" | "stop" | "active" | "hasPageTargets" | "verifyRunningIdentity" | "reconcileOrphan" |
   "browserStorageWatchPaths" | "failedStartGeneration" |
-  "matchesCloudSession" | "recordCloudSession" | "navigate"
+  "matchesCloudSession" | "recordCloudSession" | "navigate" |
+  "resetUserData" | "newIdentityApplied" | "recordNewIdentity"
 > & Partial<Pick<Launcher, "closedFirefoxTabs" | "prefetchFirefoxFontPacks" | "nativeSessionReadable">>;
 
 export interface CloudBrowserOptions {
@@ -328,11 +334,17 @@ function errorCode(error: unknown): string {
   return "transport_error";
 }
 
+function withoutNewIdentity(session: PortableSessionV1): PortableSessionV1 {
+  const { newIdentity: _newIdentity, ...rest } = session;
+  return rest;
+}
+
 export type CloudOpenStage =
   | "pending_sync"
   | "cloud_registration"
   | "lifecycle_opening"
   | "payload_restore"
+  | "new_identity"
   | "browser_launch"
   | "lifecycle_restoring"
   | "session_restore"
@@ -443,6 +455,30 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       this.noteProfileEdited(profile.id);
       return true;
     });
+  }
+
+  newIdentityBlocked(profileId: string): string | undefined {
+    let context: { queue: PendingSyncQueue; accountId: string };
+    try {
+      context = this.requireContext(false);
+    } catch (error) {
+      return errorMessage(error);
+    }
+    // An open profile's own checkpoints are not ready yet; its close saves them first.
+    const open = !!this.options.store.getLaunch(profileId);
+    const uploading = context.queue.list(context.accountId).some((pending) => pending.profileId === profileId &&
+      (pending.status === "conflict" ? isResavableConflict(pending) : pending.readyToSubmit || !open));
+    return uploading ? "This device is still saving this profile to Cloud. Try again in a moment." : undefined;
+  }
+
+  discardSessions(profileId: string): void {
+    this.closedUnsaved.delete(profileId);
+    const { queue, accountId } = this.requireContext(false);
+    for (const pending of queue.list(accountId)) {
+      if (pending.profileId === profileId && pending.status === "conflict" && !isResavableConflict(pending)) {
+        queue.remove(pending.id, accountId);
+      }
+    }
   }
 
   sessionSettled(profileId: string): boolean {
@@ -754,7 +790,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       if (pendingForProfile.some(isResavableConflict)) {
         return { ok: false, error: RESAVE_PENDING_ERROR };
       }
-      const hasTerminalConflict = pendingForProfile.some((pending) => pending.status === "conflict");
+      let hasTerminalConflict = pendingForProfile.some((pending) => pending.status === "conflict");
       if (queue.getOpen(profileId, accountId)) {
         return { ok: false, error: "Cloud profile recovery must finish before opening" };
       }
@@ -802,8 +838,24 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
 
       stage = "payload_restore";
       logStage("payload_restore");
-      const { profile: decoded, sessionBundle } = decodePortableProfile(opened.payload);
+      const { profile: decoded, sessionBundle, newIdentity } = decodePortableProfile(opened.payload);
       if (decoded.id !== profileId) throw new Error("Cloud returned a mismatched profile payload");
+      // Another computer started a new identity, and its empty session is still the Cloud copy. This
+      // computer's data of the old identity goes once; the marker stops a second delete after a crash.
+      if (newIdentity) {
+        // A marker this device cannot read fails the open here, and nothing is deleted.
+        stage = "new_identity";
+        if (!this.options.launcher.newIdentityApplied(profileId, newIdentity)) {
+          logStage("new_identity");
+          await this.options.launcher.resetUserData(profileId);
+          this.options.store.resetIdentity(completeProfileFingerprint(decoded));
+          this.discardSessions(profileId);
+          hasTerminalConflict = false;
+          this.options.launcher.recordNewIdentity(profileId, newIdentity);
+          this.log(`${profileId}: applied a new identity from another device; deleted this device's browser data`);
+        }
+        stage = "payload_restore";
+      }
       this.options.store.upsertProfile(completeProfileFingerprint(decoded));
       this.options.store.setTimezone(decoded.id, decoded.timezone);
       this.options.store.setHardware(decoded.id, decoded.hardware);
@@ -960,8 +1012,9 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         profileId,
         registrationId,
         expectedVersion: opened.baseVersion,
-        // The stored profile carries the timezone the launch took from the proxy exit.
-        payload: encodePortableProfile(this.options.store.getProfile(profileId) ?? profile, sessionBundle),
+        // The stored profile carries the timezone the launch took from the proxy exit. A New identity
+        // token this open downloaded stays in its own checkpoints and close, so other devices still see it.
+        payload: encodePortableProfile(this.options.store.getProfile(profileId) ?? profile, sessionBundle, newIdentity),
         readyToSubmit: false,
       });
       // Cloud already holds the session this open restored.
@@ -993,6 +1046,7 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
         navigationWarning,
         hasTerminalConflict ? TERMINAL_CONFLICT_WARNING : undefined,
         lapsedWarning,
+        launched.warning,
       ].filter((warning): warning is string => !!warning);
       return {
         ok: true,
@@ -1136,10 +1190,16 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       } catch (error) {
         return { ok: false, error: openProfileError(error) };
       }
+      // A session saved under another fingerprint (before a new identity) would log the new one in as the old.
+      if (parked.payload.profile.fingerprintSeed !== opened.payload.profile.fingerprintSeed) {
+        await this.options.cloud.abandon(opened.registrationId).catch(() => {});
+        return { ok: false, error: "This profile has a new fingerprint since that session was saved, so the session cannot be restored." };
+      }
       try {
         const response = await this.options.cloud.closeOpen(opened.registrationId, {
           expectedVersion: opened.baseVersion,
-          payload: { ...opened.payload, session: parked.payload.session },
+          // A parked session never carries a New identity token.
+          payload: { ...opened.payload, session: withoutNewIdentity(parked.payload.session) },
         });
         if (!response.ok) {
           await this.options.cloud.abandon(opened.registrationId).catch(() => {});
@@ -1635,7 +1695,8 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
       profileId: open.profileId,
       registrationId: open.registrationId,
       expectedVersion: open.expectedVersion,
-      payload: encodePortableProfile(profile, sessionBundle),
+      // Only the token this open downloaded, which its first checkpoint holds; never a new one.
+      payload: encodePortableProfile(profile, sessionBundle, this.openNewIdentity(open, queue)),
       readyToSubmit: false,
     });
     const state = this.checkpointState(open, queue);
@@ -1648,6 +1709,12 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     if (sessionLoginSignature(sessionBundle) !== upload.loginSignature) upload.soon = true;
     this.diagnosticEvents.record("checkpoint_saved");
     return "saved";
+  }
+
+  /** The New identity token the open downloaded, kept in its current checkpoint. */
+  private openNewIdentity(open: PendingOpenSession, queue: PendingSyncQueue): string | undefined {
+    return this.pendingCapturesForOpen(open, queue)
+      .find((capture) => !capture.readyToSubmit && capture.status !== "conflict")?.payload.session.newIdentity;
   }
 
   private uploadState(open: PendingOpenSession): CloudUploadState {

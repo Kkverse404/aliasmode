@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { chromiumTextBucketArgs, textBucket, textBucketFontconfig } from "./real-variation.ts";
 import { closeSync, fstatSync, mkdirSync, openSync, writeFileSync, readFileSync, readdirSync, existsSync, realpathSync, rmSync, statSync, truncateSync } from "node:fs";
 import { join, isAbsolute, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -7,7 +8,7 @@ import { ProfileStore } from "./store.ts";
 import { AutofillBridge } from "./autofill-bridge.ts";
 import { CloudBrowserCoordinator } from "./cloud-browser.ts";
 import { PendingSyncQueue } from "./pending-sync.ts";
-import type { ExitLocation } from "./geoip.ts";
+import { profileGeolocation, type ExitLocation } from "./geoip.ts";
 import { autofillExtensionDir } from "./autofill-extension.ts";
 import {
   BrowserLaunchError,
@@ -40,6 +41,7 @@ import {
   splitLaunchUrls,
   type SpawnFn,
   type FetchFn,
+  type LaunchStartOptions,
   type SearchProviderEnsurer,
   type HostProcessSnapshot,
 } from "./launcher.ts";
@@ -170,7 +172,6 @@ function newLauncher(
     findProfileDirHolderPids: async () => [],
     ensureCookies: async () => ({ injected: true }),
     navigate: async () => {},
-    labelWindow: async () => {},
     killPid: async (pid) => {
       killedPids?.push(pid);
       f.killPid(pid);
@@ -183,6 +184,8 @@ function newLauncher(
       mkdirSync(fontsDir, { recursive: true });
       return fontsDir;
     },
+    // A zone no test profile uses, so a refusal for the computer's own timezone never depends on the machine running the tests.
+    hostTimezone: "Antarctica/Troll",
     ...overrides,
   });
 }
@@ -1292,7 +1295,6 @@ test("restart config drift scans the survivor with its persisted binary and user
     ensureSearchProvider: async () => ({ status: "already-default", engine: "DuckDuckGo" }),
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     cdpReadyTimeoutMs: 1000,
   });
   await launcherA.start("k1d0cd11");
@@ -1740,7 +1742,6 @@ test("reconcileOrphans clears PID-0 launch once CDP is dead and exact ownership 
     findOwnedBrowserPids: async () => [],
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     pidRecoveryGraceMs: 30_000,
   });
 
@@ -1775,7 +1776,6 @@ test("successful start exact-scans and persists a PID when the session helper st
     },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
   });
 
   await launcher.start("k1d0cd11");
@@ -2413,7 +2413,6 @@ test("authenticated SOCKS5 uses the compatibility relay before browser setup", a
     },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
@@ -2475,7 +2474,6 @@ test("proxy relay failures do not expose upstream or target details through laun
     ensureSearchProvider: async () => ({ status: "configured", engine: "DuckDuckGo" }),
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
@@ -2522,7 +2520,6 @@ test("proxied launch preserves stored timezone and routes through the relay", as
     },
     ensureCookies: async () => { events.push("cookies"); return { injected: false }; },
     navigate: async () => { events.push("navigate"); },
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
@@ -2632,7 +2629,6 @@ test("a Windows persona launches on a Mac host (cross-OS spoofing allowed)", asy
     browserClose: async () => false,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     cdpReadyTimeoutMs: 1000,
   });
 
@@ -2672,7 +2668,6 @@ test("fresh production launches require and verify the pinned CloakBrowser SHA-2
     browserClose: async () => false,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     cdpReadyTimeoutMs: 1000,
   });
 
@@ -2824,7 +2819,6 @@ test("start injects cookies before navigating startup URLs", async () => {
     },
     ensureCookies: async () => { events.push("ensureCookies"); return { injected: true }; },
     navigate: async (_ws, urls) => { events.push(`navigate:${urls.join(",")}`); },
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     killPid: async () => {},
@@ -2867,7 +2861,6 @@ test("per-launch headless mode skips address-bar search provider setup", async (
     },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
@@ -2900,7 +2893,6 @@ test("search provider failure keeps launch healthy and retries next time", async
     ensureSearchProvider: async () => { attempts++; throw new Error("settings unavailable"); },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
@@ -2948,7 +2940,6 @@ test("start opens the platform home page (deferred) when the caller passes no UR
     fetch: f.fetchFn,
     ensureCookies: async () => { events.push("ensureCookies"); return { injected: true }; },
     navigate: async (_ws, urls) => { events.push(`navigate:${urls.join(",")}`); },
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     killPid: async () => {},
@@ -2976,7 +2967,6 @@ test("standalone Telegram launch preserves the historical Web K fallback", async
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: false }),
     navigate: async (_ws, urls) => { navigated.push(urls); },
-    labelWindow: async () => {},
     killPid: async () => {},
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
@@ -3108,7 +3098,6 @@ test("start persists provisional ownership before spawn and CDP readiness", asyn
     },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     findProfileDirHolderPids: async () => [],
     isPidAlive: () => true,
     cdpReadyTimeoutMs: 1000,
@@ -3179,7 +3168,6 @@ test("stop-start-stop preserves generation order and tears down the queued repla
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     browserClose: async () => false,
@@ -3406,7 +3394,6 @@ test("a replacement start waits for the full in-flight stop and keeps the new la
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     browserClose: async () => false,
     killPid: async (pid) => {
       killEntered();
@@ -3453,7 +3440,6 @@ test("concurrent stop calls share one destructive teardown", async () => {
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     browserClose: async () => false,
     killPid: async (pid) => {
       killCalls++;
@@ -3538,7 +3524,6 @@ test("failed start tree-kills only an exact owned process and never uses the raw
     fetch: async () => ({ ok: false, json: async () => ({}) }),
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: (pid) => pid === 8123 && ownedAlive,
     findOwnedBrowserPids: async () => ownedAlive ? [8123] : [],
     killPid: async (pid) => { treeKilled.push(pid); ownedAlive = false; },
@@ -3567,7 +3552,6 @@ test("failed start retains launch ownership when its exact process scan is incon
     fetch: async () => ({ ok: false, json: async () => ({}) }),
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: () => true,
     findOwnedBrowserPids: async () => null,
     killPid: async () => { throw new Error("must not kill without exact identity"); },
@@ -3595,7 +3579,6 @@ test("failed start retains launch ownership when an exact kill reports but the p
     fetch: async () => ({ ok: false, json: async () => ({}) }),
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: (pid) => pid === 8123,
     findOwnedBrowserPids: async () => [8123],
     killPid: async (pid) => { killed.push(pid); }, // simulated taskkill exit-0 without death
@@ -3759,7 +3742,6 @@ test("same-manager stop never kills a recycled SpawnedProcess PID when exact own
     browserClose: async () => false,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
   });
   await launcher.start("k1d0cd11");
   cdpAlive = false;
@@ -3791,7 +3773,6 @@ test("same-manager stop kills a different exact owner, never the recycled Spawne
     browserClose: async () => false,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
   });
   await launcher.start("k1d0cd11");
   cdpAlive = false;
@@ -3823,7 +3804,6 @@ test("graceful CDP close still exact-kills an owned process that survived after 
     killPid: async (pid) => { killed.push(pid); ownedAlive = false; },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
   });
   await launcher.start("k1d0cd11");
 
@@ -3858,7 +3838,6 @@ test("a stop succeeds when a dashboard poll clears the same closed launch first"
     killPid: async () => { throw new Error("must not force-kill a closed browser"); },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
   });
   await launcher.start("k1d0cd11");
 
@@ -3896,7 +3875,6 @@ test("a forced stop succeeds when a dashboard poll clears the same dead launch f
     },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
   });
   await launcher.start("k1d0cd11");
 
@@ -4338,6 +4316,39 @@ test("Linux cleanup never signals a recycled stored PID or a changed group leade
   store.close();
 });
 
+test("a Local browser on macOS stops after its last window closes, as on Windows and Linux", async () => {
+  const run = async (hostPlatform: NodeJS.Platform, opts: LaunchStartOptions = {}, pagesComeBack = false) => {
+    const store = seeded();
+    const f = fleet();
+    let pages: Array<{ type: string }> = [{ type: "page" }];
+    const fetch: FetchFn = async (url) => url.endsWith("/json/list")
+      ? { ok: true, json: async () => pages }
+      : f.fetchFn(url);
+    const logs: string[] = [];
+    const launcher = newLauncher(store, f, [], undefined, undefined, {
+      hostPlatform, hostArch: hostPlatform === "darwin" ? "arm64" : "x64", fetch, windowCheckMs: 20, log: (m) => logs.push(m),
+    });
+    await launcher.start("k1d0cd11", [], opts);
+    await Bun.sleep(150);
+    expect(store.getLaunch("k1d0cd11")).not.toBeNull(); // a window is open: nothing happens
+    pages = [{ type: "service_worker" }];
+    if (pagesComeBack) { await Bun.sleep(30); pages = [{ type: "page" }]; }
+    for (let i = 0; i < 60 && store.getLaunch("k1d0cd11"); i++) await Bun.sleep(10);
+    const running = store.getLaunch("k1d0cd11") !== null;
+    if (running) await launcher.stop("k1d0cd11");
+    store.close();
+    return { running, logged: logs.filter((m) => m.includes("last browser window closed")).length };
+  };
+  expect(await run("darwin")).toEqual({ running: false, logged: 1 });
+  // A script that closes every page and opens a new one keeps its browser.
+  expect((await run("darwin", {}, true)).running).toBe(true);
+  // Windows and Linux end the browser themselves; Cloud saves and stops it; remote mode restores its own session.
+  expect((await run("win32")).running).toBe(true);
+  expect((await run("darwin", { keepAliveWithoutWindows: true })).running).toBe(true);
+  expect((await run("darwin", { restoreLocalSession: false })).running).toBe(true);
+  expect((await run("darwin", { headless: true })).running).toBe(true);
+}, 30_000);
+
 test("hasPageTargets distinguishes a background-only browser", async () => {
   const store = seeded();
   store.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9333, ws: "ws://x", startedAt: 1 });
@@ -4538,6 +4549,81 @@ test("removeUserDataDir refuses ids that escape the data root (path-traversal sa
   store.close();
 });
 
+test("resetUserData deletes a closed profile's whole dir, refuses unsafe or open ones, and keeps the shared components", async () => {
+  const store = seeded();
+  const f = fleet();
+  const root = join(tmpdir(), `cloak-newid-${process.pid}`);
+  const dataRoot = join(root, "profiles");
+  const runtime = join(root, "runtime");
+  // A leaked browser still holds the dir; it is reaped before any file goes.
+  let holders = [4242];
+  const killed: string[] = [];
+  const launcher = new Launcher({
+    store,
+    binaryPath: join(runtime, "chrome"),
+    dataRoot,
+    spawn: f.spawn,
+    fetch: f.fetchFn,
+    ensureCookies: async () => ({ injected: false }),
+    findProfileDirHolderPids: async () => holders,
+    killPid: async (pid) => {
+      killed.push(`${pid}:${existsSync(join(dataRoot, "k1d0cd11", "Default", "History"))}`);
+      holders = [];
+    },
+    cdpReadyTimeoutMs: 500,
+  });
+  const components = join(runtime, "WidevineCdm", "4.10");
+  mkdirSync(components, { recursive: true });
+  const profileDir = join(dataRoot, "k1d0cd11");
+  for (const rel of ["Default/Network", "Default/IndexedDB", "Default/Service Worker", "Default/Cache"]) {
+    mkdirSync(join(profileDir, rel), { recursive: true });
+  }
+  writeFileSync(join(profileDir, "Default", "Network", "Cookies"), "logged-in");
+  writeFileSync(join(profileDir, "Default", "History"), "visits");
+
+  await expect(launcher.resetUserData("../escape")).rejects.toThrow();
+  store.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://x", startedAt: 1 });
+  await expect(launcher.resetUserData("k1d0cd11")).rejects.toThrow("close the profile");
+  expect(existsSync(join(profileDir, "Default", "Network", "Cookies"))).toBe(true);
+
+  store.clearLaunch("k1d0cd11");
+  // A profile named after the Cloud folder would hold every Cloud profile; one that differs only in case shares this folder.
+  const cloudDir = join(dataRoot, "cloud-cache", "cloud1");
+  mkdirSync(cloudDir, { recursive: true });
+  store.upsertProfile({ ...store.getProfile("k1d0cd11")!, id: "cloud-cache" });
+  await expect(launcher.resetUserData("cloud-cache")).rejects.toThrow("unsafe");
+  expect(existsSync(cloudDir)).toBe(true);
+  store.upsertProfile({ ...store.getProfile("k1d0cd11")!, id: "K1D0CD11" });
+  await expect(launcher.resetUserData("k1d0cd11")).rejects.toThrow("letter case");
+  expect(killed).toEqual([]);
+  expect(existsSync(join(profileDir, "Default", "Network", "Cookies"))).toBe(true);
+  store.trashProfile("K1D0CD11");
+  await expect(launcher.resetUserData("k1d0cd11")).rejects.toThrow("letter case");
+  store.deleteProfile("K1D0CD11");
+
+  await launcher.resetUserData("k1d0cd11");
+  expect(killed).toEqual(["4242:true"]);
+  expect(existsSync(profileDir)).toBe(false);
+  expect(existsSync(components)).toBe(true);
+
+  // The New identity marker lives in the profile's folder, so a reset or a deleted folder forgets it.
+  const token = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  expect(launcher.newIdentityApplied("k1d0cd11", token)).toBe(false);
+  launcher.recordNewIdentity("k1d0cd11", token);
+  expect(launcher.newIdentityApplied("k1d0cd11", token)).toBe(true);
+  expect(launcher.newIdentityApplied("k1d0cd11", "0f8fad5b-d9cb-469f-a165-70867728950e")).toBe(false);
+  expect(launcher.newIdentityApplied("cloud-cache", token)).toBe(false);
+  expect(() => launcher.recordNewIdentity("cloud-cache", token)).toThrow("unsafe");
+  await launcher.resetUserData("k1d0cd11");
+  expect(launcher.newIdentityApplied("k1d0cd11", token)).toBe(false);
+  // Only a missing marker means "not applied"; a marker it cannot read throws, so nothing is deleted.
+  mkdirSync(join(profileDir, ".aliasmode-new-identity"), { recursive: true });
+  expect(() => launcher.newIdentityApplied("k1d0cd11", token)).toThrow();
+
+  rmSync(root, { recursive: true, force: true });
+  store.close();
+});
+
 test("start() repairs a corrupt Preferences but leaves a valid one (and the session) intact", async () => {
   const store = seeded(); // id=k1d0cd11
   const f = fleet();
@@ -4561,7 +4647,6 @@ test("start() repairs a corrupt Preferences but leaves a valid one (and the sess
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     killPid: async () => {},
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
@@ -4595,7 +4680,6 @@ test("start() repairs an array-root Preferences before persisting proxied WebRTC
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     killPid: async () => {},
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
@@ -4631,7 +4715,6 @@ test("start() maps an unknown preparation failure to a fixed safe category", asy
     },
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     killPid: async () => {},
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
@@ -4709,7 +4792,6 @@ test("start() clears an unclean-exit's stale Singleton lock and resets the Crash
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     killPid: async () => {},
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
@@ -4746,7 +4828,7 @@ test("start() resets a crash-corrupted profile's volatile storage after an uncle
   const launcher = new Launcher({
     store, binaryPath: "/fake/cloak", dataRoot, portProbe: () => true,
     spawn: f.spawn, fetch: f.fetchFn, ensureCookies: async () => ({ injected: false }),
-    navigate: async () => {}, labelWindow: async () => {}, killPid: async () => {},
+    navigate: async () => {}, killPid: async () => {},
     browserClose: async () => false, cdpReadyTimeoutMs: 1000,
     resetStorageOnUncleanExit: true,
   });
@@ -4772,7 +4854,7 @@ test("start() leaves volatile storage intact when resetStorageOnUncleanExit is o
   const launcher = new Launcher({
     store, binaryPath: "/fake/cloak", dataRoot, portProbe: () => true,
     spawn: f.spawn, fetch: f.fetchFn, ensureCookies: async () => ({ injected: false }),
-    navigate: async () => {}, labelWindow: async () => {}, killPid: async () => {},
+    navigate: async () => {}, killPid: async () => {},
     browserClose: async () => false, cdpReadyTimeoutMs: 1000,
     // resetStorageOnUncleanExit defaults to false → standalone mode never discards local session state
   });
@@ -4794,7 +4876,7 @@ test("start() does NOT reset storage on a CLEAN exit, even with resetStorageOnUn
   const launcher = new Launcher({
     store, binaryPath: "/fake/cloak", dataRoot, portProbe: () => true,
     spawn: f.spawn, fetch: f.fetchFn, ensureCookies: async () => ({ injected: false }),
-    navigate: async () => {}, labelWindow: async () => {}, killPid: async () => {},
+    navigate: async () => {}, killPid: async () => {},
     browserClose: async () => false, cdpReadyTimeoutMs: 1000,
     resetStorageOnUncleanExit: true,
   });
@@ -4827,7 +4909,7 @@ test("start() does NOT reset volatile storage on an unclean exit when the launch
   const launcher = new Launcher({
     store, binaryPath: "/fake/cloak", dataRoot, portProbe: () => true,
     spawn: f.spawn, fetch: f.fetchFn, ensureCookies: async () => ({ injected: false }),
-    navigate: async () => {}, labelWindow: async () => {}, killPid: async () => {},
+    navigate: async () => {}, killPid: async () => {},
     browserClose: async () => false, cdpReadyTimeoutMs: 1000,
     resetStorageOnUncleanExit: true, // mode is on...
   });
@@ -4857,54 +4939,6 @@ test("buildWindowLabel formats name + serial, with fallbacks", () => {
   expect(buildWindowLabel("acct", null)).toBe("acct — "); // serial unknown → no number
 });
 
-test("start() labels the window with '<name> · #<serial> — '", async () => {
-  const store = seeded(); // SAMPLE: id=k1d0cd11, name=acct
-  const f = fleet();
-  const spawnedArgs: string[][] = [];
-  let labeled: { ws: string; label: string } | null = null;
-  const launcher = new Launcher({
-    store,
-    binaryPath: "/fake/cloak",
-    dataRoot: testDataRoot(store),
-    portProbe: () => true,
-    spawn: (bin, args) => { spawnedArgs.push(args); return f.spawn(bin, args); },
-    fetch: f.fetchFn,
-    ensureCookies: async () => ({ injected: false }),
-    navigate: async () => {},
-    labelWindow: async (ws, label) => { labeled = { ws, label }; },
-    killPid: async () => {},
-    browserClose: async () => false,
-    cdpReadyTimeoutMs: 1000,
-  });
-  await launcher.start("k1d0cd11");
-  const serial = store.getSerial("k1d0cd11");
-  expect(labeled).not.toBeNull();
-  expect(labeled!.label).toBe(`acct · #${serial} — `);
-  store.close();
-});
-
-test("a thrown window labeler never fails the launch (best-effort)", async () => {
-  const store = seeded();
-  const f = fleet();
-  const launcher = new Launcher({
-    store,
-    binaryPath: "/fake/cloak",
-    dataRoot: testDataRoot(store),
-    portProbe: () => true,
-    spawn: f.spawn,
-    fetch: f.fetchFn,
-    ensureCookies: async () => ({ injected: false }),
-    navigate: async () => {},
-    labelWindow: async () => { throw new Error("CDP down"); },
-    killPid: async () => {},
-    browserClose: async () => false,
-    cdpReadyTimeoutMs: 1000,
-  });
-  const r = await launcher.start("k1d0cd11"); // must resolve despite the labeler throwing
-  expect(typeof r.port).toBe("number");
-  store.close();
-});
-
 test("window opens at 65% width / 90% height by default (tall & narrow, not full-screen)", async () => {
   const store = seeded(); // SAMPLE resolution=1680*1050
   const f = fleet();
@@ -4927,15 +4961,14 @@ test("windowWidthScale / windowHeightScale control the launched window size", as
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: false }),
     navigate: async () => {},
-    labelWindow: async () => {},
     killPid: async () => {},
     browserClose: async () => false,
-    windowWidthScale: 0.6,
+    windowWidthScale: 0.7,
     windowHeightScale: 1.0,
     cdpReadyTimeoutMs: 1000,
   });
   await launcher.start("k1d0cd11");
-  expect(spawnedArgs[0]).toContain("--window-size=1008,1050"); // 1680*0.6, 1050*1.0 (above the 800 width floor)
+  expect(spawnedArgs[0]).toContain("--window-size=1176,1050"); // 1680*0.7, 1050*1.0 (above the 1024 width floor)
   store.close();
 });
 
@@ -4965,7 +4998,10 @@ test("buildArgs floors the window width so small-resolution profiles aren't an u
   const small = { ...store.getProfile("k1d0cd11")!, screenWidth: 1366, screenHeight: 768 };
   const launcher = new Launcher({ store, binaryPath: "/fake", spawn: f.spawn, fetch: f.fetchFn, ensureCookies: async () => ({ injected: true }) });
   const args = launcher.buildArgs(small, 9333, "/data", []);
-  expect(args).toContain("--window-size=888,691"); // round(1366*0.65) x round(768*0.9)
+  // round(1366*0.65) = 888 is under the 1024 floor; height round(768*0.9).
+  expect(args).toContain("--window-size=1024,691");
+  const wide = { ...small, screenWidth: 1920, screenHeight: 1080 };
+  expect(launcher.buildArgs(wide, 9334, "/data", [])).toContain("--window-size=1248,972");
   store.close();
 });
 
@@ -4994,7 +5030,6 @@ test("a spawner that proves the browser never started fails immediately with a s
     fetch: async () => ({ ok: false, json: async () => ({}) }),
     ensureCookies: async () => ({ injected: true }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: async () => [],
     findProfileDirHolderPids: async () => [],
@@ -5025,7 +5060,6 @@ test("a healthy CDP endpoint still wins over a late spawn-failure report", async
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: true }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
@@ -5077,7 +5111,6 @@ test("a fresh launch reaps a leaked holder of the profile dir before spawning", 
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: true }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     // A browser from an earlier run still holds this profile's user-data dir.
@@ -5120,7 +5153,6 @@ test("a fresh launch refuses to spawn while a leaked profile-dir holder survives
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: true }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [4242],
@@ -5157,7 +5189,6 @@ test("a first launch skips the holder scan for a new profile directory", async (
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: true }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => {
@@ -5194,7 +5225,6 @@ test("a fresh launch refuses to spawn after an inconclusive profile-dir scan", a
     fetch: f.fetchFn,
     ensureCookies: async () => ({ injected: true }),
     navigate: async () => {},
-    labelWindow: async () => {},
     isPidAlive: f.isPidAlive,
     findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => null,
@@ -5232,7 +5262,7 @@ test("a fingerprint probe that throws does not fail the launch", async () => {
     isPidAlive: f.isPidAlive, findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
     ensureCookies: async () => ({ injected: true }),
-    navigate: async () => {}, labelWindow: async () => {},
+    navigate: async () => {},
     killPid: async (pid) => f.killPid(pid),
     browserClose: async () => false, cdpReadyTimeoutMs: 1000,
     captureFingerprint: async () => {
@@ -5254,7 +5284,7 @@ test("a successful probe persists a sample on the profile", async () => {
     isPidAlive: f.isPidAlive, findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
     ensureCookies: async () => ({ injected: true }),
-    navigate: async () => {}, labelWindow: async () => {},
+    navigate: async () => {},
     killPid: async (pid) => f.killPid(pid),
     browserClose: async () => false, cdpReadyTimeoutMs: 1000,
     captureFingerprint: async () => ({ canvasHash: "a3f19c8e", hardwareConcurrency: 8 }),
@@ -5278,7 +5308,7 @@ test("a launch verifies the profile against an imported attestation", async () =
     isPidAlive: f.isPidAlive, findOwnedBrowserPids: f.findOwnedBrowserPids,
     findProfileDirHolderPids: async () => [],
     ensureCookies: async () => ({ injected: true }),
-    navigate: async () => {}, labelWindow: async () => {},
+    navigate: async () => {},
     killPid: async (pid) => f.killPid(pid),
     browserClose: async () => false, cdpReadyTimeoutMs: 1000,
     captureFingerprint: async () => ({ canvasHash: "deadbeef" }),
@@ -5325,7 +5355,7 @@ test("a stopped Chromium 155 profile shares its components beside the browser; C
   const run = async (engine: "aliasmode" | "cloakbrowser") => {
     const store = new ProfileStore(":memory:");
     const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     const profile = engine === "aliasmode" ? chromium155 : cloakbrowser;
     store.upsertProfile(profile);
     const runtimes = join(testDataRoot(store), "runtimes");
@@ -5362,9 +5392,12 @@ test("a stopped Chromium 155 profile shares its components beside the browser; C
 test("at app start, stopped Chromium 155 profiles share their components; CloakBrowser profiles keep theirs", async () => {
   const store = new ProfileStore(":memory:");
   const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
-  const { chromiumRuntime: _runtime, ...cloak } = buildNewProfile({ engine: "chromium" }, () => false);
+  const { chromiumRuntime: _runtime, identity: _identity, ...cloak } = buildNewProfile({ engine: "chromium" }, () => false);
   store.upsertProfile(chromium155);
   store.upsertProfile(cloak);
+  // A Cloud profile never opened here has no folder: the sweep skips it without a log line.
+  const neverOpened = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
+  store.upsertProfile(neverOpened);
   const runtimes = join(testDataRoot(store), "runtimes");
   const executable = aliasmodeChromiumExecutable(runtimes, "win32");
   mkdirSync(join(executable, ".."), { recursive: true });
@@ -5390,7 +5423,8 @@ test("at app start, stopped Chromium 155 profiles share their components; CloakB
   });
   launcher.prefetchBrowserRuntimes(store.listProfiles());
   for (let i = 0; i < 100 && !logs.some((line) => line.startsWith("Chromium 155 components shared")); i++) await Bun.sleep(10);
-  expect(logs.find((line) => line.startsWith("Chromium 155 components shared"))).toContain(": 1 stopped profiles checked");
+  expect(logs.find((line) => line.startsWith("Chromium 155 components shared"))).toContain(": 2 stopped profiles checked");
+  expect(logs.filter((line) => line.includes("sharing Chromium components failed"))).toEqual([]);
   expect(existsSync(join(executable, "..", "WidevineCdm", "manifest.json"))).toBe(true);
   expect(existsSync(join(testDataRoot(store), chromium155.id, "WidevineCdm"))).toBe(false);
   expect(existsSync(join(testDataRoot(store), chromium155.id, "component_crx_cache"))).toBe(false);
@@ -5403,7 +5437,7 @@ test("Chromium 155 keeps WebGL without a graphics card, sharp pages on scaled Wi
   const launchArgs = async (hostPlatform: NodeJS.Platform, engine: "aliasmode" | "cloakbrowser") => {
     const store = new ProfileStore(":memory:");
     const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     const profile = engine === "aliasmode" ? chromium155 : cloakbrowser;
     store.upsertProfile(profile);
     const f = fleet();
@@ -5436,7 +5470,7 @@ test("AliasMode Chromium starts without the missing Google API keys bar; CloakBr
   const launchEnv = async (engine: "aliasmode" | "cloakbrowser") => {
     const store = new ProfileStore(":memory:");
     const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     const profile = engine === "aliasmode" ? chromium155 : cloakbrowser;
     store.upsertProfile(profile);
     const f = fleet();
@@ -5530,7 +5564,7 @@ test("Chromium 155 on a scaled Windows display reports the screen in CSS pixels,
   ) => {
     const store = new ProfileStore(":memory:");
     const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode", screen }, () => false);
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     store.upsertProfile(engine === "aliasmode" ? chromium155 : cloakbrowser);
     if (options.storedAvailableScreen) {
       store.saveObservedFingerprint(chromium155.id, { availableScreen: options.storedAvailableScreen }, null);
@@ -5563,7 +5597,7 @@ test("Chromium 155 on a scaled Windows display reports the screen in CSS pixels,
   };
 
   expect(await launch("win32", "aliasmode", "1920x1080", 1.25)).toEqual({
-    args: ["--window-size=998,778", "--fingerprint-screen-width=1536", "--fingerprint-screen-height=864", "--force-device-scale-factor=1.25"],
+    args: ["--window-size=1024,778", "--fingerprint-screen-width=1536", "--fingerprint-screen-height=864", "--force-device-scale-factor=1.25"],
     areas: [{ left: 0, top: 0, width: 1536, height: 864 }],
     // The watcher reads window bounds rounded at that scale.
     scales: [1.25],
@@ -5588,14 +5622,12 @@ test("Chromium 155 on a scaled Windows display reports the screen in CSS pixels,
   ]);
 });
 
-test("Chromium 155 names its window with a launch switch instead of a page title script", async () => {
+test("only Chromium 155 gets a window label and taskbar badge, through launch switches", async () => {
   const launch = async (hostPlatform: NodeJS.Platform, engine: "aliasmode" | "cloakbrowser") => {
     const store = new ProfileStore(":memory:");
     const chromium155 = { ...buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false), name: "sophie" };
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     store.upsertProfile(engine === "aliasmode" ? chromium155 : cloakbrowser);
-    const label = buildWindowLabel("sophie", profileDisplayNo(undefined, store.getSerial(chromium155.id)));
-    const scripted: string[] = [];
     const spawnedArgs: string[][] = [];
     const launcher = newLauncher(store, fleet(), spawnedArgs, undefined, undefined, {
       hostPlatform,
@@ -5603,40 +5635,28 @@ test("Chromium 155 names its window with a launch switch instead of a page title
       chromiumRuntimeRoot: "/fake/runtimes",
       ensureAliasmodeChromium: async () => "/fake/runtimes/chromium-155/chrome.exe",
       captureFingerprint: async () => null,
-      labelWindow: async (_ws, text) => { scripted.push(text); },
     });
     await launcher.start(chromium155.id);
     await launcher.stop(chromium155.id);
     store.close();
-    return { label, scripted, switches: spawnedArgs[0]!.filter((arg) => arg.startsWith("--aliasmode-window-label=")) };
+    return spawnedArgs[0]!.filter((arg) => arg.startsWith("--aliasmode-window-label=") || arg.startsWith("--aliasmode-window-badge="));
   };
 
-  const native = await launch("win32", "aliasmode");
-  expect(native.label).toBe("sophie · #1 — ");
   // The engine adds the trailing space itself; Windows would strip it from a switch value.
-  expect(native.switches).toEqual(["--aliasmode-window-label=sophie · #1 —"]);
-  expect(native.scripted).toEqual([]);
-  // AliasMode's own Linux and Mac builds take the same switch.
-  for (const host of ["linux", "darwin"] as const) {
-    const own = await launch(host, "aliasmode");
-    expect(own.switches).toEqual(["--aliasmode-window-label=sophie · #1 —"]);
-    expect(own.scripted).toEqual([]);
+  for (const host of ["win32", "linux", "darwin"] as const) {
+    expect(await launch(host, "aliasmode")).toEqual(["--aliasmode-window-label=sophie · #1 \u2014", "--aliasmode-window-badge=1"]);
   }
-  // CloakBrowser on Windows has no such switch, so it keeps the page script.
-  const cloak = await launch("win32", "cloakbrowser");
-  expect(cloak.switches).toEqual([]);
-  expect(cloak.scripted).toEqual([cloak.label]);
-  // On Mac CloakBrowser has no switch, and pages could read a title script.
-  const mac = await launch("darwin", "cloakbrowser");
-  expect(mac.switches).toEqual([]);
-  expect(mac.scripted).toEqual([]);
+  // CloakBrowser has no such switch and a title script is visible to pages, so its windows go unlabeled.
+  for (const host of ["win32", "linux", "darwin"] as const) {
+    expect(await launch(host, "cloakbrowser")).toEqual([]);
+  }
 });
 
 test("a Cloud launch of Chromium 155 keeps the browser after its last window; other launches do not", async () => {
   const launch = async (hostPlatform: NodeJS.Platform, engine: "aliasmode" | "cloakbrowser", keepAliveWithoutWindows?: boolean) => {
     const store = new ProfileStore(":memory:");
     const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     store.upsertProfile(engine === "aliasmode" ? chromium155 : cloakbrowser);
     const spawnedArgs: string[][] = [];
     const launcher = newLauncher(store, fleet(), spawnedArgs, undefined, undefined, {
@@ -5673,7 +5693,7 @@ test("a Windows profile of Chromium 155 on Linux gets the Windows font pack thro
   ) => {
     const store = new ProfileStore(":memory:");
     const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode", platformOs }, () => false);
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     store.upsertProfile(engine === "aliasmode" ? chromium155 : cloakbrowser);
     const f = fleet();
     const envs: Array<Record<string, string> | undefined> = [];
@@ -5724,6 +5744,44 @@ test("a Windows profile of Chromium 155 on Linux gets the Windows font pack thro
     .rejects.toEqual(new BrowserLaunchError("preflight", "firefox_fonts_download"));
 });
 
+test("AliasMode Chromium gets a location near the proxy exit, closed loopback ports and its media table on Windows and Linux; CloakBrowser and the Mac build get none", async () => {
+  const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
+  const launch = async (engine: "aliasmode" | "cloakbrowser", profileProxy: typeof proxy | null, hostPlatform: NodeJS.Platform = "win32") => {
+    const store = new ProfileStore(":memory:");
+    const own = { ...buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false), proxy: profileProxy };
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = own;
+    store.upsertProfile(engine === "aliasmode" ? own : cloakbrowser);
+    const spawnedArgs: string[][] = [];
+    const exit = { timezone: own.timezone, ip: "203.0.113.7", latitude: 40.7128, longitude: -74.006, cityLevel: true };
+    const launcher = newLauncher(store, fleet(), spawnedArgs, undefined, undefined, {
+      hostPlatform,
+      hostArch: hostPlatform === "darwin" ? "arm64" : "x64",
+      chromiumRuntimeRoot: "/fake/runtimes",
+      ensureAliasmodeChromium: async () => "/fake/runtimes/chromium-155/chrome.exe",
+      chromiumSandboxBlocked: () => false,
+      captureFingerprint: async () => null,
+      lookupExitLocation: async () => exit,
+    });
+    await launcher.start(own.id);
+    await launcher.stop(own.id);
+    store.close();
+    return { own, exit, args: spawnedArgs[0]!.filter((arg) => /^--(fingerprint-geolocation|aliasmode-closed-loopback-ports|fingerprint-media-catalogue)=/.test(arg)) };
+  };
+  const proxied = await launch("aliasmode", proxy);
+  const geo = profileGeolocation(proxied.exit, proxied.own.timezone, proxied.own.fingerprintSeed)!;
+  expect(proxied.args.shift()).toBe("--fingerprint-media-catalogue=2");
+  expect(proxied.args[0]).toBe(`--fingerprint-geolocation=${geo.latitude},${geo.longitude},${geo.accuracy}`);
+  expect(proxied.args[1]).toMatch(/^--aliasmode-closed-loopback-ports=50400,9333-9999,(\d+,)*3389,5900-5903,5938-5939,7070$/);
+  // Without a proxy the engine keeps its own answer; the ports stay closed.
+  expect((await launch("aliasmode", null)).args).toEqual(["--fingerprint-media-catalogue=2", "--aliasmode-closed-loopback-ports=50400,9333-9999,3389,5900-5903,5938-5939,7070"]);
+  expect((await launch("cloakbrowser", proxy)).args).toEqual([]);
+  expect((await launch("aliasmode", proxy, "linux")).args).toHaveLength(3);
+  // The macOS 159 build has none of these switches yet; even a profile with the second table gets none.
+  const mac = await launch("aliasmode", proxy, "darwin");
+  expect(mac.own.identity?.mediaCatalogue).toBe(2);
+  expect(mac.args).toEqual([]);
+});
+
 test("Chromium 155 shows the proxy exit IP to WebRTC; CloakBrowser does not", async () => {
   const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
   const launch = async (
@@ -5734,7 +5792,7 @@ test("Chromium 155 shows the proxy exit IP to WebRTC; CloakBrowser does not", as
   ) => {
     const store = new ProfileStore(":memory:");
     const chromium155 = { ...buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false), proxy: profileProxy };
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     store.upsertProfile(engine === "aliasmode" ? chromium155 : cloakbrowser);
     const asked: unknown[] = [];
     const spawnedArgs: string[][] = [];
@@ -5790,7 +5848,7 @@ test("every proxied Chromium launch takes the proxy exit's timezone, and no answ
       ...buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false), proxy, timezone: "Europe/London",
       ...(timezoneManual ? { timezoneManual: true } : {}),
     };
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     store.upsertProfile(engine === "aliasmode" ? chromium155 : cloakbrowser);
     const f = fleet();
     const spawnedArgs: string[][] = [];
@@ -5826,11 +5884,87 @@ test("every proxied Chromium launch takes the proxy exit's timezone, and no answ
   }
 });
 
+test("a proxied Chromium launch moves the default language to the proxy exit's, and keeps a typed language or the saved one without an answer", async () => {
+  const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
+  const launch = async (locale: string, exit: ExitLocation | null) => {
+    const store = new ProfileStore(":memory:");
+    const chromium155 = { ...buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false), proxy, timezone: "Asia/Kolkata", locale };
+    store.upsertProfile(chromium155);
+    const spawnedArgs: string[][] = [];
+    const launcher = newLauncher(store, fleet(), spawnedArgs, undefined, undefined, {
+      hostPlatform: "win32",
+      hostArch: "x64",
+      chromiumRuntimeRoot: "/fake/runtimes",
+      ensureAliasmodeChromium: async () => "/fake/runtimes/chromium-155/chrome.exe",
+      chromiumSandboxBlocked: () => false,
+      captureFingerprint: async () => null,
+      lookupExitLocation: async () => exit,
+    });
+    await launcher.start(chromium155.id);
+    await launcher.stop(chromium155.id);
+    const { timezone, locale: stored } = store.getProfile(chromium155.id)!;
+    store.close();
+    return { timezone, locale: stored, flags: spawnedArgs[0]!.filter((arg) => /^--fingerprint-(timezone|locale)=/.test(arg)) };
+  };
+  const paris = { timezone: "Europe/Paris", country: "FR", ip: "203.0.113.7" };
+  // A profile made in India has the language of its timezone, so behind a French proxy it reads French.
+  expect(await launch("hi-IN", paris))
+    .toEqual({ timezone: "Europe/Paris", locale: "fr-FR", flags: ["--fingerprint-timezone=Europe/Paris", "--fingerprint-locale=fr-FR"] });
+  expect((await launch("hi-IN", { timezone: "Europe/Paris", ip: "203.0.113.7" })).locale).toBe("fr-FR");
+  // A language the user typed stays, and so do both when the exit does not answer.
+  expect(await launch("en-GB", paris))
+    .toEqual({ timezone: "Europe/Paris", locale: "en-GB", flags: ["--fingerprint-timezone=Europe/Paris", "--fingerprint-locale=en-GB"] });
+  expect(await launch("hi-IN", null))
+    .toEqual({ timezone: "Asia/Kolkata", locale: "hi-IN", flags: ["--fingerprint-timezone=Asia/Kolkata", "--fingerprint-locale=hi-IN"] });
+});
+
+const PROXY_TIMEZONE_PROXY = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
+const PROXY_TIMEZONE_PARIS = { timezone: "Europe/Paris", country: "FR", ip: "203.0.113.7" };
+// "opens" is the timezone the browser gets. "warns" is whether the open result tells the user the lookup failed.
+const PROXY_TIMEZONE_ROWS: Array<{ name: string; saved: Record<string, unknown>; answers: Array<ExitLocation | null>; opens: string; warns?: boolean; asked?: number }> = [
+  { name: "this computer's timezone and no answer opens with a warning", saved: { timezone: "Antarctica/Troll" }, answers: [], opens: "Antarctica/Troll", warns: true, asked: 2 },
+  { name: "no saved timezone and no answer opens with a warning", saved: { timezone: "" }, answers: [], opens: "", warns: true, asked: 2 },
+  { name: "no answer at first and Paris on the second try opens on Paris", saved: { timezone: "Antarctica/Troll" }, answers: [null, PROXY_TIMEZONE_PARIS], opens: "Europe/Paris", asked: 2 },
+  { name: "another computer's timezone and no answer opens unchanged", saved: { timezone: "Europe/Paris" }, answers: [], opens: "Europe/Paris" },
+  { name: "a typed timezone and no answer opens unchanged", saved: { timezone: "Antarctica/Troll", timezoneManual: true }, answers: [], opens: "Antarctica/Troll" },
+  { name: "no proxy opens unchanged and nothing is looked up", saved: { timezone: "Antarctica/Troll", proxy: null }, answers: [], opens: "Antarctica/Troll", asked: 0 },
+];
+const PROXY_TIMEZONE_CASES = (["aliasmode", "cloakbrowser"] as const)
+  .flatMap((engine) => PROXY_TIMEZONE_ROWS.map((row) => [`${engine}: ${row.name}`, engine, row] as const));
+
+test.each(PROXY_TIMEZONE_CASES)("proxied launch, %s", async (_name, engine, row) => {
+  const store = new ProfileStore(":memory:");
+  const chromium155 = { ...buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false), proxy: PROXY_TIMEZONE_PROXY, ...row.saved };
+  const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
+  const profile = engine === "aliasmode" ? chromium155 : cloakbrowser;
+  store.upsertProfile(profile);
+  const spawnedArgs: string[][] = [];
+  const answers: Array<ExitLocation | null> = [...row.answers];
+  let asked = 0;
+  // darwin: win32 saves the display scale before the lookup, which the unchanged-profile check would see.
+  const launcher = newLauncher(store, fleet(), spawnedArgs, undefined, undefined, {
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: "/fake/runtimes",
+    ensureAliasmodeChromium: async () => "/fake/runtimes/chromium-155/chrome.exe",
+    chromiumSandboxBlocked: () => false,
+    captureFingerprint: async () => null,
+    lookupExitLocation: async () => { asked++; return answers.shift() ?? null; },
+  });
+  const result = await launcher.start(profile.id);
+  expect(typeof result.warning).toBe(row.warns ? "string" : "undefined");
+  if (row.opens) expect(spawnedArgs[0]!.filter((arg) => arg.startsWith("--fingerprint-timezone="))).toEqual([`--fingerprint-timezone=${row.opens}`]);
+  expect(store.getProfile(profile.id)!.timezone).toBe(row.opens);
+  await launcher.stop(profile.id);
+  if (row.asked !== undefined) expect(asked).toBe(row.asked);
+  store.close();
+});
+
 test("a headed Chromium 155 window is kept on the profile's available screen until the browser stops", async () => {
   const watched = async (engine: "aliasmode" | "cloakbrowser", headless: boolean) => {
     const store = new ProfileStore(":memory:");
     const chromium155 = buildNewProfile({ chromiumRuntime: "aliasmode", screen: "1440x900" }, () => false);
-    const { chromiumRuntime: _runtime, ...cloakbrowser } = chromium155;
+    const { chromiumRuntime: _runtime, identity: _identity, ...cloakbrowser } = chromium155;
     store.upsertProfile(engine === "aliasmode" ? chromium155 : cloakbrowser);
     const calls: Array<{ ws: string; area: unknown }> = [];
     let stops = 0;
@@ -6143,4 +6277,64 @@ test("Chromium 155 beta is refused on unsupported hosts before any download", as
   launcher.prefetchBrowserRuntimes([profile]);
   expect(downloads).toBe(0);
   store.close();
+});
+
+test("on a computer that draws in software, AliasMode Chromium shows the host's renderer, no noise, and the profile's text bucket", async () => {
+  const launch = async (hostPlatform: NodeJS.Platform, platformOs: string, software: boolean | undefined) => {
+    const store = new ProfileStore(":memory:");
+    const profile = buildNewProfile({ chromiumRuntime: "aliasmode", platformOs }, () => false);
+    store.upsertProfile(profile);
+    const f = fleet();
+    const spawned: Array<{ args: string[]; env?: Record<string, string> }> = [];
+    const probed: string[] = [];
+    const launcher = newLauncher(store, f, [], undefined, undefined, {
+      hostPlatform,
+      hostArch: "x64",
+      chromiumRuntimeRoot: join(testDataRoot(store), "runtimes"),
+      ensureAliasmodeChromium: async () => "/fake/runtimes/chromium-159/chrome",
+      chromiumSandboxBlocked: () => false,
+      captureFingerprint: async () => null,
+      softwareRendering: async (kind, executable, hostOs) => { probed.push(`${kind} ${hostOs}`); return software; },
+      spawn: (bin, args, env) => {
+        spawned.push({ args, env });
+        return f.spawn(bin, args);
+      },
+    });
+    try {
+      await launcher.start(profile.id);
+      await launcher.stop(profile.id);
+    } finally {
+      store.close();
+    }
+    return { ...spawned[0]!, probed, seed: profile.fingerprintSeed };
+  };
+  const features = (args: string[]) => args.find((arg) => arg.startsWith("--disable-features="));
+
+  const linux = await launch("linux", "linux", true);
+  expect(linux.probed).toEqual(["chromium linux"]);
+  expect(linux.args).toContain("--fingerprint-gpu-host");
+  expect(linux.args).not.toContain("--fingerprint-noise");
+  expect(linux.args.some((arg) => arg.startsWith("--fingerprint-anchor"))).toBe(false);
+  expect(features(linux.args)).toBe("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,AllowSwiftShaderFallback");
+  const bucket = textBucket(linux.seed, "linux")!;
+  expect(linux.env?.FONTCONFIG_FILE).toEndWith(`${bucket.id}.conf`);
+  expect(readFileSync(linux.env!.FONTCONFIG_FILE!, "utf8")).toBe(textBucketFontconfig(bucket, process.env.FONTCONFIG_FILE || undefined));
+
+  const windows = await launch("win32", "windows", true);
+  expect(windows.args).toContain("--fingerprint-gpu-host");
+  for (const arg of ["--ignore-gpu-blocklist", "--disable-accelerated-2d-canvas", "--disable-gpu-rasterization"]) expect(windows.args).toContain(arg);
+  expect(windows.args.filter((arg) => arg.startsWith("--text-"))).toEqual(chromiumTextBucketArgs(textBucket(windows.seed, "windows")));
+  expect(windows.env?.FONTCONFIG_FILE).toBeUndefined();
+
+  // A GPU, an unknown answer, or a persona of another OS: the launch is as before.
+  for (const [host, os, software] of [["win32", "windows", false], ["win32", "windows", undefined], ["linux", "windows", true]] as const) {
+    const other = await launch(host, os, software);
+    expect(other.args).toContain("--fingerprint-noise");
+    expect(other.args).not.toContain("--fingerprint-gpu-host");
+    expect(other.args.some((arg) => arg.startsWith("--text-"))).toBe(false);
+    expect(features(other.args)).toBe("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials");
+    if (host === "win32") expect(other.args).toContain("--ignore-gpu-blocklist");
+    expect(other.args).not.toContain("--disable-gpu-rasterization");
+  }
+  expect((await launch("linux", "windows", true)).probed).toEqual([]);
 });

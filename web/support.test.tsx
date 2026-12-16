@@ -19,12 +19,25 @@ import {
   paymentBonusCents,
   snoozePrompt,
   supportBonusCents,
+  amountForTier,
+  tierForAmount,
   tierProgress,
   usd,
   type PromptState,
 } from "./support.tsx";
+import { refuseCardPayment, resetCardRefusal } from "./store.tsx";
 import { cancelSupportMonthly, createSupport, fetchSupport, SupportRequestError } from "./api.ts";
 import type { Supporter } from "../contracts/cloud-v1.ts";
+
+test("a tier card picks its price as the amount and the chosen amount selects its card", () => {
+  expect(amountForTier(1000)).toEqual({ preset: 1000 });
+  expect(amountForTier(5000)).toEqual({ preset: 5000 });
+  expect(amountForTier(50000)).toEqual({ custom: "500" });
+  expect(tierForAmount(DEFAULT_TIERS, 500)).toBeNull();
+  expect(tierForAmount(DEFAULT_TIERS, 2500)).toBe("supporter");
+  expect(tierForAmount(DEFAULT_TIERS, 20000)).toBe("sponsor");
+  expect(tierForAmount(DEFAULT_TIERS, 50000)).toBe("partner");
+});
 
 const realFetch = globalThis.fetch;
 const memory = new Map<string, string>();
@@ -165,6 +178,15 @@ test("a member pays once by card or crypto, never from the balance", () => {
   expect(html).toContain("Support with $25<");
   expect(html).toContain("· +$7.50 bonus credits");
   expect(html).toContain("One-time payment. AliasMode stays free for everyone.");
+});
+
+test("after NobleProxy refuses a card, support offers crypto (and the balance) but no card", () => {
+  refuseCardPayment(undefined);
+  const html = panel({ balanceCents: 3000 });
+  resetCardRefusal();
+  expect(html).not.toContain(">Card</button>");
+  expect(html).toContain('aria-checked="true" class="active">Crypto</button>');
+  expect(html).toContain(">Balance");
 });
 
 test("the owner can pay from the balance, which earns no bonus", () => {

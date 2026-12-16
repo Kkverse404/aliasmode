@@ -21,6 +21,7 @@ import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.
 import { isForbiddenRemoteServerHost, isLoopbackServerHost, isPrivateOrReservedHost, isTunFakeIp } from "./mihomo-uri.ts";
 import { isMihomoProxy } from "./proxy.ts";
 import { resolvePublicIpsViaDoh, startMihomoRelay, type MihomoRelayOptions } from "./mihomo-runtime.ts";
+import { detectSystemProxy, isLoopbackHost, matchesBypass, type SystemProxy } from "./system-proxy.ts";
 import type { ProxySpec } from "./types.ts";
 
 export interface UpstreamProxy {
@@ -43,6 +44,8 @@ export interface RelayOptions {
    *  manager restart, since the running browser's `--proxy-server` still points at the old port. */
   port?: number;
   log?: (msg: string) => void;
+  /** Finds this computer's proxy software; tests inject it. */
+  detectSystemProxy?: () => SystemProxy | null;
 }
 
 const MAX_HEAD = 64 * 1024; // cap a request/response head so a never-terminating head can't grow unbounded
@@ -93,6 +96,118 @@ function createPendingClientBuffer(client: net.Socket, initial: Buffer): Pending
 }
 
 type TrackSocket = (socket: net.Socket) => net.Socket;
+/** Gives a connected socket to the upstream proxy; the socket closes with `client`. */
+type DialUpstream = (client: net.Socket, timeoutMs?: number) => Promise<net.Socket>;
+
+/** How long a direct connection to the upstream proxy may take when proxy software can be used instead. */
+const DIRECT_DIAL_TIMEOUT_MS = 3000;
+const HOP_TIMEOUT_MS = 10_000;
+/** Upstream proxies that last needed the proxy software, so later connections skip the direct wait. */
+const chained = new Set<string>();
+
+function tcpConnect(host: string, port: number, onSocket: (socket: net.Socket) => void, timeoutMs?: number): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host, port });
+    onSocket(socket);
+    const timer = timeoutMs ? setTimeout(() => fail(new Error(`connection to ${host}:${port} timed out`)), timeoutMs) : undefined;
+    const fail = (error: Error) => { clearTimeout(timer); socket.destroy(); reject(error); };
+    const onClose = () => fail(new Error(`connection to ${host}:${port} closed`));
+    socket.once("error", fail);
+    socket.once("close", onClose);
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      socket.off("error", fail);
+      socket.off("close", onClose);
+      resolve(socket);
+    });
+  });
+}
+
+/** Reach the upstream proxy through the proxy software on this computer: one HTTP CONNECT hop. */
+async function connectThroughHop(
+  hop: SystemProxy,
+  up: UpstreamProxy,
+  onSocket: (socket: net.Socket) => void,
+): Promise<net.Socket> {
+  const socket = await tcpConnect(hop.host, hop.port, onSocket, HOP_TIMEOUT_MS);
+  const target = `${up.host.includes(":") ? `[${up.host}]` : up.host}:${up.port}`;
+  // SystemProxy.auth is the URL-encoded `user:password` of a proxy URL.
+  const auth = hop.auth ? Buffer.from(hop.auth.split(":").map(decodeURIComponent).join(":")).toString("base64") : null;
+  socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth ? `Proxy-Authorization: Basic ${auth}\r\n` : ""}\r\n`);
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const done = (error?: Error) => {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("error", done);
+      socket.off("close", onClose);
+      if (error) { socket.destroy(); reject(error); } else resolve(socket);
+    };
+    const timer = setTimeout(() => done(new Error("the system proxy timed out")), HOP_TIMEOUT_MS);
+    const onClose = () => done(new Error("the system proxy closed the connection"));
+    const onData = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end === -1) {
+        if (buf.length > MAX_HEAD) done(new Error("the system proxy sent an oversized answer"));
+        return;
+      }
+      // The status code stays out of the message: the proxy check reads a 407 in a log line as
+      // the upstream proxy's own login failure.
+      if (!/^HTTP\/1\.\d 2\d\d/.test(buf.toString("latin1", 0, end))) return done(new Error("the system proxy did not open the tunnel"));
+      // Bytes past the answer belong to the upstream proxy; the next reader gets them first.
+      socket.pause();
+      if (buf.length > end + 4) socket.unshift(buf.subarray(end + 4));
+      done();
+    };
+    socket.on("data", onData);
+    socket.once("error", done);
+    socket.once("close", onClose);
+  });
+}
+
+/**
+ * Connect to the upstream proxy. Without proxy software on this computer (or for a loopback or
+ * bypass-listed upstream) this is one direct connection, as before. With it, a direct connection
+ * that fails or gets no answer makes this and later connections go through the proxy software.
+ * Either way the browser's traffic leaves only through the upstream proxy.
+ */
+async function dialUpstream(
+  up: UpstreamProxy,
+  detect: () => SystemProxy | null,
+  track: TrackSocket,
+  client: net.Socket,
+  timeoutMs?: number,
+): Promise<net.Socket> {
+  const onSocket = (socket: net.Socket) => {
+    track(socket);
+    // Covers a browser that gives up before the upstream proxy is reached.
+    client.once("close", () => socket.destroy());
+  };
+  const hop = detect();
+  if (!hop || isLoopbackHost(up.host) || matchesBypass(up.host, hop.bypass)) return tcpConnect(up.host, up.port, onSocket, timeoutMs);
+  const key = `${up.host.toLowerCase()}:${up.port}`;
+  if (!chained.has(key)) {
+    try {
+      const socket = await tcpConnect(up.host, up.port, onSocket, DIRECT_DIAL_TIMEOUT_MS);
+      // A reset or a close before the first answer byte is how a filtered network often fails.
+      const unanswered = () => { if (socket.bytesRead === 0) chained.add(key); };
+      socket.once("error", unanswered);
+      socket.once("end", unanswered);
+      return socket;
+    } catch (error) {
+      if (client.destroyed) throw error;
+    }
+  }
+  try {
+    const socket = await connectThroughHop(hop, up, onSocket);
+    chained.add(key);
+    return socket;
+  } catch (error) {
+    chained.delete(key); // try direct first again next time
+    throw error;
+  }
+}
 
 /** Start a loopback relay for any ProxySpec: Mihomo sidecar for advanced/chained/isolated nodes, light TCP relay otherwise. */
 export function startProxyRelayForSpec(
@@ -133,7 +248,9 @@ export function startProxyRelay(up: UpstreamProxy, opts: RelayOptions = {}): Pro
     socket.once("close", () => sockets.delete(socket));
     return socket;
   };
-  const server = net.createServer((client) => handleClient(track(client), up, auth, log, track));
+  const detect = opts.detectSystemProxy ?? detectSystemProxy;
+  const dial: DialUpstream = (client, timeoutMs) => dialUpstream(up, detect, track, client, timeoutMs);
+  const server = net.createServer((client) => handleClient(track(client), up, auth, log, dial));
   server.on("error", (e) => log(`proxy relay server error: ${e.message}`));
   return new Promise((resolve, reject) => {
     const onErr = (e: Error) => reject(e);
@@ -162,7 +279,7 @@ function handleClient(
   up: UpstreamProxy,
   auth: string | null,
   log: (m: string) => void,
-  track: TrackSocket,
+  dial: DialUpstream,
 ): void {
   client.on("error", () => client.destroy());
   let buf = Buffer.alloc(0);
@@ -178,8 +295,8 @@ function handleClient(
     const rest = buf.subarray(headEnd + 4); // bytes already past the head (a plain-HTTP body, usually empty)
     const pending = createPendingClientBuffer(client, rest);
     const firstLine = head.split("\r\n")[0] ?? "";
-    if (/^CONNECT\s/i.test(firstLine)) connectTunnel(client, up, auth, firstLine, pending, log, track);
-    else plainHttp(client, up, auth, head, pending, log, track);
+    if (/^CONNECT\s/i.test(firstLine)) connectTunnel(client, up, auth, firstLine, pending, log, dial);
+    else plainHttp(client, up, auth, head, pending, log, dial);
   };
   client.on("data", onData);
 }
@@ -277,66 +394,65 @@ function connectTunnel(
   firstLine: string,
   pending: PendingClientBuffer,
   log: (m: string) => void,
-  track: TrackSocket,
+  dial: DialUpstream,
 ): void {
   const target = firstLine.split(/\s+/)[1] ?? ""; // "host:port"
   if (up.type === "socks5") {
-    void connectSocksTunnel(client, up, target, pending, log, track);
+    void connectSocksTunnel(client, up, target, pending, log, dial);
     return;
   }
-  void (async () => {
-    let resolvedTarget: ValidatedUpstreamTarget;
-    try {
-      resolvedTarget = await resolveSafeUpstreamTarget(up.host);
-    } catch (e) {
-      log(`upstream CONNECT error for ${target}: ${e instanceof Error ? e.message : e}`);
-      pending.cancel();
-      client.destroy();
+  // dial() also covers a browser abandoning CONNECT before the upstream has
+  // replied: the streams are not piped yet, so normal pipe end-propagation does
+  // not exist and the upstream socket otherwise survives the client.
+  dial(client).then((upSock) => httpConnectTunnel(client, upSock, auth, target, pending, log), (e) => {
+    log(`upstream CONNECT error for ${target}: ${e.message}`);
+    pending.cancel();
+    client.destroy();
+  });
+}
+
+function httpConnectTunnel(
+  client: net.Socket,
+  upSock: net.Socket,
+  auth: string | null,
+  target: string,
+  pending: PendingClientBuffer,
+  log: (m: string) => void,
+): void {
+  upSock.on("error", (e) => { log(`upstream CONNECT error for ${target}: ${e.message}`); pending.cancel(); client.destroy(); });
+  upSock.write([
+    `CONNECT ${target} HTTP/1.1`,
+    `Host: ${target}`,
+    ...(auth ? [`Proxy-Authorization: ${auth}`] : []),
+    "",
+    "",
+  ].join("\r\n"));
+  let rbuf = Buffer.alloc(0);
+  const onUpData = (chunk: Buffer) => {
+    rbuf = Buffer.concat([rbuf, chunk]);
+    const end = rbuf.indexOf("\r\n\r\n");
+    if (end === -1) {
+      if (rbuf.length > MAX_HEAD) { pending.cancel(); client.destroy(); upSock.destroy(); }
       return;
     }
-    if (client.destroyed) { pending.cancel(); return; }
-    const upSock = track(connectValidatedUpstream(resolvedTarget, up.port));
-    upSock.on("error", (e) => { log(`upstream CONNECT error for ${target}: ${e.message}`); client.destroy(); });
-    client.on("error", () => upSock.destroy());
-    // In particular, cover a browser abandoning CONNECT before the upstream has
-    // replied: the streams are not piped yet, so normal pipe end-propagation does
-    // not exist and the upstream socket otherwise survives the client.
-    client.once("close", () => upSock.destroy());
-    upSock.on("connect", () => {
-      const headers = [
-        `CONNECT ${target} HTTP/1.1`,
-        `Host: ${target}`,
-        ...(auth ? [`Proxy-Authorization: ${auth}`] : []),
-        "",
-        "",
-      ];
-      upSock.write(headers.join("\r\n"));
-    });
-    let rbuf = Buffer.alloc(0);
-    const onUpData = (chunk: Buffer) => {
-      rbuf = Buffer.concat([rbuf, chunk]);
-      const end = rbuf.indexOf("\r\n\r\n");
-      if (end === -1) {
-        if (rbuf.length > MAX_HEAD) { client.destroy(); upSock.destroy(); }
-        return;
-      }
-      upSock.removeListener("data", onUpData);
-      const status = (rbuf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "");
-      if (!/\s2\d\d\s/.test(status)) { // not 2xx (e.g. 407) → auth/connect failed
-        log(`upstream refused CONNECT ${target}: ${status}`);
-        client.destroy();
-        upSock.destroy();
-        return;
-      }
-      client.write("HTTP/1.1 200 Connection established\r\n\r\n");
-      const extra = rbuf.subarray(end + 4); // any tunnel bytes that arrived with the response
-      if (extra.length) client.write(extra);
-      upSock.pipe(client);
-      pending.flushAndPipe(upSock);
-    };
-    upSock.on("data", onUpData);
-    upSock.on("close", () => client.destroy());
-  })();
+    upSock.removeListener("data", onUpData);
+    const status = (rbuf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "");
+    if (!/\s2\d\d\s/.test(status)) { // not 2xx (e.g. 407) → auth/connect failed
+      log(`upstream refused CONNECT ${target}: ${status}`);
+      pending.cancel();
+      client.destroy();
+      upSock.destroy();
+      return;
+    }
+    client.write("HTTP/1.1 200 Connection established\r\n\r\n");
+    const extra = rbuf.subarray(end + 4); // any tunnel bytes that arrived with the response
+    if (extra.length) client.write(extra);
+    upSock.pipe(client);
+    pending.flushAndPipe(upSock);
+  };
+  upSock.on("data", onUpData);
+  upSock.resume(); // a socket that came through the proxy software arrives paused
+  upSock.on("close", () => { pending.cancel(); client.destroy(); });
 }
 
 function parseAuthority(raw: string, defaultPort: number): { host: string; port: number } {
@@ -370,22 +486,21 @@ async function connectSocksTunnel(
   target: string,
   pending: PendingClientBuffer,
   log: (m: string) => void,
-  track: TrackSocket,
+  dial: DialUpstream,
 ): Promise<void> {
   let upSock: net.Socket | undefined;
   try {
     const destination = parseAuthority(target, 443);
     client.once("close", () => upSock?.destroy());
     client.on("error", () => upSock?.destroy());
-    const resolvedTarget = await resolveSafeUpstreamTarget(up.host);
     if (client.destroyed) { pending.cancel(); return; }
     upSock = await openSocks5Tunnel(
       socksSpec(up),
       destination.host,
       destination.port,
       10_000,
-      (socket) => { upSock = track(socket); },
-      () => connectValidatedUpstream(resolvedTarget, up.port),
+      (socket) => { upSock = socket; },
+      () => dial(client, 10_000),
     );
     if (client.destroyed) {
       pending.cancel();
@@ -417,10 +532,10 @@ function plainHttp(
   head: string,
   pending: PendingClientBuffer,
   log: (m: string) => void,
-  track: TrackSocket,
+  dial: DialUpstream,
 ): void {
   if (up.type === "socks5") {
-    void plainHttpViaSocks(client, up, head, pending, log, track);
+    void plainHttpViaSocks(client, up, head, pending, log, dial);
     return;
   }
   const lines = head.split("\r\n");
@@ -438,27 +553,14 @@ function plainHttp(
     "",
   ].join("\r\n");
 
-  void (async () => {
-    let resolvedTarget: ValidatedUpstreamTarget;
-    try {
-      resolvedTarget = await resolveSafeUpstreamTarget(up.host);
-    } catch (e) {
-      log(`upstream HTTP error: ${e instanceof Error ? e.message : e}`);
-      client.destroy();
-      return;
-    }
-    if (client.destroyed) { pending.cancel(); return; }
-    const upSock = track(connectValidatedUpstream(resolvedTarget, up.port));
+  dial(client).then((upSock) => {
     upSock.on("error", (e) => { log(`upstream HTTP error: ${e.message}`); pending.cancel(); client.destroy(); });
-    client.on("error", () => upSock.destroy());
-    client.once("close", () => upSock.destroy());
-    upSock.on("connect", () => {
-      upSock.write(rebuilt);
-      upSock.pipe(client);
-      pending.flushAndPipe(upSock);
-    });
-    upSock.on("close", () => client.destroy());
-  })();
+    upSock.on("close", () => { pending.cancel(); client.destroy(); });
+    upSock.write(rebuilt);
+    upSock.pipe(client);
+    pending.flushAndPipe(upSock);
+    upSock.resume();
+  }, (e) => { log(`upstream HTTP error: ${e.message}`); pending.cancel(); client.destroy(); });
 }
 
 async function plainHttpViaSocks(
@@ -467,7 +569,7 @@ async function plainHttpViaSocks(
   head: string,
   pending: PendingClientBuffer,
   log: (m: string) => void,
-  track: TrackSocket,
+  dial: DialUpstream,
 ): Promise<void> {
   let upSock: net.Socket | undefined;
   try {
@@ -497,15 +599,14 @@ async function plainHttpViaSocks(
     ].join("\r\n");
     client.once("close", () => upSock?.destroy());
     client.on("error", () => upSock?.destroy());
-    const resolvedTarget = await resolveSafeUpstreamTarget(up.host);
     if (client.destroyed) return;
     upSock = await openSocks5Tunnel(
       socksSpec(up),
       destination.host,
       destination.port,
       10_000,
-      (socket) => { upSock = track(socket); },
-      () => connectValidatedUpstream(resolvedTarget, up.port),
+      (socket) => { upSock = socket; },
+      () => dial(client, 10_000),
     );
     if (client.destroyed) {
       upSock.destroy();

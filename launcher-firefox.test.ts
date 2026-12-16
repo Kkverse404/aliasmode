@@ -3,18 +3,30 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { firefoxLaunchConfig, firefoxStartupPrefs, graphicsIdentity } from "./firefox-config.ts";
+import { firefoxLaunchConfig as launchConfigFor, firefoxStartupPrefs, graphicsIdentity, hostPersonaOs, syncFirefoxTimezone } from "./firefox-config.ts";
+
+/** The config the launcher sends for a launch on a computer of this platform (the fixture's default is Windows). */
+const firefoxLaunchConfig = (...args: Parameters<typeof launchConfigFor>) => {
+  const filled: unknown[] = [...args, ...Array(Math.max(0, 9 - args.length)).fill(undefined)];
+  filled[9] ??= hostPersonaOs(HOST);
+  return launchConfigFor(...(filled as Parameters<typeof launchConfigFor>));
+};
+let HOST: NodeJS.Platform = "win32";
 import { FIREFOX_FONT_PACKS, firefoxFontPackPrefs, type FirefoxFontPack } from "./firefox-fonts.ts";
+import { firefoxTextBucketPrefs, textBucket, textBucketFontconfig } from "./real-variation.ts";
 import { Launcher, BrowserLaunchError, decodeMozLz4, type HostProcessSnapshot, type LauncherOptions } from "./launcher.ts";
 import { FirefoxOwnerError } from "./firefox-runtime.ts";
+import { profileGeolocation } from "./geoip.ts";
 import { ProfileStore } from "./store.ts";
 import type { Profile } from "./types.ts";
 
 const cleanup: Array<() => void> = [];
 const LABEL = "Firefox profile · #1";
+const WINDOW = { text: LABEL, badge: "1" };
 afterEach(() => { for (const run of cleanup.splice(0).reverse()) run(); });
 
 function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
+  HOST = hostPlatform;
   const root = mkdtempSync(join(tmpdir(), "aliasmode-firefox-launch-"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const store = new ProfileStore(":memory:");
@@ -35,7 +47,7 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
   let launches = 0;
   let receivedConfig: unknown;
   let receivedPrefs: unknown;
-  let labeled = 0;
+  let receivedFontconfig: string | undefined;
   let startupPreferences = "";
   let browserExecutable = "/fake/firefox.exe";
   let ownerExecutable = "node";
@@ -52,10 +64,9 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
   });
   const options: LauncherOptions = {
     store, dataRoot: root, chromiumRuntimeRoot: join(root, "runtimes"), firefoxBinaryPath: "/fake/firefox.exe", unsafeDisableIdentityGates: true,
-    enforceHostCompatibility: true, hostPlatform, hostArch, captureFingerprint: async () => null,
+    enforceHostCompatibility: true, hostPlatform, hostArch, hostTimezone: "Antarctica/Troll", captureFingerprint: async () => null,
     navigate: async (_endpoint, urls) => { navigated.push([...urls]); }, ensureCookies: async () => ({ injected: false }),
     addNativeSessionCookies: async () => ({ injected: false }),
-    labelWindow: async () => { labeled++; },
     applySession: async () => {}, log: () => {},
     ensureFirefoxFontPack: async (packRoot, pack) => {
       fontPacks.push(pack);
@@ -72,6 +83,7 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
         expect(store.getLaunch(profile.id)?.firefoxOwner?.generation).toBe(reservation.generation);
         receivedConfig = args.config;
         receivedPrefs = args.prefs;
+        receivedFontconfig = args.fontconfigFile;
         startupPreferences = readFileSync(join(args.userDataDir, "user.js"), "utf8");
         ownerAlive = true;
         await hooks?.onSpawn?.({ ...reservation, pid: 201, browserPid: 0 });
@@ -95,7 +107,11 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
   };
   return {
     store, profile: store.getProfile(profile.id)!, options, killed, launcher: new Launcher(options),
-    launches: () => launches, config: () => receivedConfig, prefs: () => receivedPrefs, labeled: () => labeled,
+    launches: () => launches,
+    // The ports differ at each launch (the relay's), so tests of the rest of the config see it without them.
+    config: () => { const { "aliasmode:closedLoopbackPorts": _ports, ...rest } = receivedConfig as Record<string, unknown>; return rest; },
+    closedPorts: () => (receivedConfig as Record<string, unknown>)["aliasmode:closedLoopbackPorts"], prefs: () => receivedPrefs,
+    fontconfigFile: () => receivedFontconfig,
     startupPreferences: () => startupPreferences, navigated, fontPacks,
     failFontPacks: (error?: Error) => { fontPackFailure = error; },
     setProcessPaths: (browser: string, owner: string) => {
@@ -104,6 +120,7 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
     },
     crashOwner: () => { ownerAlive = false; reachable = false; },
     closeNativeWindow: () => { hasPages = false; },
+    openNativeWindow: () => { hasPages = true; },
     setSnapshotIncomplete: (value: boolean) => { snapshotIncomplete = value; },
   };
 }
@@ -114,12 +131,12 @@ test("Firefox launches one saved persona and retains ownership across manager re
   expect(opened.ws.startsWith("firefox://")).toBe(true);
   expect(opened.ws).not.toContain("a".repeat(64));
   // The launch adds the per-profile seed, voices, devices and window label; the saved identity stays as it was.
-  expect(f.config()).toEqual(firefoxLaunchConfig(f.profile, LABEL));
-  expect(f.config()).toMatchObject({ "aliasmode:windowLabel": LABEL, "voices:blockIfNotDefined": true, "mediaDevices:enabled": true });
+  expect(f.config()).toEqual(firefoxLaunchConfig(f.profile, WINDOW));
+  // A Windows persona on a Windows computer sends no voice list: the engine shows the real voices.
+  expect(f.config()).toMatchObject({ "aliasmode:windowLabel": LABEL, "aliasmode:windowBadge": "1", "mediaDevices:enabled": true });
+  expect(f.config()).not.toHaveProperty("voices");
   expect(f.prefs()).toEqual({ ...firefoxStartupPrefs(f.profile), "network.proxy.type": 0 });
   expect(f.store.getProfile(f.profile.id)!.firefox!.config).not.toHaveProperty("audio:seed");
-  // The engine shows the label in the native title, so no page script rewrites document.title.
-  expect(f.labeled()).toBe(0);
   expect(f.store.getLaunch(f.profile.id)?.engine).toBe("firefox");
   const restarted = new Launcher(f.options);
   expect(await restarted.start(f.profile.id)).toEqual({ ...opened, nativeSessionRestored: false, reattached: true });
@@ -158,7 +175,7 @@ test("a proxied Firefox launch gives the engine the proxy exit IP for WebRTC, an
   for (const exitIp of ["203.0.113.7", null]) {
     const f = fixture();
     const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
-    f.store.upsertProfile({ ...f.profile, proxy });
+    f.store.upsertProfile({ ...f.profile, proxy, timezone: "Europe/London" });
     const profile = f.store.getProfile(f.profile.id)!;
     const asked: unknown[] = [];
     const launcher = new Launcher({
@@ -167,7 +184,11 @@ test("a proxied Firefox launch gives the engine the proxy exit IP for WebRTC, an
     });
     await launcher.start(profile.id);
     expect(asked).toEqual(exitIp ? [proxy] : [proxy, proxy]);
-    expect(f.config()).toEqual(firefoxLaunchConfig(profile, LABEL, undefined, exitIp ?? undefined));
+    // The exit is known only to its timezone here, so the location is near London, the zone's city.
+    const geolocation = exitIp ? profileGeolocation({ timezone: "Europe/London" }, "Europe/London", profile.fingerprintSeed)! : undefined;
+    expect(f.config()).toEqual(firefoxLaunchConfig(profile, WINDOW, undefined, exitIp ?? undefined, undefined, undefined, undefined, geolocation));
+    if (geolocation) expect(Math.abs(geolocation.latitude - 51.5083)).toBeLessThan(0.05);
+    else expect(f.config()).not.toHaveProperty("geolocation:latitude");
     expect((f.config() as Record<string, unknown>)["webrtc:ipv4"]).toBe(exitIp ?? undefined);
     expect(f.store.getProfile(profile.id)!.firefox!.config).not.toHaveProperty("webrtc:ipv4");
     expect(await launcher.stop(profile.id)).toBe(true);
@@ -197,9 +218,49 @@ test("a proxied Firefox launch saves the proxy exit's timezone in its config, an
   }
 });
 
+test("a proxied Firefox launch moves the default language to the proxy exit's, and keeps a typed language or the saved one without an answer", async () => {
+  const paris = { timezone: "Europe/Paris", country: "FR", ip: "203.0.113.7" };
+  const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
+  for (const [locale, exit, expected] of [
+    ["hi-IN", paris, { timezone: "Europe/Paris", locale: "fr-FR" }],
+    ["en-GB", paris, { timezone: "Europe/Paris", locale: "en-GB" }],
+    ["hi-IN", null, { timezone: "Asia/Kolkata", locale: "hi-IN" }],
+  ] as const) {
+    const f = fixture();
+    const saved = { ...f.profile, proxy, timezone: "Asia/Kolkata", locale };
+    syncFirefoxTimezone(saved);
+    f.store.upsertProfile(saved);
+    const launcher = new Launcher({ ...f.options, lookupExitLocation: async () => exit });
+    await launcher.start(f.profile.id);
+    expect(f.store.getProfile(f.profile.id)).toMatchObject(expected);
+    // The engine starts with the same language the profile stores.
+    expect(f.config()).toMatchObject({ timezone: expected.timezone, "navigator.language": expected.locale, "locale:language": expected.locale.split("-")[0] });
+    expect(f.prefs()).toMatchObject({ "intl.locale.requested": expected.locale });
+    expect(await launcher.stop(f.profile.id)).toBe(true);
+  }
+});
+
+test("a proxied Firefox profile whose timezone is this computer's opens with a warning when the proxy exit does not answer", async () => {
+  const f = fixture();
+  const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
+  const firefox = { ...f.profile.firefox!, config: { ...f.profile.firefox!.config, timezone: "Antarctica/Troll" } };
+  f.store.upsertProfile({ ...f.profile, proxy, timezone: "Antarctica/Troll", firefox });
+  const asked: unknown[] = [];
+  const launcher = new Launcher({
+    ...f.options,
+    lookupExitLocation: async (spec) => { asked.push(spec); return null; },
+  });
+  const result = await launcher.start(f.profile.id);
+  expect(typeof result.warning).toBe("string");
+  expect(asked).toEqual([proxy, proxy]);
+  expect(f.launches()).toBe(1);
+  expect(f.store.getProfile(f.profile.id)!.timezone).toBe("Antarctica/Troll");
+  expect(await launcher.stop(f.profile.id)).toBe(true);
+});
+
 test.each([false, true])("legacy Firefox keeps its old digest until confirmed close (stale=%s)", async (stale) => {
   const f = fixture();
-  const legacyConfig = { version: 1 as const, runtimeVersion: "156.0.1-beta.36", config: { "navigator.userAgent": "Mozilla/5.0 Firefox/156.0" } };
+  const legacyConfig = { version: 1 as const, runtimeVersion: "159.0-beta.43", config: { "navigator.userAgent": "Mozilla/5.0 Firefox/159.0" } };
   (f.store as any).db.query("UPDATE profiles SET locale = '', firefox_config_json = ? WHERE id = ?")
     .run(JSON.stringify(legacyConfig), f.profile.id);
   const legacy = f.store.getProfile(f.profile.id)!;
@@ -227,7 +288,7 @@ test.each([false, true])("legacy Firefox keeps its old digest until confirmed cl
   const completed = f.store.getProfile(legacy.id)!;
   expect(completed.locale).toBe("en-US");
   expect(completed.firefox!.config.fonts).toBeArray();
-  expect(f.config()).toEqual(firefoxLaunchConfig(completed, LABEL));
+  expect(f.config()).toEqual(firefoxLaunchConfig(completed, WINDOW));
   expect(f.store.getLaunch(legacy.id)!.personaDigest).not.toBe(oldDigest);
   expect(f.launches()).toBe(2);
   expect(await restarted.stop(legacy.id)).toBe(true);
@@ -344,7 +405,7 @@ test("Firefox supports Darwin arm64, Darwin x64 and Linux x64 personas without c
     const savedConfig = structuredClone(f.profile.firefox!);
     const opened = await f.launcher.start(f.profile.id);
     // A Windows persona on these computers reads the Windows font pack.
-    expect(f.config()).toEqual(firefoxLaunchConfig(f.profile, LABEL, join(f.options.chromiumRuntimeRoot!, "firefox-fonts", "windows", "fonts")));
+    expect(f.config()).toEqual(firefoxLaunchConfig(f.profile, WINDOW, join(f.options.chromiumRuntimeRoot!, "firefox-fonts", "windows", "fonts")));
     expect(f.store.getLaunch(f.profile.id)?.firefoxOwner).toMatchObject({ pid: 201, browserPid: 202 });
     const restarted = new Launcher(f.options);
     expect(await restarted.start(f.profile.id)).toEqual({ ...opened, nativeSessionRestored: false, reattached: true });
@@ -368,7 +429,7 @@ test("an Intel Mac asks its GPU vendor once for macOS profiles and shows a card 
   const profile = f.store.getProfile(f.profile.id)!;
   await launcher.start(profile.id);
   expect(asked).toBe(1);
-  expect(f.config()).toEqual(firefoxLaunchConfig(profile, LABEL, undefined, undefined, { vendor: "amd" }));
+  expect(f.config()).toEqual(firefoxLaunchConfig(profile, WINDOW, undefined, undefined, { vendor: "amd" }));
   expect((f.config() as Record<string, unknown>)["webGl:vendor"]).toBe("ATI Technologies Inc.");
   expect(await launcher.stop(profile.id)).toBe(true);
 });
@@ -384,14 +445,14 @@ test("a Firefox window opens inside a display smaller than the profile's screen,
   ] as const) {
     const launcher = new Launcher({ ...f.options, hostAvail });
     await launcher.start(profile.id);
-    expect(f.config()).toEqual(firefoxLaunchConfig(profile, LABEL, undefined, undefined, undefined, hostAvail));
+    expect(f.config()).toEqual(firefoxLaunchConfig(profile, WINDOW, undefined, undefined, undefined, hostAvail));
     expect(f.config()).toMatchObject({ "screen.width": 1920, "screen.height": 1080, "window.outerWidth": window[0], "window.outerHeight": window[1] });
     expect(await launcher.stop(profile.id)).toBe(true);
   }
   // A display that holds the screen leaves the launch as it was.
   const launcher = new Launcher({ ...f.options, hostAvail: { width: 2560, height: 1392 } });
   await launcher.start(profile.id);
-  expect(f.config()).toEqual(firefoxLaunchConfig(profile, LABEL));
+  expect(f.config()).toEqual(firefoxLaunchConfig(profile, WINDOW));
   expect(await launcher.stop(profile.id)).toBe(true);
   expect(f.store.getProfile(profile.id)!.firefox).toEqual(profile.firefox);
 });
@@ -814,7 +875,7 @@ test("a Firefox profile of another OS opens with that OS's font pack", async () 
   await f.launcher.start(profile.id);
   expect(f.fontPacks).toEqual([FIREFOX_FONT_PACKS.macos]);
   const fontsDir = join(f.options.chromiumRuntimeRoot!, "firefox-fonts", "macos", "fonts");
-  expect(f.config()).toEqual(firefoxLaunchConfig(profile, LABEL, fontsDir));
+  expect(f.config()).toEqual(firefoxLaunchConfig(profile, WINDOW, fontsDir));
   expect(f.config()).toMatchObject({ "aliasmode:fontsDir": fontsDir });
   expect(f.prefs()).toEqual({ ...firefoxStartupPrefs(profile, "win32", "x64"), ...firefoxFontPackPrefs(fontsDir, "win32"), "network.proxy.type": 0 });
   // The profile gets the stock fonts of macOS, not the ones of this Windows computer.
@@ -928,5 +989,106 @@ test("Firefox with authenticated SOCKS5 proxy starts a loopback relay and record
     expect(JSON.stringify(launch.persona)).not.toContain("ff-user");
   } finally {
     await f.launcher.stop(f.profile.id);
+  }
+});
+
+test("tray selects the exact tab in the current Firefox launch", async () => {
+  const f = fixture();
+  const runtime = f.options.firefoxRuntime!;
+  let selected: unknown;
+  const launcher = new Launcher({
+    ...f.options,
+    firefoxRuntime: {
+      ...runtime,
+      call: async (owner, operation, payload, options) => {
+        if (operation === "list-tabs") return ["a", "b"].map(id => ({ id, url: "https://example.org/mail", title: "Mail" })) as any;
+        if (operation === "bring-to-front") selected = payload;
+        return runtime.call!(owner, operation, payload, options);
+      },
+    },
+  });
+  try {
+    await launcher.start(f.profile.id);
+    const [group] = await launcher.listTrayTabs();
+    expect(group!.tabs.map(tab => tab.id)).toEqual(["a", "b"]);
+    expect(await launcher.bringToFront(f.profile.id, { id: "b", startedAt: group!.startedAt })).toEqual({ browserPid: 202 });
+    expect(selected).toEqual({ targetId: "b" });
+  } finally {
+    await launcher.stop(f.profile.id);
+  }
+});
+
+test("a Firefox launch has the engine answer the app's own loopback ports as closed, as the Chromium switch does", async () => {
+  const ending = "3389,5900-5903,5938-5939,7070";
+  const plain = fixture();
+  await plain.launcher.start(plain.profile.id);
+  expect(plain.closedPorts()).toBe(`50400,9333-9999,${ending}`);
+  await plain.launcher.stop(plain.profile.id);
+  const proxied = fixture();
+  proxied.store.upsertProfile({ ...proxied.profile, proxy: { type: "http", host: "proxy.example", port: "8080", user: "name", pass: "secret" } });
+  await proxied.launcher.start(proxied.profile.id);
+  expect(proxied.closedPorts()).toMatch(new RegExp(`^50400,9333-9999,\\d+,${ending}$`));
+  // Only for this launch: the saved profile never holds it.
+  expect(proxied.store.getProfile(proxied.profile.id)!.firefox!.config).not.toHaveProperty("aliasmode:closedLoopbackPorts");
+  await proxied.launcher.stop(proxied.profile.id);
+});
+
+test("a Local Firefox on macOS stops after its last window closes, and a window that comes back keeps it", async () => {
+  for (const comesBack of [false, true]) {
+    const f = fixture("darwin", "arm64");
+    const logs: string[] = [];
+    const launcher = new Launcher({ ...f.options, windowCheckMs: 20, log: (message) => logs.push(message) });
+    await launcher.start(f.profile.id);
+    await Bun.sleep(150);
+    expect(f.store.getLaunch(f.profile.id)).not.toBeNull(); // a window is open: nothing happens
+    f.closeNativeWindow();
+    if (comesBack) { await Bun.sleep(30); f.openNativeWindow(); }
+    for (let i = 0; i < 60 && f.store.getLaunch(f.profile.id); i++) await Bun.sleep(10);
+    expect(f.store.getLaunch(f.profile.id) === null).toBe(!comesBack);
+    expect(logs.filter((message) => message.includes("last browser window closed"))).toHaveLength(comesBack ? 0 : 1);
+    if (comesBack) await launcher.stop(f.profile.id);
+  }
+}, 30_000);
+
+test("on a computer that draws in software, Firefox shows the host's renderer, draws without noise and gets the profile's text bucket", async () => {
+  for (const hostPlatform of ["linux", "win32"] as const) {
+    const f = fixture(hostPlatform);
+    const os = hostPersonaOs(hostPlatform);
+    const profile: Profile = {
+      ...f.profile, platformOs: os,
+      firefox: { ...f.profile.firefox!, config: { ...f.profile.firefox!.config, ...graphicsIdentity(os, 7) } },
+    };
+    f.store.upsertProfile(profile);
+    const probed: string[] = [];
+    const launcher = new Launcher({ ...f.options, softwareRendering: async (kind, executable) => { probed.push(`${kind} ${executable}`); return true; } });
+    await launcher.start(profile.id);
+    expect(probed).toEqual(["firefox /fake/firefox.exe"]);
+    expect(Object.keys(f.config()).filter((key) => /^webGl2?:/.test(key))).toEqual([]);
+    expect(f.config()["aliasmode:canvasSeed"]).toBe(0);
+    const bucket = textBucket(profile.fingerprintSeed, os)!;
+    if (hostPlatform === "linux") {
+      expect(f.fontconfigFile()).toEndWith(`${bucket.id}.conf`);
+      expect(readFileSync(f.fontconfigFile()!, "utf8")).toBe(textBucketFontconfig(bucket, process.env.FONTCONFIG_FILE || undefined));
+      expect(f.prefs()).toEqual({ ...firefoxStartupPrefs(profile, hostPlatform, "x64"), "network.proxy.type": 0 });
+    } else {
+      expect(f.fontconfigFile()).toBeUndefined();
+      expect(f.prefs()).toEqual({ ...firefoxStartupPrefs(profile, hostPlatform, "x64"), ...firefoxTextBucketPrefs(bucket), "network.proxy.type": 0 });
+    }
+  }
+});
+
+test("a GPU, an unknown answer or another OS's persona keeps the Firefox launch as before", async () => {
+  for (const [hostPlatform, os, software] of [["linux", "linux", false], ["linux", "linux", undefined], ["linux", "windows", true]] as const) {
+    const f = fixture(hostPlatform);
+    const profile: Profile = {
+      ...f.profile, platformOs: os,
+      firefox: { ...f.profile.firefox!, config: { ...f.profile.firefox!.config, ...graphicsIdentity(os, 7) } },
+    };
+    f.store.upsertProfile(profile);
+    const launcher = new Launcher({ ...f.options, softwareRendering: async () => software });
+    await launcher.start(profile.id);
+    expect(f.config()["webGl:renderer"]).toBe(graphicsIdentity(os, 7)["webGl:renderer"]);
+    expect(f.config()["aliasmode:canvasSeed"]).not.toBe(0);
+    expect(f.fontconfigFile()).toBeUndefined();
   }
 });

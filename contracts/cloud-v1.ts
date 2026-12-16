@@ -42,6 +42,7 @@ export type CloudErrorCode =
   | "owner_only"
   | "partner_unavailable"
   | "partner_rejected"
+  | "card_payment_failed"
   | "record_not_found"
   | "monthly_unavailable"
   | "internal_error";
@@ -107,6 +108,8 @@ export interface CloudInvitation {
   acceptedAt: number | null;
   revokedAt: number | null;
   createdAt: number;
+  /** Folder access the invited member gets on acceptance. Absent on servers older than migration 0025. */
+  grants?: Array<{ folderName: string; permission: FolderPermission }>;
 }
 
 export interface CloudMember {
@@ -178,6 +181,9 @@ export interface PortableSessionV1 {
   /** Ordered normal web tabs. Duplicates are intentional. */
   tabs?: string[];
   telegramClient?: "a" | "k";
+  /** A UUID only the session a New identity uploads carries. Each other device that opens the profile
+      while Cloud still holds it deletes its own browser data of the profile once. Older clients ignore it. */
+  newIdentity?: string;
 }
 
 export interface CloudProxy {
@@ -301,7 +307,11 @@ export interface PortableProfileV1 {
     timezone: string;
     /** The user typed the timezone; launches keep it instead of the proxy's. Older clients ignore it. */
     timezoneManual?: true;
+    /** Save proxy traffic: block images and video autoplay. Older clients ignore it. */
+    blockMedia?: true;
     locale?: string;
+    /** The user typed the language; it stays when the proxy changes. Older clients ignore it. */
+    localeManual?: true;
     screenWidth: number;
     screenHeight: number;
     fingerprintSeed: number;
@@ -360,7 +370,33 @@ export interface PortableProfileV4 {
   session: PortableSessionV1;
 }
 
-export type PortableProfile = PortableProfileV1 | PortableProfileV2 | PortableProfileV3 | PortableProfileV4;
+/**
+ * Identity inputs fixed when a profile is made, never empty. Each string is a short lowercase id
+ * (`^[a-z0-9][a-z0-9._-]{0,63}$`); a client keeps an id it does not know unchanged. A client rejects
+ * an unknown key, so a new key needs a new schema version.
+ */
+export interface PortableProfileIdentity {
+  /**
+   * The GPU vendor of the computer the profile was made on, and the GPU decision made then: the full
+   * engine family id (--fingerprint-anchor), or "host" for the engine's host-GPU switch.
+   */
+  gpu?: { vendor: string; anchor?: string };
+  /** Reserved for real variation: the profile's text rendering bucket. */
+  textBucket?: string;
+  /** The engine's media device catalogue of the profile (a positive integer, e.g. 2). */
+  mediaCatalogue?: number;
+}
+
+/** AliasMode Chromium with a stored identity. Older clients reject it instead of opening it without the identity. */
+export interface PortableProfileV5 {
+  schemaVersion: 5;
+  profile: PortableProfileV3["profile"] & {
+    identity: PortableProfileIdentity;
+  };
+  session: PortableSessionV1;
+}
+
+export type PortableProfile = PortableProfileV1 | PortableProfileV2 | PortableProfileV3 | PortableProfileV4 | PortableProfileV5;
 
 export interface CloudProfileSummary {
   id: string;
@@ -491,6 +527,7 @@ export interface MoveProfileRequest {
 export interface CreateInvitationRequest {
   email: string;
   role: "admin" | "member";
+  grants?: Array<{ folderName: string; permission: FolderPermission }>;
 }
 
 export interface CreateInvitationResponse {
@@ -687,6 +724,8 @@ export interface PublishedScriptSummary {
   sourceRevision: number;
   publishedAt: string;
   updatedAt: string;
+  /** Published from the site-admin account; Cloud lists these first. Absent means false. */
+  official?: boolean;
 }
 
 export interface PublishedScript extends PublishedScriptSummary {
@@ -758,6 +797,8 @@ export interface GetWalletResponse {
   /** Newest first, at most 50. */
   entries: CloudWalletEntry[];
   pendingDeposits: CloudPendingDeposit[];
+  /** Where the app sells proxies: its own store, or links to the NobleProxy page. Absent on older Clouds = in_app. */
+  proxyStoreMode?: "in_app" | "link";
 }
 
 export interface CloudPendingDeposit {
@@ -772,6 +813,9 @@ export interface CreateDepositRequest {
   /** 500..1000000 ($5.00 to $10,000.00); outside that range the answer is 400 deposit_amount_out_of_range. */
   amountCents: number;
   method: "card" | "crypto";
+  /** Stable id of the app install (1..128 chars). NobleProxy blocks card testing by it: a blocked card payment
+      answers 402 card_payment_failed with a message to show as is; crypto is never blocked. */
+  deviceId?: string;
 }
 
 export interface DepositResponse {
@@ -840,11 +884,18 @@ export interface CloudProxyOrder {
   type: string;
   country: string;
   quantity: number;
-  expiresAt: number;
+  /** null only on a NobleProxy account order with no end date. */
+  expiresAt: number | null;
   autoRenew: boolean;
   renewalStatus: ProxyRenewalStatus;
   renewalFailure: ProxyRenewalFailure | null;
   proxies: CloudPurchasedProxy[];
+  /** Set on orders the user bought on nobleproxy.com with a NobleProxy account linked to this workspace. They are
+      read live from NobleProxy and are managed and renewed there: AliasMode cannot change their auto-renew.
+      Absent on orders bought in AliasMode. */
+  source?: "nobleproxy-account";
+  /** The order name on NobleProxy, on account orders only. */
+  label?: string | null;
 }
 
 export interface ProxyPurchaseResponse {
@@ -988,6 +1039,8 @@ export interface CreateSupportRequest extends SupportProfileFields {
   source: string;
   /** Card and workspace owner only, else 400 monthly_unavailable. */
   monthly?: boolean;
+  /** Stable id of the app install, as in CreateDepositRequest; card may answer 402 card_payment_failed. */
+  deviceId?: string;
 }
 
 export type CreateSupportResponse =

@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "./i18n.tsx";
-import { CardPaymentView, CryptoPaymentView, formatUsd, isStripeCheckoutUrl, mayStillBeCredited, useNow, watchDeposit, type ActiveDeposit } from "./store.tsx";
+import { readPref, writePref } from "./shell-prefs.ts";
+import {
+  CardPaymentView, CryptoPaymentView, cardPaymentRefused, formatUsd, isStripeCheckoutUrl, mayStillBeCredited, refuseCardPayment, useNow, watchDeposit,
+  type ActiveDeposit,
+} from "./store.tsx";
 import { SupportRequestError, cancelSupportMonthly, createSupport, fetchSupport, updateSupportProfile, type SupportStatus } from "./api.ts";
 import type { Supporter, SupportTier, SupportTierId } from "../contracts/cloud-v1.ts";
 
@@ -51,6 +55,16 @@ const sortTiers = (tiers: SupportTier[]) => [...tiers].sort((a, b) => a.minCents
 export function supportBonusCents(tiers: SupportTier[], amountCents: number): number {
   const tier = sortTiers(tiers).filter((candidate) => amountCents >= candidate.minCents).at(-1);
   return tier ? Math.floor(amountCents * tier.bonusPct / 100) : 0;
+}
+
+/** The tier one payment of this amount reaches on its own (the tier card it selects), or null below the first tier. */
+export function tierForAmount(tiers: SupportTier[], amountCents: number): SupportTierId | null {
+  return sortTiers(tiers).filter((tier) => amountCents >= tier.minCents).at(-1)?.id ?? null;
+}
+
+/** Choosing a tier card picks its price: the matching preset button, or a custom amount. */
+export function amountForTier(minCents: number): { preset: number } | { custom: string } {
+  return SUPPORT_PRESETS.includes(minCents) ? { preset: minCents } : { custom: String(minCents / 100) };
 }
 
 export interface TierProgress {
@@ -130,7 +144,8 @@ export function snoozePrompt(state: PromptState, now: number): PromptState {
 
 export function loadPromptState(): PromptState {
   try {
-    const saved = JSON.parse(localStorage.getItem(PROMPT_KEY) ?? "null");
+    // The cookie outlives a restart of the desktop app; localStorage does not (see shell-prefs).
+    const saved = JSON.parse(readPref(PROMPT_KEY) ?? localStorage.getItem(PROMPT_KEY) ?? "null");
     if (!saved || typeof saved !== "object") return EMPTY_PROMPT;
     const count = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
     return {
@@ -142,6 +157,7 @@ export function loadPromptState(): PromptState {
 
 function savePromptState(state: PromptState): void {
   try { localStorage.setItem(PROMPT_KEY, JSON.stringify(state)); } catch {}
+  writePref(PROMPT_KEY, JSON.stringify(state));
 }
 
 /** The prompt card's visibility. `note` records a success moment; the context is read when it happens. */
@@ -229,11 +245,27 @@ export function SupporterBadge({ tier, className = "" }: { tier: SupportTierId; 
   </span>;
 }
 
-function TierCards({ tiers, current }: { tiers: SupportTier[]; current: SupportTierId | null }) {
+function TierCards({ tiers, current, selected, onPick }: {
+  tiers: SupportTier[];
+  current: SupportTierId | null;
+  /** The tier the chosen amount buys; its card shows as selected. */
+  selected?: SupportTierId | null;
+  /** Picks the tier's price as the amount; without it the cards are not clickable. */
+  onPick?: (minCents: number) => void;
+}) {
   const { t, language } = useTranslation();
   return <ol className="support-tiers" aria-label={t("Supporter tiers")}>
-    {sortTiers(tiers).map((tier) => <li key={tier.id} className={`support-tier tier-${tier.id}${tier.id === current ? " current" : ""}`}
-      aria-current={tier.id === current ? "true" : undefined}>
+    {sortTiers(tiers).map((tier) => <li key={tier.id}
+      className={`support-tier tier-${tier.id}${tier.id === current ? " current" : ""}${onPick && tier.id === selected ? " selected" : ""}${onPick ? " pickable" : ""}`}
+      aria-current={tier.id === current ? "true" : undefined}
+      {...(onPick ? {
+        role: "button", tabIndex: 0, "aria-pressed": tier.id === selected,
+        "aria-label": t("Choose {tier}: {amount} per quarter", { tier: tierLabel(tier.id, t), amount: usd(tier.minCents, language) }),
+        onClick: () => onPick(tier.minCents),
+        onKeyDown: (event: KeyboardEvent<HTMLLIElement>) => {
+          if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onPick(tier.minCents); }
+        },
+      } : {})}>
       <div className="support-tier-head">
         <span className="support-tier-mark"><HeartIcon filled /></span>
         <strong>{tierLabel(tier.id, t)}</strong>
@@ -341,8 +373,9 @@ export function SupportPanel({ source, mode, owner, state, balanceCents, onClose
   const [custom, setCustom] = useState("");
   const amountCents = preset === "custom" ? Math.round(Number(custom) * 100) : preset;
   const canUseBalance = owner && balanceCents !== null && balanceCents >= Math.max(amountCents || 0, MIN_BALANCE_CENTS);
-  const [chosenMethod, setMethod] = useState<"balance" | "card" | "crypto">("card");
-  const method = chosenMethod === "balance" && !canUseBalance ? "card" : chosenMethod;
+  const cardOffered = !cardPaymentRefused();
+  const [chosenMethod, setMethod] = useState<"balance" | "card" | "crypto">(cardOffered ? "card" : "crypto");
+  const method = chosenMethod === "balance" && !canUseBalance ? (cardOffered ? "card" : "crypto") : chosenMethod;
   const [monthlyChosen, setMonthlyChosen] = useState(true);
   const monthlyRule = monthlyAvailability(method, state?.available === true && state.canMonthly, supporter);
   const monthly = monthlyRule.allowed && monthlyChosen;
@@ -405,7 +438,9 @@ export function SupportPanel({ source, mode, owner, state, balanceCents, onClose
       setDeposit(result.deposit);
       if (result.deposit.method === "card" && !isStripeCheckoutUrl(result.deposit.card?.checkoutUrl)) setError(t("The checkout link is not valid. Try again."));
     } catch (failure) {
-      setError(supportErrorText(failure, t));
+      // NobleProxy refused the card: its text is shown as is, and Pay now pays with crypto.
+      if (failure instanceof SupportRequestError && failure.code === "card_payment_failed") { setError(refuseCardPayment(failure.message)); setMethod("crypto"); }
+      else setError(supportErrorText(failure, t));
     } finally { setBusy(false); }
   };
 
@@ -452,7 +487,12 @@ export function SupportPanel({ source, mode, owner, state, balanceCents, onClose
   } else {
     body = <>
       {supporter && (supporter.lifetimeCents > 0 || supporter.monthly) && <SupporterStatus supporter={supporter} tiers={tiers} onChanged={(next) => { setChanged(next); void onReload(); }} />}
-      <TierCards tiers={tiers} current={supporter?.tier ?? null} />
+      <TierCards tiers={tiers} current={supporter?.tier ?? null} selected={validAmount ? tierForAmount(tiers, amountCents) : null}
+        onPick={ready ? (minCents) => {
+          const pick = amountForTier(minCents);
+          if ("preset" in pick) setPreset(pick.preset);
+          else { setPreset("custom"); setCustom(pick.custom); }
+        } : undefined} />
       <p className="support-duration"><HeartIcon filled />{t("Perks last 3 months. Quarterly support keeps them on.")}</p>
       {!ready && <section className="support-callout">
         {mode === "local" ? <>
@@ -491,7 +531,7 @@ export function SupportPanel({ source, mode, owner, state, balanceCents, onClose
           {validAmount && after && after.id !== supporter?.tier && <p className="support-unlock"><HeartIcon filled />{t("This makes you an AliasMode {tier} for 3 months.", { tier: tierLabel(after.id, t) })}</p>}
           <div className="fld"><span>{t("Pay with")}</span>
             <div className="segmented support-methods" role="radiogroup" aria-label={t("Payment method")}>
-              <button type="button" role="radio" aria-checked={method === "card"} className={method === "card" ? "active" : ""} onClick={() => setMethod("card")}>{t("Card")}</button>
+              {cardOffered && <button type="button" role="radio" aria-checked={method === "card"} className={method === "card" ? "active" : ""} onClick={() => setMethod("card")}>{t("Card")}</button>}
               <button type="button" role="radio" aria-checked={method === "crypto"} className={method === "crypto" ? "active" : ""} onClick={() => setMethod("crypto")}>{t("Crypto")}</button>
               {canUseBalance && <button type="button" role="radio" aria-checked={method === "balance"} className={method === "balance" ? "active" : ""} onClick={() => setMethod("balance")}>
                 {t("Balance")} <small>{usd(balanceCents ?? 0, language)}</small>

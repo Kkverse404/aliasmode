@@ -179,6 +179,17 @@ test("portable profile codec rejects unsupported schema versions", () => {
   );
 });
 
+test("portable profile codec round-trips blockMedia and reads an older payload without it", () => {
+  const encoded = encodePortableProfile({ ...profile(), blockMedia: true });
+  expect(encoded.profile.blockMedia).toBe(true);
+  expect(decodePortableProfile(encoded).profile.blockMedia).toBe(true);
+  const plain = encodePortableProfile(profile());
+  expect("blockMedia" in plain.profile).toBe(false);
+  expect(() => encodePortableProfile({ ...profile(), blockMedia: false as any })).toThrow("blockMedia");
+  expect(decodePortableProfile(plain).profile.blockMedia).toBeUndefined();
+  expect(() => decodePortableProfile({ ...encoded, profile: { ...encoded.profile, blockMedia: false } } as any)).toThrow("unsupported portable profile payload");
+});
+
 test("portable Chromium 155 profiles carry their pinned display scale, and other engines carry none", () => {
   const chromium155: Profile = { ...profile(), chromiumRuntime: "aliasmode", displayScale: 1.25 };
   const encoded = encodePortableProfile(chromium155);
@@ -195,4 +206,36 @@ test("portable Chromium 155 profiles carry their pinned display scale, and other
   ]) {
     expect(() => decodePortableProfile(payload as any)).toThrow("unsupported portable profile payload");
   }
+});
+
+test("portable profile codec writes localeManual as true or leaves it out, never false", () => {
+  expect(encodePortableProfile(profile()).profile).not.toHaveProperty("localeManual");
+  expect(() => encodePortableProfile({ ...profile(), localeManual: false } as Profile)).toThrow();
+  const on = encodePortableProfile({ ...profile(), localeManual: true });
+  expect(on.profile.localeManual).toBe(true);
+  expect(decodePortableProfile(on).profile.localeManual).toBe(true);
+  expect(() => decodePortableProfile({ ...on, profile: { ...on.profile, localeManual: false } } as any)).toThrow();
+});
+
+test("only the New identity upload carries the token, and decode keeps it out of the session bundle", () => {
+  const token = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  const pushed = encodePortableProfile(profile(), JSON.stringify({ cookies: [] }), token);
+  expect(pushed.session).toEqual({ cookies: [], newIdentity: token });
+
+  const decoded = decodePortableProfile(pushed);
+  expect(decoded.newIdentity).toBe(token);
+  expect(JSON.parse(decoded.sessionBundle)).toEqual({ cookies: [] });
+  // Checkpoints, closes, captures, parked sessions and exports encode a session bundle without the token.
+  expect("newIdentity" in encodePortableProfile(decoded.profile, decoded.sessionBundle).session).toBe(false);
+  const bundleWithToken = JSON.stringify({ cookies: [], newIdentity: token });
+  expect("newIdentity" in encodePortableProfile(profile(), bundleWithToken).session).toBe(false);
+  expect("newIdentity" in encodePortableProfile(profile()).session).toBe(false);
+  expect("newIdentity" in encodePortableProfile(firefoxProfile(), bundleWithToken).session).toBe(false);
+
+  // A payload without the token (an older client's upload) carries none.
+  expect(decodePortableProfile(encodePortableProfile(profile())).newIdentity).toBeUndefined();
+  // A malformed token is ignored rather than making the profile unopenable.
+  const malformed = { ...pushed, session: { ...pushed.session, newIdentity: "not-a-uuid" } };
+  expect(decodePortableProfile(malformed).newIdentity).toBeUndefined();
+  expect(() => encodePortableProfile(profile(), undefined, "not-a-uuid")).toThrow("invalid new identity token");
 });

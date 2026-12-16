@@ -125,7 +125,7 @@ test("release version and updater trust stay aligned across the desktop bundle",
     job.indexOf(nextStep),
   );
 
-  expect(ALIASMODE_VERSION).toBe("0.1.0-beta.75.16");
+  expect(ALIASMODE_VERSION).toBe("0.1.0-beta.80");
   expect(packageJson.version).toBe(ALIASMODE_VERSION);
   expect(packageJson.scripts["desktop:build:nsis"]).toBe("bun run desktop:prepare && tauri build --bundles nsis --no-sign");
   expect(tauriConfig.version).toBe(ALIASMODE_VERSION);
@@ -159,7 +159,7 @@ test("release version and updater trust stay aligned across the desktop bundle",
   expect(ciSuccessorJob).toContain("shared-key: windows_full");
   expect(ciSuccessorJob).toContain("workspaces: src-tauri -> target");
   expect(ciSuccessorJob).toContain("cache-on-failure: true");
-  expect(ciSuccessorVersionFiles).toBe([
+  expect(ciSuccessorVersionFiles.replaceAll("\r\n", "\n")).toBe([
     "            $versionFiles = @(",
     '              ".\\package.json",',
     '              ".\\version.ts",',
@@ -396,7 +396,7 @@ test("release version and updater trust stay aligned across the desktop bundle",
     "installed generic MCP setup returned incorrect paths",
     "installed MCP host did not expose $name",
     "installed MCP tool $($tool.name) has no $hint annotation",
-    "Read-ValidRuntimeDescriptor $descriptorPath $bundleVersion",
+    "Wait-ValidRuntimeDescriptor $descriptorPath $bundleVersion",
     "MCP host did not launch AliasMode in background mode",
     "background AliasMode exposed its main window",
     "installed MCP tool schemas changed after browser selection",
@@ -425,7 +425,7 @@ test("release version and updater trust stay aligned across the desktop bundle",
   expect(runtimeOwnershipShard).not.toContain("browser close --profile $preexistingProfileId");
   expect(runtimeOwnershipShard).not.toContain("Remove-PersistentProfile $helper $preexistingProfileId");
   for (const contract of [
-    '$metadata.firefox.version -ne "156.0.1-beta.36"',
+    '$metadata.firefox.version -ne "159.0-beta.43"',
     '"ALIASMODE_FIREFOX_BINARY_PATH"',
     '"ALIASMODE_FIREFOX_BINARY_SHA256"',
     "candidate Firefox metadata is invalid",

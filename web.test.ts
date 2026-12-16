@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { LifecycleAdmissionController } from "./lifecycle-admission.ts";
 import { ProfileStore } from "./store.ts";
+import { CloudApiError } from "./cloud-client.ts";
 import { buildNewProfile } from "./create.ts";
 import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
 import {
@@ -431,6 +432,48 @@ test("Cloud folder and profile errors never fall back to the local store", async
   }
 });
 
+test("the Local API gives a closed Cloud profile a new identity through Cloud", async () => {
+  const store = new ProfileStore(":memory:");
+  const profile = buildNewProfile({ engine: "chromium", chromiumRuntime: "cloakbrowser", name: "cloud" }, () => false);
+  const updates: any[] = [];
+  const resets: string[] = [];
+  const markers: string[] = [];
+  let signedIn = true;
+  const server = serveAutomationApi({
+    port: 0, launcher: {
+      resetUserDataRefusal: () => undefined,
+      resetUserData: async (id: string) => { resets.push(id); },
+      recordNewIdentity: (id: string, token: string) => { markers.push(`${id}:${token}`); },
+    } as any, store,
+    appConfig: { read: () => ({ mode: "cloud" }) } as any,
+    cloudConnection: { client: {
+      getProfile: async () => {
+        if (!signedIn) throw new CloudApiError("AliasMode Cloud authentication is required", "authentication_required", 401);
+        return { ok: true, profile: { id: profile.id, version: 3, activeOpens: [], permission: "edit" }, payload: encodePortableProfile(profile) };
+      },
+      updateProfile: async (_id: string, request: any) => { updates.push(request); return { ok: true }; },
+    } } as any,
+    cloudBrowser: {} as any,
+    log: () => {},
+  });
+  const post = async () => (await fetch(`http://127.0.0.1:${server.port}/api/v2/browser-profile/new-identity`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ profile_id: profile.id }),
+  })).json();
+  try {
+    expect(await post()).toEqual({ code: 0, msg: "success", data: { profile_id: profile.id, reopened: false } });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ expectedVersion: 3, payload: { session: { cookies: [] } } });
+    expect(resets).toEqual([profile.id]);
+    expect(markers).toEqual([`${profile.id}:${updates[0].payload.session.newIdentity}`]);
+    expect(store.getProfile(profile.id)!.fingerprintSeed).toBe(updates[0].payload.profile.fingerprintSeed);
+    signedIn = false;
+    expect(await post()).toEqual({ code: -1, msg: "AliasMode Cloud authentication is required", data: {} });
+  } finally {
+    await server.stop(true);
+    store.close();
+  }
+});
+
 test("Cloud automation API stays closed when the Cloud lifecycle is unavailable", async () => {
   const store = new ProfileStore(":memory:");
   const server = serveAutomationApi({
@@ -494,6 +537,42 @@ test("Cloud user/update changes the proxy of open and closed profiles", async ()
     expect(await update({ user_id: closed.id, user_proxy_config: { proxy_soft: "no_proxy" } })).toMatchObject({ code: 0 });
     expect(decodePortableProfile(updates[1].payload).profile.proxy).toBeNull();
   } finally {
+    await server.stop(true);
+    store.close();
+  }
+});
+
+test("Cloud user/update of an open profile follows the exit language unless the user typed one", async () => {
+  const store = new ProfileStore(":memory:");
+  const oldProxy = { type: "http", host: "127.0.0.1", port: "8", user: "", pass: "" };
+  const follow = { ...buildNewProfile({ name: "follow", proxy: oldProxy }, () => false), timezone: "Asia/Kolkata", locale: "hi-IN" };
+  const typed = { ...buildNewProfile({ name: "typed", proxy: oldProxy }, (id) => id === follow.id), timezone: "Asia/Kolkata", locale: "hi-IN", localeManual: true };
+  store.upsertProfiles([follow, typed]);
+  const committed: any[] = [];
+  const server = serveAutomationApi({
+    port: 0, launcher: {} as any, store,
+    appConfig: { read: () => ({ mode: "cloud" }) } as any,
+    cloudBrowser: { canEditLive: () => true, commitLiveEdit: async (profile: any) => { committed.push(profile); return true; } } as any,
+    log: () => {},
+  });
+  const realFetch = globalThis.fetch;
+  const lookups = spyOn(globalThis, "fetch").mockImplementation(((url: string | URL | Request, init?: RequestInit) => String(url).startsWith(`http://127.0.0.1:${server.port}/`)
+    ? realFetch(url, init)
+    : Promise.resolve(Response.json({ status: "success", timezone: "Europe/Paris", countryCode: "FR", country_code: "FR" }))) as typeof fetch);
+  try {
+    for (const profile of [follow, typed]) {
+      const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/user/update`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ user_id: profile.id, user_proxy_config: { proxy_type: "http", proxy_host: "127.0.0.1", proxy_port: "9" } }),
+      });
+      expect(await response.json()).toMatchObject({ code: 0 });
+    }
+    expect(committed).toMatchObject([
+      { id: follow.id, timezone: "Europe/Paris", locale: "fr-FR" },
+      { id: typed.id, timezone: "Europe/Paris", locale: "hi-IN" },
+    ]);
+  } finally {
+    lookups.mockRestore();
     await server.stop(true);
     store.close();
   }

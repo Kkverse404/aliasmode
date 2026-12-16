@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createAliasModeMcp, sanitizeEnvironment } from "./mcp-host.mjs";
 
 class FakeRuntime {
@@ -14,6 +16,7 @@ class FakeRuntime {
     if (method === "profiles.list") return { profiles: [] };
     if (method === "profiles.create") return { id: "created-profile", temporary: params.temporary === true };
     if (method === "profiles.update") return { profileId: params.profileId, updated: true };
+    if (method === "profiles.newIdentity") return { profileId: params.profileId, reopened: true };
     if (method === "profiles.replaceProxies") {
       return {
         ok: true,
@@ -44,6 +47,7 @@ class FakeRuntime {
       };
     }
     if (method === "browser.close") return { profileId: params.profileId, closed: true, deleted: false };
+    if (method.startsWith("scripts.")) return { ok: true };
     throw new Error(`unexpected runtime method ${method}`);
   }
 
@@ -154,6 +158,7 @@ test("MCP lifecycle tools include directory annotations", async () => {
     openWorldHint: false,
   });
   expect(tools.find((tool) => tool.name === "aliasmode_profile_delete")?.annotations?.destructiveHint).toBe(true);
+  expect(tools.find((tool) => tool.name === "aliasmode_profile_new_identity")?.annotations?.destructiveHint).toBe(true);
   expect(tools.find((tool) => tool.name === "aliasmode_profiles_replace_proxies")?.annotations?.destructiveHint).toBe(true);
   expect(tools.find((tool) => tool.name === "aliasmode_browser_open")?.annotations).toMatchObject({
     destructiveHint: true,
@@ -166,6 +171,24 @@ test("MCP lifecycle tools include directory annotations", async () => {
   });
   expect(tools.find((tool) => tool.name === "aliasmode_browser_close")?.annotations?.destructiveHint).toBe(true);
   expect(tools.find((tool) => tool.name === "browser_close")?.annotations?.destructiveHint).toBe(true);
+
+  await client.close();
+  await host.close();
+});
+
+test("MCP answers initialize without the app and reports why a tool call could not reach it", async () => {
+  const host = await createAliasModeMcp({
+    runtime: { descriptorPath: join(tmpdir(), "aliasmode-missing", "agent-runtime.json"), desktopExecutable: join(tmpdir(), "aliasmode-missing.exe") },
+    playwright: new FakePlaywright(),
+  });
+  const client = new Client({ name: "test", version: "1" }, { capabilities: {} });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([host.server.connect(serverTransport), client.connect(clientTransport)]);
+
+  expect((await client.listTools()).tools.some((tool) => tool.name === "aliasmode_profiles_list")).toBe(true);
+  const listed = await client.callTool({ name: "aliasmode_profiles_list", arguments: {} });
+  expect(listed.isError).toBe(true);
+  expect(JSON.stringify(listed.content)).toContain("AliasMode is not installed at the expected path");
 
   await client.close();
   await host.close();
@@ -633,6 +656,92 @@ test("all MCP tool schemas avoid empty enum strings for strict LLM clients", asy
     "unavailable",
     "unchecked",
   ]);
+
+  await client.close();
+  await host.close();
+});
+
+test("MCP host lists and runs library scripts through the runtime", async () => {
+  const runtime = new FakeRuntime();
+  const host = await createAliasModeMcp({ discovered: { client: runtime }, playwright: new FakePlaywright() });
+  const client = new Client({ name: "test", version: "1" }, { capabilities: {} });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([host.server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const tools = (await client.listTools()).tools;
+  const script = (name: string) => tools.find((tool) => tool.name === name);
+  expect(script("aliasmode_scripts_list")?.annotations?.readOnlyHint).toBe(true);
+  expect(script("aliasmode_scripts_run")?.annotations?.readOnlyHint).toBe(false);
+  expect(script("aliasmode_scripts_stop")?.annotations?.readOnlyHint).toBe(false);
+  expect(script("aliasmode_scripts_run")?.inputSchema).toMatchObject({ required: ["scriptId", "profileIds"] });
+  const args = { scriptId: "s1", profileIds: ["p1"], inputs: { a: 1 }, headless: true, useCredentials: true };
+  await client.callTool({ name: "aliasmode_scripts_run", arguments: args });
+  expect(runtime.calls.at(-1)).toEqual({ method: "scripts.run", params: args });
+  const save = { scriptId: "s1", source: "export default async () => {};" };
+  await client.callTool({ name: "aliasmode_scripts_save", arguments: save });
+  expect(runtime.calls.at(-1)).toEqual({ method: "scripts.save", params: save });
+  await client.callTool({ name: "aliasmode_scripts_get", arguments: { scriptId: "s1" } });
+  expect(runtime.calls.at(-1)).toEqual({ method: "scripts.get", params: { scriptId: "s1" } });
+  expect(script("aliasmode_scripts_get")?.annotations?.readOnlyHint).toBe(true);
+  expect(script("aliasmode_scripts_save")?.annotations?.readOnlyHint).toBe(false);
+  await client.callTool({ name: "aliasmode_scripts_log", arguments: { runId: "r1", offset: 5 } });
+  expect(runtime.calls.at(-1)).toEqual({ method: "scripts.log", params: { runId: "r1", offset: 5 } });
+  for (const name of ["list", "status", "stop"]) {
+    await client.callTool({ name: `aliasmode_scripts_${name}`, arguments: {} });
+    expect(runtime.calls.at(-1)?.method).toBe(`scripts.${name}`);
+  }
+
+  expect(script("aliasmode_schedules_list")?.annotations?.readOnlyHint).toBe(true);
+  for (const name of ["aliasmode_schedules_save", "aliasmode_schedules_delete", "aliasmode_scripts_on_open"]) {
+    expect(script(name)?.annotations?.readOnlyHint).toBe(false);
+  }
+  const calls: [string, Record<string, unknown>, string][] = [
+    ["aliasmode_schedules_list", {}, "schedules.list"],
+    ["aliasmode_schedules_save", { scriptId: "s1", profileIds: ["p1"], dailyAt: "09:00", useCredentials: true }, "schedules.save"],
+    ["aliasmode_schedules_delete", { scheduleId: "j1" }, "schedules.delete"],
+    ["aliasmode_scripts_on_open", { profileId: "p1", scriptId: "s1" }, "scripts.onOpen"],
+  ];
+  for (const [name, params, method] of calls) {
+    await client.callTool({ name, arguments: params });
+    expect(runtime.calls.at(-1)).toEqual({ method, params });
+  }
+
+  await client.close();
+  await host.close();
+});
+
+test("a new identity of the selected browser selects the browser that opens again", async () => {
+  const runtime = new FakeRuntime();
+  const playwright = new FakePlaywright();
+  const host = await createAliasModeMcp({ discovered: { client: runtime }, playwright });
+  const client = new Client({ name: "test", version: "1" }, { capabilities: {} });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([host.server.connect(serverTransport), client.connect(clientTransport)]);
+
+  await client.callTool({ name: "aliasmode_browser_open", arguments: { profileId: "profile1" } });
+  const reset = await client.callTool({ name: "aliasmode_profile_new_identity", arguments: { profileId: "profile1" } });
+  expect(reset.isError).not.toBe(true);
+  expect(reset.structuredContent).toEqual({ profileId: "profile1", reopened: true });
+  expect(runtime.calls.find((call) => call.method === "profiles.newIdentity")?.params).toEqual({ profileId: "profile1" });
+  // Detached before the old browser closes, attached to the one that opened again.
+  expect(playwright.events).toEqual([
+    "initialize",
+    "attach:ws://127.0.0.1:9333/devtools/browser/test",
+    "detach",
+    "attach:ws://127.0.0.1:9333/devtools/browser/test",
+  ]);
+  expect((await client.callTool({ name: "browser_snapshot", arguments: {} })).isError).not.toBe(true);
+
+  // A refusal leaves the open browser selected.
+  const call = runtime.call.bind(runtime);
+  runtime.call = async (method: string, params: Record<string, unknown> = {}) => {
+    if (method === "profiles.newIdentity") throw new Error("profile is open on another device; close it there first");
+    return call(method, params);
+  };
+  const refused = await client.callTool({ name: "aliasmode_profile_new_identity", arguments: { profileId: "profile1" } });
+  expect(refused.isError).toBe(true);
+  expect(playwright.events.filter((event) => event === "detach")).toHaveLength(1);
+  expect((await client.callTool({ name: "browser_snapshot", arguments: {} })).isError).not.toBe(true);
 
   await client.close();
   await host.close();

@@ -8,6 +8,7 @@
 
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import trayPanel from "./web/tray-panel.html";
 import index from "./web/index.html";
 import { profileDisplayNo, type Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
@@ -23,6 +24,7 @@ import {
   handleRequest,
   handleRemoteBrowserControl,
   handleCloudBrowserControl,
+  handleNewIdentityRequest,
   handleAutomationHealthSnapshot,
   isAdsPowerBrowserControl,
   isLoopbackAddress,
@@ -30,6 +32,7 @@ import {
 } from "./server.ts";
 import { handleUiRequest, type UiHealthMetadata } from "./ui.ts";
 import { ScriptLibrary, ScriptSupervisor, prefetchPythonFor } from "./scripts.ts";
+import { Scheduler } from "./scheduler.ts";
 import { AgentRunner, InProcessToolSession, McpHelperSession, cloudChat, ownModelChat, spawnMcpHelper } from "./agent-runner.ts";
 import { handleTrashRequest } from "./trash.ts";
 import { PythonRuntime } from "./python-runtime.ts";
@@ -38,7 +41,8 @@ import { BuiltInPluginHost } from "./app-plugins/registry.ts";
 import { BUILTIN_PLUGIN_DEFINITIONS, type MaitianOpsRuntime } from "./app-plugins/maitian/engine.ts";
 import { MAITIAN_PLUGIN_ID } from "./app-plugins/maitian/types.ts";
 
-import { exitTimezoneForEdit, handleUserApi, profileWithEdits, type ProfileRoster } from "./adspower-users.ts";
+import { exitLocationForEdit, handleUserApi, profileWithEdits, type ProfileRoster } from "./adspower-users.ts";
+import { localeAfterProxyExit } from "./profile-locale.ts";
 import { flattenProxyChain } from "./mihomo-config.ts";
 import { proxyDisplaySummary, proxyUrl } from "./proxy.ts";
 import { CloudProfileEditor } from "./cloud-profile-editor.ts";
@@ -47,6 +51,7 @@ import {
   AGENT_CONTROL_PATH,
   AGENT_CONTROL_PROTOCOL,
   AgentControlHub,
+  type AgentControlDeps,
   type AgentControlSession,
   validAgentAuthorization,
 } from "./agent-control.ts";
@@ -86,6 +91,8 @@ export interface DashboardServerOptions {
   agentNonce?: string;
   /** Desktop-only UI capability nonce (never written to agent-runtime.json); guards /ui/api/{plugins,scripts,agent}. */
   uiNonce?: string;
+  /** True while a script run uses the profile; the desktop automation API asks the dashboard's runner. */
+  scriptBusy?: (profileId: string) => boolean;
 }
 
 type AgentSocketData = {
@@ -179,7 +186,7 @@ function cloudAutomationError(req: Request, opts: DashboardServerOptions): Respo
   if (
     opts.cloudBrowser &&
     (pathname === "/api/v1/status" || pathname === "/status" || isAdsPowerBrowserControl(pathname) ||
-      isCloudProfileRoute(req))
+      pathname === "/api/v2/browser-profile/new-identity" || isCloudProfileRoute(req))
   ) {
     return null;
   }
@@ -247,8 +254,10 @@ async function handleAutomationRequest(
           if (cloudBrowser.canEditLive?.(id) === true) {
             const live = store.getProfile(id);
             if (!live) throw new Error(`no such profile: ${id}`);
-            const timezone = await exitTimezoneForEdit(live, edits);
-            if (!(await cloudBrowser.commitLiveEdit?.(profileWithEdits(live, edits, timezone)))) {
+            const exit = await exitLocationForEdit(live, edits);
+            const next = profileWithEdits(live, edits, exit?.timezone ?? null);
+            if (exit) next.locale = localeAfterProxyExit(live, exit);
+            if (!(await cloudBrowser.commitLiveEdit?.(next))) {
               throw new Error("the browser just closed; retry the update");
             }
             return;
@@ -270,6 +279,14 @@ async function handleAutomationRequest(
   const users = await handleUserApi(req, launcher, store, opts.remote);
   if (users) return users;
   const pathname = new URL(req.url).pathname;
+  if (pathname === "/api/v2/browser-profile/new-identity") {
+    return handleNewIdentityRequest(req, {
+      launcher, store, remote: opts.remote,
+      cloudBrowser: opts.cloudBrowser,
+      cloudClient: opts.cloudConnection?.client,
+      scriptBusy: opts.scriptBusy,
+    });
+  }
   if (opts.remote && isAdsPowerBrowserControl(pathname)) {
     return handleRemoteBrowserControl(req, opts.remote, launcher, store, lifecycle);
   }
@@ -357,7 +374,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
     log(`plugin startup error: ${err instanceof Error ? err.message : String(err)}`);
   });
   const activeMaitian = () => plugins?.getActive<MaitianOpsRuntime>(MAITIAN_PLUGIN_ID);
-  const agentControlDeps = {
+  const agentControlDeps: AgentControlDeps = {
     launcher,
     store,
     admission,
@@ -402,13 +419,17 @@ export function serveDashboard(opts: DashboardServerOptions) {
   const python = library && resolvePlaywrightRuntime().kind === "packaged"
     ? new PythonRuntime(join(opts.paths!.root, "runtimes"), { log })
     : undefined;
-  const scripts = library && uiCapabilityNonce ? {
-    library, nonce: uiCapabilityNonce, python,
-    runner: new ScriptSupervisor({
-      root: opts.paths!.root, library, launcher, store, admission, python,
-      remote: opts.remote, cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, log,
-    }),
-  } : undefined;
+  const runner = library && uiCapabilityNonce ? new ScriptSupervisor({
+    root: opts.paths!.root, library, launcher, store, admission, python,
+    remote: opts.remote, cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, log,
+  }) : undefined;
+  const scriptBusy = (profileId: string) => runner?.usesProfile(profileId) ?? false;
+  const automationOpts = { ...opts, scriptBusy };
+  const scheduler = library && runner ? new Scheduler({ root: opts.paths!.root, runner, scope: () => library.scope(), isOpen: opts.remote ? undefined : (id) => launcher.certifiedActive(id), log }) : undefined;
+  scheduler?.start();
+  const scripts = library && uiCapabilityNonce && runner ? { library, nonce: uiCapabilityNonce, python, runner, scheduler } : undefined;
+  // The hub and the in-process host share this object, so they see the runner set here.
+  if (scripts) agentControlDeps.scripts = scripts;
   // The desktop app drives browsers through its packaged `aliasmode-mcp` helper; a source checkout
   // runs the same MCP host inside this server.
   const packaged = resolvePlaywrightRuntime().kind === "packaged";
@@ -463,7 +484,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
     // Development mode watches the app folder for hot reload. On Windows that
     // watcher leaks kernel memory on every database write until the host stalls.
     development: false,
-    routes: { "/": index },
+    routes: { "/": index, "/tray-panel": trayPanel },
     websocket: {
       maxPayloadLength: AGENT_CONTROL_MAX_MESSAGE_BYTES,
       message(socket, message) {
@@ -483,7 +504,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
         return Response.json({ ok: false, error: "invalid Host header for loopback server" }, { status: 403 });
       }
       const reqUrl = new URL(req.url);
-      if ((reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
+      if ((reqUrl.pathname.startsWith("/ui/api/tray/") || reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
         || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/")
         || reqUrl.pathname === "/ui/api/plugins" || reqUrl.pathname.startsWith("/ui/api/plugins/"))
         && !isLoopbackAddress(server.requestIP(req)?.address)) {
@@ -546,7 +567,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
         if (reqUrl.pathname === "/card") return renderProfileCard(store, reqUrl.searchParams.get("id") ?? "");
         const crossSite = rejectCrossSiteBrowserRequest(req);
         if (crossSite) return crossSite;
-        return handleAutomationRequest(req, opts, lifecycle);
+        return handleAutomationRequest(req, automationOpts, lifecycle);
       });
     },
   });
@@ -574,6 +595,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
   void agentHub?.cleanupTemporaryProfiles();
   log(`dashboard + API on http://${hostname}:${server.port}  (UI at /, AliasMode Local API under /api; AdsPower-compatible)`);
   return Object.assign(server, {
-    stopScripts: () => Promise.all([scripts?.runner.shutdown(), agent?.shutdown(), plugins?.stopAll()]).then(() => {}),
+    scriptBusy,
+    stopScripts: () => Promise.all([scheduler ? scheduler.shutdown() : scripts?.runner.shutdown(), agent?.shutdown(), plugins?.stopAll()]).then(() => {}),
   });
 }

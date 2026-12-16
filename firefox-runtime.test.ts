@@ -9,8 +9,11 @@ import {
   type FirefoxOwner,
 } from "./firefox-runtime.ts";
 import { runPlaywrightWorker } from "./playwright-runtime.ts";
-import { camouEnvironment, firefoxLaunchOptions, observedFirefoxCaptureUrl, trackFirefoxPages } from "./firefox-worker.mjs";
+import { camouEnvironment, downloadsDirectory, firefoxLaunchOptions, reserveDownloadPath, saveDownload, saveFirefoxDownloads, zoneIdentifier, observedFirefoxCaptureUrl, trackFirefoxPages, waitForProfileUnlocked } from "./firefox-worker.mjs";
 import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 async function ownerServer(handler: RequestListener) {
   const server = createServer(handler);
@@ -64,6 +67,9 @@ test("Firefox owner passes native proxy preferences", () => {
       "media.peerconnection.ice.proxy_only": true,
       "media.peerconnection.ice.default_address_only": true,
       "media.peerconnection.ice.no_host": true,
+      // Behind a proxy no DNS query leaves this computer, and Firefox's own requests never go around a failed proxy.
+      "network.dns.native_https_query": false,
+      "network.proxy.failover_direct": false,
       // Response bodies and WebSocket frames for Playwright stay off until a script or MCP client attaches.
       "juggler.networkDetail": false,
     },
@@ -196,4 +202,95 @@ test("Firefox owner reservations keep tokens out of their endpoint", async () =>
   expect(reservation.endpoint).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
   expect(reservation.endpoint).not.toContain(reservation.token);
   expect(reservation.generation).not.toContain(reservation.token);
+});
+
+test("downloads go to the XDG or home Downloads folder", () => {
+  const home = mkdtempSync(join(tmpdir(), "dl-home-"));
+  expect(downloadsDirectory({}, home, "linux")).toBe(join(home, "Downloads"));
+  mkdirSync(join(home, ".config"));
+  writeFileSync(join(home, ".config", "user-dirs.dirs"), '# x\nXDG_DOWNLOAD_DIR="$HOME/Telechargements"\n');
+  expect(downloadsDirectory({}, home, "linux")).toBe(join(home, "Telechargements"));
+  writeFileSync(join(home, ".config", "user-dirs.dirs"), 'XDG_DOWNLOAD_DIR="$HOME/"\n');
+  expect(downloadsDirectory({}, home, "linux")).toBe(join(home, "Downloads"));
+  expect(downloadsDirectory({}, home, "win32")).toBe(join(home, "Downloads"));
+  expect(downloadsDirectory({ XDG_CONFIG_HOME: join(home, "none") }, home, "linux")).toBe(join(home, "Downloads"));
+});
+
+test("a download keeps its name and never overwrites a file", () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "dl-")), "Downloads");
+  expect(reserveDownloadPath(dir, "a.tar.gz")).toBe(join(dir, "a.tar.gz"));
+  expect(reserveDownloadPath(dir, "a.tar.gz")).toBe(join(dir, "a.tar (1).gz"));
+  expect(reserveDownloadPath(dir, "../../etc/a.tar.gz")).toBe(join(dir, "a.tar (2).gz"));
+  expect(reserveDownloadPath(dir, "noext")).toBe(join(dir, "noext"));
+  expect(reserveDownloadPath(dir, "noext")).toBe(join(dir, "noext (1)"));
+  expect(reserveDownloadPath(dir, "")).toBe(join(dir, "download"));
+});
+
+test("firefox downloads are saved for existing and new pages", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dl-save-"));
+  {
+    const first = new EventEmitter();
+    const context = Object.assign(new EventEmitter(), { pages: () => [first] });
+    saveFirefoxDownloads(context, () => join(home, "Downloads"));
+    const saved: string[] = [];
+    const download = (name: string) => ({
+      suggestedFilename: () => name,
+      url: () => "https://example.test/f",
+      saveAs: async (path: string) => { writeFileSync(path, name); saved.push(path); },
+    });
+    first.emit("download", download("one.txt"));
+    const second = new EventEmitter();
+    context.emit("page", second);
+    second.emit("download", download("one.txt"));
+    await Bun.sleep(50);
+    expect(saved.length).toBe(2);
+    expect(readFileSync(join(home, "Downloads", "one.txt"), "utf8")).toBe("one.txt");
+    expect(existsSync(join(home, "Downloads", "one (1).txt"))).toBe(true);
+  }
+});
+
+test("a failed download leaves no file in the Downloads folder", async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "dl-fail-")), "Downloads");
+  const failing = {
+    suggestedFilename: () => "x.zip",
+    url: () => "",
+    saveAs: async (path: string) => { writeFileSync(path, "partial"); throw new Error("canceled"); },
+  };
+  await saveDownload(failing, () => dir);
+  expect(readdirSync(dir)).toEqual([]);
+});
+
+test("the Zone.Identifier mark names the source", () => {
+  expect(zoneIdentifier("https://a.test/f")).toBe("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://a.test/f\r\n");
+  expect(zoneIdentifier("blob:https://a.test/1")).toContain("HostUrl=about:internet");
+});
+
+test("a worker exit is logged with its code, signal and last stderr lines", async () => {
+  const { firefoxOwnerExitLine } = await import("./firefox-runtime.ts");
+  const line = firefoxOwnerExitLine({ code: 1, signal: null, stderrTail: "a\nb\nError: boom\n" });
+  expect(line).toContain("code=1");
+  expect(line).toContain("signal=none");
+  expect(line).toContain("Error: boom");
+  expect(firefoxOwnerExitLine({ code: null, signal: "SIGKILL", stderrTail: "" })).toBe("Firefox owner exited code=none signal=SIGKILL");
+});
+
+test("a Windows Firefox start waits for a closing instance's profile lock and fails fast when it stays held", async () => {
+  const { chmodSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "aliasmode-lock-"));
+  try {
+    await waitForProfileUnlocked(dir, { platform: "win32", timeoutMs: 50 }); // no lock file: free
+    const lock = join(dir, "parent.lock");
+    writeFileSync(lock, "");
+    chmodSync(lock, 0o000); // stands in for Windows' EBUSY: the open fails while the lock is held
+    if (process.getuid?.() === 0) return;
+    await waitForProfileUnlocked(dir, { platform: "linux", timeoutMs: 50 }); // other systems do not wait
+    await expect(waitForProfileUnlocked(dir, { platform: "win32", timeoutMs: 100, intervalMs: 20 })).rejects.toThrow();
+    const released = waitForProfileUnlocked(dir, { platform: "win32", timeoutMs: 5_000, intervalMs: 20 });
+    setTimeout(() => chmodSync(lock, 0o600), 100);
+    await released;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

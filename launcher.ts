@@ -14,7 +14,6 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import {
   closeSync,
   copyFileSync,
-  createReadStream,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -35,13 +34,14 @@ import { dlopen, ptr } from "bun:ffi";
 import type { CookieRecord, LaunchInfo, LaunchPersona, Profile, ProxySpec } from "./types.ts";
 import { cookiesForEngine } from "./parse.ts";
 import type { ProfileStore } from "./store.ts";
-import { lookupProxyExitLocation, type ExitLocation } from "./geoip.ts";
+import { lookupProxyExitLocation, profileGeolocation, type ExitLocation, type ProfileGeolocation } from "./geoip.ts";
+import { localeAfterProxyExit } from "./profile-locale.ts";
 import type { AutofillBridge } from "./autofill-bridge.ts";
 import { AUTOFILL_EXTENSION_REVISION, autofillExtensionDir } from "./autofill-extension.ts";
 import { isFirefoxAddonId } from "./extensions.ts";
-import { allocatePort } from "./ports.ts";
+import { allocatePort, closedLoopbackPorts } from "./ports.ts";
 import {
-  DEFAULT_WINDOW_HEIGHT_SCALE, DEFAULT_WINDOW_WIDTH_SCALE, deriveFingerprintFlags, isMobileUserAgent, launchWindowSize,
+  chromiumHasExitSwitches, chromiumMediaArgs, DEFAULT_WINDOW_HEIGHT_SCALE, DEFAULT_WINDOW_WIDTH_SCALE, deriveFingerprintFlags, isMobileUserAgent, launchWindowSize,
   platformFromUA, proxyServerFlag,
 } from "./fingerprint.ts";
 export { isMobileUserAgent } from "./fingerprint.ts";
@@ -54,22 +54,25 @@ import type { SearchProviderBootstrapOptions, SearchProviderSetupResult } from "
 import { assertSafeProfileId } from "./profile-id.ts";
 import { dpapiKeysReadable, localStateDpapiKey } from "./dpapi.ts";
 import { captureFingerprint, recordCapture } from "./fingerprint-capture.ts";
+import { openChromiumPages } from "./cdp.ts";
 import type { FingerprintSample } from "./diagnose.ts";
 import { claimedScreenArea, watchWindowFit } from "./window-fit.ts";
 import { applySessionToEndpoint, bundleTabUrls, canonicalUserPageUrl, parseCapturedSessionBundle, readChromiumSessionCookies, readSessionInSubprocess, sessionCaptureSeed, SessionRestoreError, telegramHomeClient } from "./session.ts";
 import { PlaywrightWorkerError, resolvePlaywrightRuntime, runPlaywrightWorker } from "./playwright-runtime.ts";
-import { callFirefoxOwner, closeFirefoxOwner, firefoxEndpoint, FirefoxOwnerError, forgetFirefoxOwner, reserveFirefoxOwner, startFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
+import { callFirefoxOwner, closeFirefoxOwner, firefoxEndpoint, FirefoxOwnerError, forgetFirefoxOwner, reserveFirefoxOwner, startFirefoxOwner, firefoxOwnerExitLine, type FirefoxOwner } from "./firefox-runtime.ts";
 import { matchFirefoxProcesses } from "./firefox-lifecycle.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
-  completeProfileFingerprint, FIREFOX_RUNTIME_VERSION, firefoxLaunchConfig, firefoxPersonaOs, firefoxStartupPrefs, intelMacGraphicsVendor,
+  completeProfileFingerprint, FIREFOX_RUNTIME_VERSION, firefoxLaunchConfig, firefoxPersonaOs, hostPersonaOs, firefoxStartupPrefs, intelMacGraphicsVendor,
   type MacGraphicsVendor, syncFirefoxTimezone, SITE_CACHE_CAP_BYTES,
 } from "./firefox-config.ts";
 import {
   chromiumFontconfigFile, ensureFirefoxFontPack, FIREFOX_FONT_PACKS, firefoxFontPackFor, firefoxFontPackPrefs, pruneFirefoxFontPacks,
   type FirefoxFontPack,
 } from "./firefox-fonts.ts";
-import { renameWhenUnlocked, windowsSystemTool } from "./browser-install.ts";
+import { renameWhenUnlocked, sha256FileCached, windowsSystemTool } from "./browser-install.ts";
+import { chromiumTextBucketArgs, firefoxTextBucketPrefs, textBucket, writeTextBucketFontconfig } from "./real-variation.ts";
+import type { EngineKind } from "./software-host.ts";
 import {
   ALIASMODE_CHROMIUM_EXECUTABLE_SHA256,
   ALIASMODE_CHROMIUM_HOST_SCALE,
@@ -112,6 +115,10 @@ export function needsProxyRelay(profile: Profile): boolean {
 const SEARCH_PROVIDER_BOOTSTRAP_REVISION = 2;
 const SEARCH_PROVIDER_BOOTSTRAP_MARKER = `.aliasmode-search-bootstrap-v${SEARCH_PROVIDER_BOOTSTRAP_REVISION}`;
 const CLOUD_SESSION_AUTHORITY_MARKER = ".aliasmode-cloud-session-authority-v1";
+/** Holds the token of the last New identity this computer applied to the profile's data folder. */
+const NEW_IDENTITY_MARKER = ".aliasmode-new-identity";
+/** App folders that can sit in the profile data root (see profileDataPaths). No profile may use their name. */
+const RESERVED_DATA_DIRS = new Set(["cloud-cache"]);
 const UNGOOGLED_FIRST_RUN_URL = "chrome://ungoogled-first-run/";
 const NATIVE_SESSION_ARTIFACTS = [
   "Default/Sessions",
@@ -262,6 +269,8 @@ export type BrowserLaunchFailure =
   | "process_spawn"
   | "cdp_readiness";
 
+const PROXY_TIMEZONE_WARNING = "This profile shows your computer's timezone because the proxy location lookup failed. Set a timezone in the profile settings.";
+
 const PREFLIGHT_GUIDANCE = {
   chromium_setup: "Chrome runtime approval is missing or invalid. Run bun cli.ts setup, then restart AliasMode.",
   firefox_setup: "Firefox runtime approval is missing or invalid. Run bun cli.ts setup, then restart AliasMode.",
@@ -274,7 +283,7 @@ const PREFLIGHT_GUIDANCE = {
   firefox_arguments: "Firefox profiles cannot use Chromium launch arguments.",
   firefox_fonts_download: "The fonts for this profile's operating system could not be downloaded. Check your internet connection, then open the profile again.",
   cloakbrowser_download: "CloakBrowser could not be downloaded. Check your internet connection, then open the profile again.",
-  chromium155_host: "AliasMode Chromium requires Windows x64, Apple Silicon macOS, or Linux x64.",
+  chromium155_host: "AliasMode Chromium requires Windows x64, macOS, or Linux x64.",
   chromium155_macos_on_windows: "AliasMode Chromium cannot open a macOS profile on Windows. Open it on a Mac, or set its operating system to Windows.",
   chromium_sandbox: "This Linux computer blocks the Chrome sandbox. Run the AliasMode install command again. It asks for your password once to allow Chrome.",
   chromium155_download: "AliasMode Chromium could not be downloaded. Check your internet connection, then open the profile again.",
@@ -352,13 +361,6 @@ export interface BrowserProcessIdentity {
 }
 /** Exact process scan: null means the OS scan itself was inconclusive. */
 export type OwnedBrowserProcessFinder = (identity: BrowserProcessIdentity) => Promise<number[] | null>;
-/**
- * Label the launched window so an operator can tell which account a browser
- * belongs to among many open profiles — the visible cue AdsPower's panel used
- * to give. Prefixes the window/tab title with `<name> · #<serial>`. Best-effort:
- * a failure here must never fail (or slow) the launch. Injectable for tests.
- */
-export type WindowLabeler = (ws: string, label: string) => Promise<void>;
 /** Best-effort omnibox-provider setup in the running managed browser. */
 export type SearchProviderEnsurer = (
   options: SearchProviderBootstrapOptions,
@@ -375,7 +377,7 @@ export type CookieSetter = (ws: string, cookies: CookieRecord[]) => Promise<void
  */
 export const LAUNCH_PERSONA_KEYS = [
   "engine", "chromiumRuntime", "firefox", "hardware", "ua", "platformOs", "platform", "proxy", "proxyError",
-  "timezone", "locale", "screenWidth", "screenHeight", "displayScale", "fingerprintSeed", "extensions",
+  "timezone", "locale", "screenWidth", "screenHeight", "displayScale", "fingerprintSeed", "extensions", "blockMedia",
 ] as const satisfies readonly (keyof LaunchPersona)[];
 
 function launchProxyDigest(proxy: ProxySpec | null | undefined): string {
@@ -583,16 +585,6 @@ function isHttpUrl(raw: string): boolean {
   }
 }
 
-function sha256File(path: string): Promise<string> {
-  return new Promise((resolveHash, reject) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(path);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("error", reject);
-    stream.on("end", () => resolveHash(hash.digest("hex")));
-  });
-}
-
 const TELEGRAM_PLATFORM_ALIASES = new Set(["telegram.org", "telegram", "web.telegram.org"]);
 
 /** Shared platform classification for routing and Telegram's no-concurrent-use safety guard. */
@@ -647,6 +639,8 @@ export interface LauncherOptions {
   ensureDownloadedCloakBrowser?: (root: string) => Promise<string>;
   /** True when Linux blocks the user namespace of Chrome's sandbox (see linuxChromiumSandboxBlocked). */
   chromiumSandboxBlocked?: () => boolean;
+  /** Whether the engine draws in software on this computer (software-host.ts softwareRendering). Unknown by default. */
+  softwareRendering?: (kind: EngineKind, executable: string, hostOs: string) => Promise<boolean | undefined>;
   /** The GPU vendor of this Intel Mac. Read once from system_profiler by default. */
   macGraphicsVendor?: () => Promise<MacGraphicsVendor | undefined>;
   /** Installs a Firefox font pack under the runtimes root. Returns the folder of its fonts. */
@@ -700,12 +694,12 @@ export interface LauncherOptions {
   /** Injectable Windows DPAPI check for cookie-key tests. Defaults to PowerShell. */
   dpapiKeysReadable?: (keys: string[]) => Promise<boolean[] | null>;
   hostArch?: string;
+  /** This computer's timezone, which a proxied profile is not opened with unless the user typed it. Defaults to the system timezone. */
+  hostTimezone?: string;
   /** Scale of the host's primary display, such as 1.25 at 125%. Defaults to hostDisplayScale(). */
   hostScale?: number;
   /** Available area of the host's primary display as Firefox pages measure it. Defaults to hostDisplayAvail(). */
   hostAvail?: { width: number; height: number };
-  /** Label the window with the profile name + serial so operators can identify it. */
-  labelWindow?: WindowLabeler;
   /** Keep a Chromium 155 window no larger than the profile's screen. Injectable for tests. */
   watchWindowFit?: typeof watchWindowFit;
   /** Cross-platform kill-by-pid for the no-handle (post-restart) path. Injectable for tests. */
@@ -773,6 +767,8 @@ export interface LauncherOptions {
   resetStorageOnUncleanExit?: boolean;
   /** Poll budget for the CDP /json/version endpoint after spawn. */
   cdpReadyTimeoutMs?: number;
+  /** How often a Local browser on macOS is checked for a closed last window. */
+  windowCheckMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -804,12 +800,18 @@ export interface LaunchStartResult {
   nativeSessionLoaded?: boolean;
   /** True when the browser was already running and this call only attached to it. */
   reattached?: boolean;
+  /** Set when the browser opened anyway, but the user should know something. */
+  warning?: string;
 }
 
 export type LaunchGeneration = Pick<LaunchInfo, "debugPort" | "startedAt">;
 
 const DEFAULT_DATA_ROOT = "profiles";
 const DEFAULT_CDP_READY_TIMEOUT_MS = 180_000;
+/** A Local macOS browser is checked this often for a closed last window. */
+const WINDOW_CHECK_MS = 2_000;
+/** Checks in a row without a page before the last window counts as closed (about 6 s). */
+const WINDOW_CLOSED_CHECKS = 3;
 const DEFAULT_PID_RECOVERY_GRACE_MS = 30_000;
 const SESSION_PID_RECOVERY_TIMEOUT_MS = 30_000;
 const WINDOWS_PROCESS_SCAN_TIMEOUT_MS = 60_000;
@@ -1028,6 +1030,7 @@ export class Launcher {
   private runtimePrefetches = new Set<string>();
   private runtimesPruned = false;
   private chromiumSandboxBlockedFn: () => boolean;
+  private softwareRenderingFn: (kind: EngineKind, executable: string, hostOs: string) => Promise<boolean | undefined>;
   private macGraphicsVendorFn: () => Promise<MacGraphicsVendor | undefined>;
   private ensureFirefoxFontPackFn: (root: string, pack: FirefoxFontPack) => Promise<string>;
   /** Packs whose background download failed in this run; a launch still retries them. */
@@ -1062,10 +1065,9 @@ export class Launcher {
   private enforceHostCompatibility: boolean;
   private hostPlatform: NodeJS.Platform;
   private hostArch: string;
+  private hostTimezone: string;
   private hostScale: number;
   private hostAvail: { width: number; height: number } | null;
-  private labelWindowFn: WindowLabeler;
-  private skipDefaultWindowLabel: boolean;
   private watchWindowFitFn?: typeof watchWindowFit;
   private windowFits = new Map<string, { stop(): void }>();
   private killPidFn: (pid: number) => Promise<void>;
@@ -1082,6 +1084,9 @@ export class Launcher {
   private browserCloseFn: (ws: string, timeoutMs: number) => Promise<boolean>;
   private gracefulStopMs: number;
   private cdpReadyTimeoutMs: number;
+  private windowCheckMs: number;
+  /** Local macOS launches watched for their last window closing; see watchLastWindow. */
+  private lastWindowWatches = new Map<string, { timer: ReturnType<typeof setInterval>; generation: LaunchGeneration; misses: number; checking: boolean }>();
   private resetStorageOnUncleanExit: boolean;
   private log: (msg: string) => void;
 
@@ -1112,6 +1117,8 @@ export class Launcher {
    * overlap during that window.
    */
   private startsInFlight = new Map<string, Promise<LaunchStartResult>>();
+  /** Warnings of the start in flight, added to its result. */
+  private startWarnings = new Map<string, string>();
   private startModesInFlight = new Map<string, boolean>();
   /** Launch generations retained after a rejected start, keyed to that rejection. */
   private failedStartGenerations = new WeakMap<object, LaunchGeneration>();
@@ -1152,6 +1159,7 @@ export class Launcher {
     this.ensureDownloadedCloakBrowserFn = opts.ensureDownloadedCloakBrowser
       ?? ((root) => ensureCloakBrowser(root, this.hostPlatform, this.hostArch));
     this.chromiumSandboxBlockedFn = opts.chromiumSandboxBlocked ?? (() => false);
+    this.softwareRenderingFn = opts.softwareRendering ?? (async () => undefined);
     let macGraphicsVendor: Promise<MacGraphicsVendor | undefined> | undefined;
     this.macGraphicsVendorFn = opts.macGraphicsVendor ?? (() => macGraphicsVendor ??= readMacGraphicsVendor());
     this.ensureFirefoxFontPackFn = opts.ensureFirefoxFontPack ?? ((root, pack) => ensureFirefoxFontPack(root, pack));
@@ -1187,10 +1195,9 @@ export class Launcher {
     this.enforceHostCompatibility = opts.enforceHostCompatibility ?? !this.unsafeDisableIdentityGates;
     this.hostPlatform = opts.hostPlatform ?? process.platform;
     this.hostArch = opts.hostArch ?? process.arch;
+    this.hostTimezone = opts.hostTimezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     this.hostScale = opts.hostScale ?? hostDisplayScale();
     this.hostAvail = opts.hostAvail ?? hostDisplayAvail();
-    this.labelWindowFn = opts.labelWindow ?? defaultLabelWindow;
-    this.skipDefaultWindowLabel = this.unsafeDisableIdentityGates && opts.labelWindow === undefined;
     this.watchWindowFitFn = opts.watchWindowFit ?? (this.unsafeDisableIdentityGates ? undefined : watchWindowFit);
     this.killPidFn = opts.killPid ?? killByPid;
     this.killProcessGroupFn = opts.killProcessGroup ?? killProcessGroup;
@@ -1209,6 +1216,7 @@ export class Launcher {
     this.browserCloseFn = opts.browserClose ?? defaultBrowserClose;
     this.gracefulStopMs = opts.gracefulStopMs ?? 4000;
     this.cdpReadyTimeoutMs = opts.cdpReadyTimeoutMs ?? DEFAULT_CDP_READY_TIMEOUT_MS;
+    this.windowCheckMs = opts.windowCheckMs ?? WINDOW_CHECK_MS;
     this.resetStorageOnUncleanExit = opts.resetStorageOnUncleanExit ?? false;
     this.log = opts.log ?? ((m) => console.log(`[aliasmode] ${m}`));
   }
@@ -1254,6 +1262,25 @@ export class Launcher {
     const persona = profile.platformOs || platformFromUA(profile.ua);
     return this.hostPlatform === "linux" && supportsChromium155Host(this.hostPlatform, this.hostArch) && profile.chromiumRuntime
       && persona === "windows" ? FIREFOX_FONT_PACKS.windows : undefined;
+  }
+
+  /**
+   * Whether this launch runs on a computer that draws in software, for a persona of this computer's
+   * Windows or Linux: it then shows the true software renderer and the profile's text bucket, with no
+   * noise (software-host.ts, real-variation.ts). Another OS's persona keeps its identity.
+   */
+  private async softwareHost(profile: Profile, kind: EngineKind, executable: string): Promise<boolean> {
+    const hostOs = hostPersonaOs(this.hostPlatform);
+    if (hostOs === "macos") return false;
+    const persona = kind === "firefox" ? firefoxPersonaOs(profile) : profile.chromiumRuntime && (profile.platformOs || platformFromUA(profile.ua));
+    if (persona !== hostOs) return false;
+    return await this.softwareRenderingFn(kind, executable, hostOs) === true;
+  }
+
+  /** The FONTCONFIG_FILE of a Linux profile's text bucket on a computer that draws in software. */
+  private textBucketFontconfig(profile: Profile): string | undefined {
+    return writeTextBucketFontconfig(join(this.chromiumRuntimeRoot, "text-buckets"), textBucket(profile.fingerprintSeed, "linux"),
+      process.env.FONTCONFIG_FILE || undefined);
   }
 
   /** Install the profile's font pack, waiting for the download when no prefetch did it. */
@@ -1394,16 +1421,17 @@ export class Launcher {
     }
     if (!stat.isFile()) throw new Error(`${engine} binary is not a regular file`);
 
-    const key = [expected, path, stat.dev, stat.ino, stat.size, stat.mtimeMs].join(":");
+    const key = [expected, path, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
     if (!forceHash && this.verifiedBinaryCache?.key === key) return this.verifiedBinaryCache;
     if (!forceHash && this.binaryVerificationInFlight?.key === key) return this.binaryVerificationInFlight.promise;
 
     let promise!: Promise<{ key: string; path: string; sha256: string }>;
-    promise = sha256File(path)
+    promise = sha256FileCached(path)
       .then((actual) => {
         // Detect an updater replacing the executable while it is being read.
         // The forced pre-spawn pass below also closes the longer preflight
         // window between the initial approval check and process creation.
+        // It reads the file again only when its identity (inode, size, mtime, ctime) changed.
         let finalPath: string;
         let finalStat: ReturnType<typeof statSync>;
         try {
@@ -1415,7 +1443,7 @@ export class Launcher {
             (error instanceof Error ? error.message : String(error)),
           );
         }
-        const finalKey = [expected, finalPath, finalStat.dev, finalStat.ino, finalStat.size, finalStat.mtimeMs].join(":");
+        const finalKey = [expected, finalPath, finalStat.dev, finalStat.ino, finalStat.size, finalStat.mtimeMs, finalStat.ctimeMs].join(":");
         if (finalPath !== path || finalKey !== key || !finalStat.isFile()) {
           throw new Error("approved CloakBrowser binary changed while it was being verified; refusing to launch");
         }
@@ -1643,6 +1671,16 @@ export class Launcher {
     return ip;
   }
 
+  /** The loopback ports this launch's pages must find closed (ports.ts closedLoopbackPorts). */
+  private closedLoopbackPorts(relayPort?: number): string {
+    return closedLoopbackPorts({ apiPort: currentAliasmodePort(), debugPorts: this.portRange, relayPort, autofillPort: this.autofill?.port });
+  }
+
+  /** Where the profile's pages are, from the same proxy exit lookup as its timezone. Nothing without a proxy. */
+  private exitGeolocation(profile: Profile, exit: ExitLocation | null): ProfileGeolocation | undefined {
+    return profile.proxy ? profileGeolocation(exit, profile.timezone, profile.fingerprintSeed) ?? undefined : undefined;
+  }
+
   /**
    * Build the full CloakBrowser argv for a launch. Identity flags come from
    * the stored profile; `port`/`userDataDir` are per-launch session detail;
@@ -1658,6 +1696,8 @@ export class Launcher {
     restoreLastSession = false,
     webRtcIp?: string,
     keepAlive = false,
+    geolocation?: ProfileGeolocation,
+    softwareHost = false,
   ): string[] {
     const { chromeArgs } = splitLaunchUrls(launchArgs);
     const forwardedArgs = validateForwardedLaunchArgs(chromeArgs);
@@ -1692,7 +1732,11 @@ export class Launcher {
       // and across thousands of Cloud profiles that reached 166 GB on one operator's
       // machine. Cookies/site data are separate stores; this only trims asset caching.
       `--disk-cache-size=${20 * 1024 * 1024}`,
-      ...deriveFingerprintFlags(screen),
+      ...deriveFingerprintFlags(screen, undefined, softwareHost),
+      // On a computer that draws in software, the profile's Windows text bucket (real-variation.ts).
+      ...(softwareHost && this.hostPlatform === "win32" ? chromiumTextBucketArgs(textBucket(profile.fingerprintSeed, "windows")) : []),
+      // Only profiles made with the engine's second media device table; the rest keep their devices.
+      ...chromiumMediaArgs(profile, this.hostPlatform),
     ];
     // Chromium builds with different signatures share one "Chromium Safe Storage" Keychain item,
     // and macOS stops the second build with a password prompt. The runtimes that the app
@@ -1709,6 +1753,11 @@ export class Launcher {
     // sessions. Chromium 155 then shows no card at all. With the blocklist ignored, it shows the
     // card that the profile seed selects, with WebGL 2 and WebGPU to match.
     if (this.hostPlatform === "win32" && profile.chromiumRuntime) args.push("--ignore-gpu-blocklist");
+    // On the Basic Render Driver stock Chrome has WebGL but draws 2D canvas on the CPU; without the
+    // blocklist the engine would draw it on the GPU, with other pixels (measured 2026-12-11).
+    if (this.hostPlatform === "win32" && profile.chromiumRuntime && softwareHost) {
+      args.push("--disable-accelerated-2d-canvas", "--disable-gpu-rasterization");
+    }
     // Chromium 155 draws pages at this scale. Without it, Windows stretches pages drawn at 100%
     // on a 125% or 150% display and they look blurry. A build without the host-scale patch
     // still draws at the profile's 100%, so it gets 1.
@@ -1718,11 +1767,22 @@ export class Launcher {
       const displayNo = profileDisplayNo(profile.customNo, this.store.getSerial(profile.id));
       // Windows drops trailing spaces from switch values, so the engine adds the space itself.
       args.push(`--aliasmode-window-label=${buildWindowLabel(profile.name, displayNo).trimEnd()}`);
+      // The engine draws the profile number on the Windows taskbar button of each window; an
+      // engine without the switch ignores it.
+      if (displayNo != null) args.push(`--aliasmode-window-badge=${displayNo}`);
     }
     args.push(`--force-webrtc-ip-handling-policy=${webRtcPolicy(profile)}`);
     // The engine sends no WebRTC packet behind the proxy, and shows a page the proxy's exit IP as
     // its public address, as a browser at that exit would, in place of no candidate at all.
     if (webRtcIp && this.chromiumWebRtcIp(profile)) args.push(`--fingerprint-webrtc-ip=${webRtcIp}`);
+    // navigator.geolocation answers with a place near the proxy exit (profileGeolocation), never this computer's.
+    // The macOS 159 build knows neither flag yet (chromiumHasExitSwitches).
+    const exitSwitches = profile.chromiumRuntime && chromiumHasExitSwitches(this.hostPlatform);
+    if (geolocation && exitSwitches) {
+      args.push(`--fingerprint-geolocation=${geolocation.latitude},${geolocation.longitude},${geolocation.accuracy}`);
+    }
+    // Pages find the app's own local services and remote-desktop servers on this computer closed.
+    if (exitSwitches) args.push(`--aliasmode-closed-loopback-ports=${this.closedLoopbackPorts(relayPort)}`);
     // We launch the raw stealth chromium binary, which behaves like stock
     // Chromium: the PRESENCE of --headless (any value, even "false") turns
     // headless ON. So headful = omit the flag entirely; headless = pass it.
@@ -1780,6 +1840,9 @@ export class Launcher {
     const disableFeatures = "--disable-features=";
     if (profile.chromiumRuntime) {
       const features = ["DeviceBoundSessions", "EnableBoundSessionCredentials"];
+      // Stock Chrome on a Linux computer that draws in software has no WebGL: it no longer falls back
+      // to SwiftShader for pages. The engine keeps that fallback unless this feature is off.
+      if (softwareHost && this.hostPlatform === "linux") features.push("AllowSwiftShaderFallback");
       for (const arg of forwardedArgs) if (arg.startsWith(disableFeatures)) features.push(arg.slice(disableFeatures.length));
       args.push(`${disableFeatures}${features.join(",")}`);
       // A Google web login also signs Chromium 155 itself in (Dice). The build has no OAuth client,
@@ -1851,7 +1914,7 @@ export class Launcher {
     return !!profile.proxy && !!profile.chromiumRuntime && ALIASMODE_CHROMIUM_WEBRTC_IP;
   }
 
-  /** AliasMode's own Chromium 155 builds take the window label as a launch switch instead of a page script. */
+  /** AliasMode's own Chromium 155 builds take the window label as a launch switch. Pages can read a title script, so CloakBrowser gets no label. */
   private nativeWindowLabel(profile: Profile): boolean {
     return !!profile.chromiumRuntime && ALIASMODE_CHROMIUM_WINDOW_LABEL;
   }
@@ -2045,7 +2108,12 @@ export class Launcher {
           this.log(`start ${profileId}: waiting for in-flight stop to settle`);
           await stopping;
         }
-        return await this.doStart(profileId, launchArgs, opts);
+        this.startWarnings.delete(profileId);
+        const result = await this.doStart(profileId, launchArgs, opts);
+        this.watchLastWindow(profileId, opts, requestedHeadless);
+        const warning = this.startWarnings.get(profileId);
+        this.startWarnings.delete(profileId);
+        return warning ? { ...result, warning } : result;
       })
       .catch((error) => {
         if (error instanceof BrowserLaunchError || error instanceof SessionRestoreError) {
@@ -2297,28 +2365,39 @@ export class Launcher {
     // The proxy exit is looked up once per launch. A missing or stale saved timezone (an import
     // whose lookup failed, a rotating proxy that moved) becomes the exit's before any engine reads
     // the profile, so pages see the timezone of the IP they come from. Without an answer the saved
-    // timezone stays, and so does one the user typed. The exit IP is WebRTC's public address below.
+    // timezone stays, and so does one the user typed. The language follows only while it is still the
+    // default of the saved timezone. The exit IP is WebRTC's public address below.
+    // Chromium's binary check (a download, or a full hash on the first open) runs during the lookup.
+    const earlyBinary = profile.engine === "firefox" ? undefined : this.verifyConfiguredBinary(false, binaryKind(profile));
+    earlyBinary?.catch(() => {});
     const proxy = profile.proxy;
     const lookupExit = () => proxy && this.lookupExitLocationFn ? this.lookupExitLocationFn(proxy).catch(() => null) : Promise.resolve(null);
     let exit = await lookupExit();
+    const needsExitIp = !!proxy && (profile.engine === "firefox" || this.chromiumWebRtcIp(profile));
+    const needsExitTimezone = !!proxy && !!this.lookupExitLocationFn && !profile.timezoneManual && (!profile.timezone || profile.timezone === this.hostTimezone);
     // Without the exit IP, WebRTC behind the proxy finds no address at all, which a real browser
-    // never shows. A slow lookup gets more time and a failed one a second try, both through the proxy.
-    if (!exit?.ip && proxy && (profile.engine === "firefox" || this.chromiumWebRtcIp(profile))) exit = await lookupExit();
+    // never shows, and a timezone that is still this computer's would show next to the proxy's IP.
+    // A slow lookup gets more time through the proxy; a failed one is asked again after a minute.
+    if ((needsExitIp && !exit?.ip) || (needsExitTimezone && !exit?.timezone)) exit = await lookupExit();
     if (exit?.timezone && exit.timezone !== profile.timezone && !profile.timezoneManual) {
-      const updated = { ...this.requireUnchangedProfile(profileId, profileSnapshot, "proxy exit lookup"), timezone: exit.timezone };
+      const unchanged = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy exit lookup");
+      const updated = { ...unchanged, timezone: exit.timezone, locale: localeAfterProxyExit(unchanged, exit) };
       syncFirefoxTimezone(updated);
       this.store.upsertProfile(updated);
       profile = this.store.getProfile(profileId)!;
       profileSnapshot = JSON.stringify(profile);
-      this.log(`profile ${profileId} timezone set to ${exit.timezone} from its proxy exit`);
+      this.log(`profile ${profileId} timezone set to ${exit.timezone}${profile.locale !== unchanged.locale ? ` and language to ${profile.locale}` : ""} from its proxy exit`);
     }
+    // Still no answer: the browser opens, and the user is told.
+    if (needsExitTimezone && !exit?.timezone) this.startWarnings.set(profileId, PROXY_TIMEZONE_WARNING);
     if (profile.engine === "firefox") {
       return this.startFreshFirefox(profile, startupUrls, opts, pendingSession, exit);
     }
     const webRtcIp = this.chromiumWebRtcIp(profile) ? this.webRtcExitIp(profile, exit) : undefined;
+    const geolocation = profile.chromiumRuntime && chromiumHasExitSwitches(this.hostPlatform) ? this.exitGeolocation(profile, exit) : undefined;
     // Without the fonts of its OS, the browser shows this computer's fonts in place of them.
     const fontPack = this.fontPack(profile);
-    const fontconfigFile = fontPack
+    let fontconfigFile = fontPack
       ? chromiumFontconfigFile(await this.installFontPack(fontPack), process.env.FONTCONFIG_FILE || undefined)
       : undefined;
 
@@ -2326,12 +2405,14 @@ export class Launcher {
     // been canonicalized and matched byte-for-byte against the deployment pin.
     let verifiedBinary: { path: string; sha256: string };
     try {
-      verifiedBinary = await this.verifyConfiguredBinary(false, binaryKind(profile));
+      verifiedBinary = await (earlyBinary ?? this.verifyConfiguredBinary(false, binaryKind(profile)));
     } catch (error) {
       if (error instanceof BrowserLaunchError) throw error;
       throw new BrowserLaunchError("binary_verification");
     }
     const launchBinaryPath = verifiedBinary.path;
+    const softwareHost = await this.softwareHost(profile, "chromium", launchBinaryPath);
+    if (softwareHost && this.hostPlatform === "linux") fontconfigFile = this.textBucketFontconfig(profile);
 
     const userDataDir = this.userDataDir(profileId);
     const existingUserDataDir = existsSync(userDataDir);
@@ -2386,6 +2467,7 @@ export class Launcher {
     const restoreLastSession = nativeSessionAvailable;
 
     if (profile.proxy) await this.persistWebRtcPolicyPreference(profileId);
+    await this.persistImagesPreference(profileId, !!profile.blockMedia);
 
     // Identity bookmark (#2): `<name> · #<serial>` on a visible bookmark bar, pointing at the card.
     if (SESSION_LAUNCH) {
@@ -2428,7 +2510,8 @@ export class Launcher {
         profile = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy relay startup");
       }
       const args = this.buildArgs(
-        profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession, webRtcIp, opts.keepAliveWithoutWindows,
+        profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession, webRtcIp, opts.keepAliveWithoutWindows, geolocation,
+        softwareHost,
       );
       this.log(`launching ${profileId} on port ${port} (seed ${profile.fingerprintSeed})`);
       launchStartedAt = Date.now();
@@ -2572,22 +2655,6 @@ export class Launcher {
         }
       }
       profile = this.requireUnchangedProfile(profileId, profileSnapshot, "search provider setup");
-
-      // Label the window so the operator can tell which account this browser is
-      // among many open profiles (the cue AdsPower's panel gave). Registered
-      // before navigation so the title script is in place when the platform page
-      // loads. Strictly best-effort — never fail or stall a launch on it. Chromium 155
-      // got the label as a launch switch, so its pages get no title script. On Mac CloakBrowser has
-      // no such switch, and a title script is visible to pages, so its windows there go unlabeled.
-      const pageLabelHidden = this.hostPlatform === "darwin";
-      if (!this.skipDefaultWindowLabel && !this.nativeWindowLabel(profile) && !pageLabelHidden) {
-        try {
-          const displayNo = profileDisplayNo(profile.customNo, this.store.getSerial(profileId));
-          await this.labelWindowFn(ws, buildWindowLabel(profile.name, displayNo));
-        } catch (err) {
-          this.log(`window label failed for ${profileId} (continuing): ${err instanceof Error ? err.message : err}`);
-        }
-      }
 
       // Identity card (#3): open the AdsPower-style landing page in its OWN tab (leaves the
       // automation's tab 0 untouched). Native session restore may already contain it.
@@ -2827,6 +2894,7 @@ export class Launcher {
     let binary: { path: string; sha256: string };
     try { binary = await this.verifyConfiguredBinary(true, "firefox"); }
     catch { throw new BrowserLaunchError("binary_verification"); }
+    const softwareHost = await this.softwareHost(profile, "firefox", binary.path);
     await this.cacheClears.get(profileId);
     // A profile of another OS never opens without that OS's fonts: it would show this
     // computer's font list. The first open waits for the download when no prefetch did it.
@@ -2901,17 +2969,22 @@ export class Launcher {
         ? { server: `http://127.0.0.1:${launch.relayPort}` }
         : resolvedProxy ? { server: `${resolvedProxy.type}://${resolvedProxy.host}:${resolvedProxy.port}` } : undefined;
       // The engine shows the label in the native window title and adds the " — " separator itself,
-      // so no page script edits document.title.
-      const windowLabel = this.skipDefaultWindowLabel
-        ? undefined
-        : buildWindowLabel(profile.name, profileDisplayNo(profile.customNo, this.store.getSerial(profileId))).replace(/ — $/, "");
+      // so no page script edits document.title. It draws the badge, the profile number, on the
+      // window's icon, as AliasMode Chromium does with --aliasmode-window-badge.
+      const displayNo = profileDisplayNo(profile.customNo, this.store.getSerial(profileId));
+      const windowLabel = { text: buildWindowLabel(profile.name, displayNo).replace(/ \u2014 $/, ""), badge: displayNo ?? undefined };
       const running = await this.firefoxRuntime.start({
         profileId, executablePath: binary.path, executableSha256: binary.sha256,
-        userDataDir, config: firefoxLaunchConfig(profile, windowLabel, fontsDir, webRtcIp, intelMac, hostAvail), proxy, headless,
+        userDataDir, proxy, headless,
+        config: firefoxLaunchConfig(profile, windowLabel, fontsDir, webRtcIp, intelMac, hostAvail, undefined, this.exitGeolocation(profile, exit),
+          this.closedLoopbackPorts(launch.relayPort), hostPersonaOs(this.hostPlatform), softwareHost),
+        // On a computer that draws in software, the profile's text bucket (real-variation.ts).
+        ...(softwareHost && this.hostPlatform === "linux" ? { fontconfigFile: this.textBucketFontconfig(profile) } : {}),
         prefs: {
           ...firefoxStartupPrefs(profile, this.hostPlatform, this.hostArch),
           ...(fontsDir ? firefoxFontPackPrefs(fontsDir, this.hostPlatform) : {}),
           ...(!proxy ? { "network.proxy.type": 0 } : {}),
+          ...(softwareHost && this.hostPlatform === "win32" ? firefoxTextBucketPrefs(textBucket(profile.fingerprintSeed, "windows")) : {}),
           // Firefox outlives its last window on macOS anyway; elsewhere the engine keeps running for this pref.
           ...(opts.keepAliveWithoutWindows && this.hostPlatform !== "darwin" ? { "aliasmode.keepAliveWithoutWindows": true } : {}),
         },
@@ -2923,6 +2996,7 @@ export class Launcher {
           launch.firefoxOwner = { ...owner, ...spawned };
           this.store.recordLaunch(launch);
         },
+        onExit: (info) => this.log(`${profileId}: ${firefoxOwnerExitLine(info)}`),
         onReady: (ready) => {
           launch.firefoxOwner = ready;
           launch.pid = ready.browserPid;
@@ -3700,6 +3774,54 @@ export class Launcher {
   }
 
   /**
+   * On macOS a browser keeps running after its last window closes, so a Local profile stayed
+   * "running" with no window, unlike on Windows and Linux. Stop it as the app's Close does once no
+   * page is left for several checks in a row. A script that closes every page and opens a new one
+   * at once keeps its browser. A browser with no page ends on Windows and Linux too, so scripts and
+   * reattached browsers get the same rule there and here. Cloud keeps its browser alive and saves it
+   * itself, and remote mode restores its own session, so only Local launches are watched.
+   */
+  private watchLastWindow(profileId: string, opts: LaunchStartOptions, headless: boolean): void {
+    if (this.hostPlatform !== "darwin" || headless || opts.keepAliveWithoutWindows || opts.restoreLocalSession === false) return;
+    const launch = this.store.getLaunch(profileId);
+    if (!launch) return;
+    const generation = { debugPort: launch.debugPort, startedAt: launch.startedAt };
+    const existing = this.lastWindowWatches.get(profileId);
+    if (existing && existing.generation.debugPort === generation.debugPort && existing.generation.startedAt === generation.startedAt) return;
+    this.unwatchLastWindow(profileId);
+    const watch = { generation, misses: 0, checking: false, timer: undefined as unknown as ReturnType<typeof setInterval> };
+    watch.timer = setInterval(() => { void this.checkLastWindow(profileId, watch).catch(() => {}); }, this.windowCheckMs);
+    (watch.timer as { unref?: () => void }).unref?.();
+    this.lastWindowWatches.set(profileId, watch);
+  }
+
+  private unwatchLastWindow(profileId: string): void {
+    const watch = this.lastWindowWatches.get(profileId);
+    if (!watch) return;
+    clearInterval(watch.timer);
+    this.lastWindowWatches.delete(profileId);
+  }
+
+  private async checkLastWindow(
+    profileId: string,
+    watch: { generation: LaunchGeneration; misses: number; checking: boolean },
+  ): Promise<void> {
+    if (watch.checking || this.lastWindowWatches.get(profileId) !== watch) return;
+    if (!this.launchGenerationMatches(profileId, watch.generation)) { this.unwatchLastWindow(profileId); return; }
+    if (this.startsInFlight.has(profileId) || this.stopsInFlight.has(profileId)) return;
+    watch.checking = true;
+    try {
+      watch.misses = await this.hasPageTargets(profileId) ? 0 : watch.misses + 1;
+      if (watch.misses < WINDOW_CLOSED_CHECKS || this.lastWindowWatches.get(profileId) !== watch) return;
+      this.unwatchLastWindow(profileId);
+      this.log(`${profileId}: last browser window closed; stopping the browser`);
+      await this.stop(profileId, watch.generation);
+    } finally {
+      watch.checking = false;
+    }
+  }
+
+  /**
    * Stop the browser for `profileId`; true only when teardown is confirmed.
    * When `expected` is set, refuse a replacement launch generation.
    * Concurrent stops coalesce, and start() will wait for this full transition
@@ -3707,6 +3829,7 @@ export class Launcher {
    */
   async stop(profileId: string, expected?: LaunchGeneration): Promise<boolean> {
     if (expected && !this.launchGenerationMatches(profileId, expected)) return false;
+    this.unwatchLastWindow(profileId);
     const existingStop = this.stopsInFlight.get(profileId);
     const starting = this.startsInFlight.get(profileId);
     const startQueuedAfterExistingStop = !!existingStop && !!starting &&
@@ -4386,17 +4509,45 @@ export class Launcher {
    * window among many open profiles. Uses CDP Browser.setWindowBounds: a
    * minimize→normal cycle which forces the window manager to re-raise + focus.
    */
-  async bringToFront(profileId: string): Promise<{ browserPid?: number }> {
+  async listTrayTabs() {
+    return Promise.all(this.store.listLaunches().map(async (launch) => {
+      const group = { profileId: launch.profileId, name: this.store.getProfile(launch.profileId)?.name || launch.profileId, startedAt: launch.startedAt };
+      try {
+        let pages: Array<{ id: string; title: string; url: string }>;
+        if (launch.firefoxOwner) {
+          await this.firefoxStatus(launch);
+          pages = await this.firefoxRuntime.call(launch.firefoxOwner, "list-tabs", {}, { timeoutMs: 1500 });
+        } else {
+          const response = await this.fetchFn(`http://127.0.0.1:${launch.debugPort}/json/list`);
+          if (!response.ok) throw new Error("Cannot read tabs");
+          const targets = await response.json() as Array<{ type: string; id: string; title: string; url: string }>;
+          pages = targets.filter(target => target.type === "page");
+        }
+        if (!this.launchGenerationMatches(launch.profileId, launch)) throw new Error("Browser restarted");
+        const tabs = pages.map(({ id, title, url }) => {
+          const location = URL.canParse(url) ? new URL(url) : null;
+          const domain = location?.hostname || location?.protocol || "";
+          return { id, title: title || domain || "Untitled", domain };
+        });
+        return { ...group, tabs, unavailable: false };
+      } catch {
+        return { ...group, tabs: [], unavailable: true };
+      }
+    }));
+  }
+
+  async bringToFront(profileId: string, tab?: { id: string; startedAt: number }): Promise<{ browserPid?: number }> {
     const launch = this.store.getLaunch(profileId);
     if (!launch) throw new Error("profile is not running");
+    if (tab && launch.startedAt !== tab.startedAt) throw new Error("Browser restarted");
     if (launch.engine === "firefox" && launch.firefoxOwner) {
       await this.firefoxStatus(launch);
-      await this.firefoxRuntime.call(launch.firefoxOwner, "bring-to-front", {});
+      await this.firefoxRuntime.call(launch.firefoxOwner, "bring-to-front", tab ? { targetId: tab.id } : {});
       // The desktop app raises the window by this process on Windows (see raise_window).
-      return this.hostPlatform === "win32" ? { browserPid: launch.firefoxOwner.browserPid } : {};
+      return this.hostPlatform === "win32" || tab ? { browserPid: launch.firefoxOwner.browserPid } : {};
     }
-    await raiseWindow(launch.ws);
-    return {};
+    await raiseWindow(launch.ws, tab?.id);
+    return tab ? { browserPid: launch.pid } : {};
   }
 
   /**
@@ -4439,7 +4590,8 @@ export class Launcher {
   private async shareComponents(profileId: string, componentsDir: string): Promise<void> {
     if (!this.store.getProfile(profileId) || this.store.getLaunch(profileId)) return;
     const base = this.containedUserDataDir(profileId, "share Chromium components");
-    if (!base) return;
+    // A Cloud profile never opened on this computer has no folder yet: nothing to share, nothing to log.
+    if (!base || !existsSync(base)) return;
     try {
       await shareChromiumComponents(base, componentsDir);
     } catch (error) {
@@ -4535,6 +4687,39 @@ export class Launcher {
         /* best-effort: a locked/unreadable prefs file must not block the launch */
       }
     }
+  }
+
+  /**
+   * "Save proxy traffic": block images with the profile's content setting. The --blink-settings flag is ignored for
+   * the first page of a tab that starts on chrome://newtab/, so it cannot do this alone.
+   */
+  private async persistImagesPreference(profileId: string, block: boolean): Promise<void> {
+    const base = this.containedUserDataDir(profileId, "persistImagesPreference");
+    if (!base) throw new Error(`cannot persist image setting for unsafe profile id ${JSON.stringify(profileId)}`);
+    const file = join(base, "Default", "Preferences");
+    let prefs: any = {};
+    if (existsSync(file)) {
+      try { prefs = JSON.parse(readFileSync(file, "utf8")); }
+      catch (error) {
+        if (!block) return;
+        throw new Error(`cannot persist image setting for ${profileId}: Preferences is unreadable (${error instanceof Error ? error.message : error})`);
+      }
+    } else if (!block) return;
+    if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) {
+      if (!block) return;
+      throw new Error(`cannot persist image setting for ${profileId}: Preferences root is not an object`);
+    }
+    const values = prefs.profile?.default_content_setting_values;
+    if (!block && values?.images === undefined) return;
+    if (block) {
+      prefs.profile = { ...(prefs.profile && typeof prefs.profile === "object" ? prefs.profile : {}) };
+      prefs.profile.default_content_setting_values = { ...(prefs.profile.default_content_setting_values ?? {}), images: 2 };
+    } else {
+      delete values.images;
+    }
+    mkdirSync(join(base, "Default"), { recursive: true });
+    try { await writeFileAtomic(file, JSON.stringify(prefs)); }
+    catch (error) { throw new Error(`cannot persist image setting for ${profileId}: ${error instanceof Error ? error.message : error}`); }
   }
 
   /** Persist the WebRTC routing floor as profile state as well as argv state. */
@@ -4668,6 +4853,8 @@ export class Launcher {
    */
   private containedUserDataDir(profileId: string, op: string): string | null {
     try {
+      // The Cloud profile folder sits inside a custom profile folder; a profile named after it would hold every Cloud profile.
+      if (RESERVED_DATA_DIRS.has(profileId.toLowerCase())) throw new Error("the name of an app folder");
       return this.userDataDir(profileId);
     } catch (error) {
       this.log(`${op}: refusing unsafe/out-of-root path for ${JSON.stringify(profileId)} (${error instanceof Error ? error.message : error})`);
@@ -4686,6 +4873,61 @@ export class Launcher {
     if (!dir) return false;
     rmSync(dir, { recursive: true, force: true });
     return true;
+  }
+
+  /**
+   * "New identity": delete a closed profile's whole user-data dir (cookies, history, cache, site
+   * storage, service workers). Waits for the cache delete that runs on after a stop and refuses
+   * while any lifecycle can still use the dir. The shared Chromium components live beside the
+   * browser, not here, so they stay.
+   */
+  async resetUserData(profileId: string): Promise<void> {
+    await this.cacheCleanupSettled(profileId);
+    if (this.profileDeletionBlocked(profileId)) throw new Error("close the profile before starting a new identity");
+    const refusal = this.resetUserDataRefusal(profileId);
+    if (refusal) throw new Error(refusal);
+    const dir = this.userDataDir(profileId);
+    // A leaked browser would hold its files open; on Windows the delete then fails partway.
+    if (existsSync(dir)) await this.reapForeignProfileDirHolders(profileId, dir);
+    // Async, as in clearCacheDirs: a synchronous delete of a large profile stalls every proxy relay.
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  /** Whether this computer already deleted the profile's browser data for the New identity with this token. */
+  newIdentityApplied(profileId: string, token: string): boolean {
+    const base = this.containedUserDataDir(profileId, "newIdentityApplied");
+    if (!base) return false;
+    try {
+      return readFileSync(join(base, NEW_IDENTITY_MARKER), "utf8") === token;
+    } catch (error) {
+      // Only a missing marker means "not applied". Any other read error fails the open instead of deleting data.
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
+  /** Note, right after resetUserData, that this computer applied the New identity with this token. */
+  recordNewIdentity(profileId: string, token: string): void {
+    const base = this.containedUserDataDir(profileId, "recordNewIdentity");
+    if (!base) throw new Error(`refusing unsafe profile id ${JSON.stringify(profileId)}`);
+    const marker = join(base, NEW_IDENTITY_MARKER);
+    const temporary = `${marker}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      mkdirSync(base, { recursive: true });
+      writeFileSync(temporary, token, { flag: "wx" });
+      renameSync(temporary, marker);
+    } catch (error) {
+      try { rmSync(temporary, { force: true }); } catch {}
+      throw error;
+    }
+  }
+
+  /** Why resetUserData refuses this profile whether it is open or not; callers check it before they close it. */
+  resetUserDataRefusal(profileId: string): string | undefined {
+    // Windows and macOS folders ignore letter case: "Ab1" and "ab1" are one folder, and the other may be open.
+    if (this.store.hasCaseVariant(profileId)) return "another profile's id differs from this one only in letter case; they share one folder";
+    if (!this.containedUserDataDir(profileId, "resetUserData")) return `refusing unsafe profile id ${JSON.stringify(profileId)}`;
+    return undefined;
   }
 
   async reconcileOrphan(
@@ -4853,7 +5095,7 @@ export class Launcher {
  * JSON-RPC directly (rather than Playwright) because the raise uses Browser-domain
  * commands: find a page target, get its window, then minimize→normal it.
  */
-function raiseWindow(browserWsUrl: string): Promise<void> {
+function raiseWindow(browserWsUrl: string, targetId?: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(browserWsUrl);
     let nextId = 1;
@@ -4883,13 +5125,15 @@ function raiseWindow(browserWsUrl: string): Promise<void> {
     ws.onopen = async () => {
       try {
         const { targetInfos } = await send("Target.getTargets");
-        const page = (targetInfos as any[]).find((t) => t.type === "page") ?? (targetInfos as any[])[0];
+        const page = targetId
+          ? targetInfos.find((t: { type: string; targetId: string }) => t.type === "page" && t.targetId === targetId)
+          : targetInfos.find((t: { type: string }) => t.type === "page") ?? targetInfos[0];
         if (!page) throw new Error("no window to raise");
         const win = await send("Browser.getWindowForTarget", { targetId: page.targetId });
         const windowId = win?.windowId;
         if (windowId == null) throw new Error("no window to raise");
         // Restore first if it was minimized.
-        if (win?.bounds?.windowState && win.bounds.windowState !== "normal") {
+        if (win?.bounds?.windowState && win.bounds.windowState !== "normal" && (!targetId || win.bounds.windowState === "minimized")) {
           await send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
         }
         if (process.platform === "linux") {
@@ -4903,7 +5147,7 @@ function raiseWindow(browserWsUrl: string): Promise<void> {
             await sleep(200);
             await send("Browser.setWindowBounds", { windowId, bounds: { width: b.width, height: b.height } });
           }
-        } else {
+        } else if (!targetId || process.platform !== "darwin") {
           // Windows/macOS: a background app can't call SetForegroundWindow at will, but RESTORING a
           // window FROM minimized is the OS-sanctioned exception that brings it to the front + focuses
           // it. A quick minimize→normal cycle is the reliable raise on the operator's Windows desktop.
@@ -5870,6 +6114,9 @@ async function writeFileAtomic(path: string, data: string): Promise<void> {
 }
 
 const defaultNavigate: LaunchNavigator = async (ws, urls, replacePages = false) => {
+  // Chromium opens pages over raw CDP from this process: a Playwright worker costs 0.6-1.4 s per open
+  // and attaches to every tab.
+  if (!replacePages && !ws.startsWith("firefox://")) return openChromiumPages(ws, urls);
   await runPlaywrightWorker("navigate", {
     endpoint: ws,
     urls,
@@ -5893,46 +6140,6 @@ export function buildWindowLabel(name: string, serial: number | string | null): 
   const n = (name || "").trim() || "profile";
   return serial != null && serial !== "" ? `${n} · #${serial} — ` : `${n} — `;
 }
-
-/**
- * In-page script that keeps `label` prefixed on the window/tab title. The
- * platform (X is an SPA) rewrites document.title constantly, so a one-shot set
- * won't stick: re-apply on every title mutation, plus a slow interval as a
- * belt-and-suspenders. The `startsWith(label)` guard makes our own write a
- * no-op so the MutationObserver can't loop. Self-contained (serialized to the
- * page) and fully defensive — it must never throw into the host page.
- */
-function buildLabelScript(label: string): string {
-  const L = JSON.stringify(label);
-  return `(() => { try {
-    var L = ${L};
-    var apply = function(){ try { if (document.title.indexOf(L) !== 0) document.title = L + document.title; } catch(e){} };
-    var start = function(){
-      apply();
-      try {
-        var el = document.querySelector('title') || document.head || document.documentElement;
-        if (el) new MutationObserver(apply).observe(el, { subtree: true, childList: true, characterData: true });
-      } catch(e){}
-      try { setInterval(apply, 3000); } catch(e){}
-    };
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
-    else start();
-  } catch(e){} })();`;
-}
-
-/**
- * Default window labeler: connect Playwright over CDP, register the title script
- * for future navigations, and apply it to the already-open page(s) now. Like the
- * other CDP helpers, close() only detaches the client (the browser keeps running).
- * Short connect timeout so a launch is never held up on labeling.
- */
-const defaultLabelWindow: WindowLabeler = async (ws, label) => {
-  await runPlaywrightWorker("label-window", {
-    endpoint: ws,
-    script: buildLabelScript(label),
-    connectTimeoutMs: 10_000,
-  });
-};
 
 /**
  * Default cookie injector: connect Playwright over CDP, add cookies to the

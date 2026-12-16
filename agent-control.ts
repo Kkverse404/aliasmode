@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { buildNewProfile, type NewProfileInput } from "./create.ts";
+import { waitForHostGpu } from "./host-gpu.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
 import { callFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
 import { fetchDirectEgress } from "./egress.ts";
-import { attachTimezones, type FetchLike } from "./geoip.ts";
+import { attachTimezones, lookupExitLocation, type FetchLike } from "./geoip.ts";
+import { localeAfterProxyExit } from "./profile-locale.ts";
 import { buildLocalClashProxySpec, readLocalNetworkSettings } from "./local-network.ts";
 import {
   defaultMihomoRuntimeRoot,
@@ -52,7 +54,12 @@ import {
 import type { LifecycleAdmissionController } from "./lifecycle-admission.ts";
 import type { RemoteCoordinator } from "./remote.ts";
 import { ProxyReplacementInputError, runProxyReplacements } from "./proxy-replacements.ts";
+import { NewIdentityError, startNewIdentity } from "./new-identity.ts";
 import type { ProfileStore } from "./store.ts";
+import { CREDENTIAL_FIELDS, LOG_READ_BYTES, maskProfiles, maskSecrets, maskableSecrets } from "./script-secrets.ts";
+import type { ScriptLibrary, ScriptRun, ScriptSupervisor } from "./scripts.ts";
+import type { Scheduler } from "./scheduler.ts";
+import type { ScriptInput } from "./contracts/cloud-v1.ts";
 
 export const AGENT_CONTROL_PROTOCOL = "aliasmode-agent-v1";
 export const AGENT_CONTROL_PATH = "/api/agent/v1/connect";
@@ -106,6 +113,7 @@ export interface AgentControlDeps {
   subscriptionFetch?: typeof fetch;
   proxyCheck?: (proxy: ProxySpec, options?: ProxyCheckOptions) => Promise<ProxyCheckResult>;
   timezoneFetch?: FetchLike;
+  scripts?: { library: ScriptLibrary; runner: ScriptSupervisor; scheduler?: Pick<Scheduler, "list" | "save" | "remove" | "setOnOpen"> };
   log?: (message: string) => void;
 }
 
@@ -531,6 +539,8 @@ export class AgentControlSession {
         return await this.updateProfile(params);
       case "profiles.delete":
         return await this.deleteProfile(stringParam(params, "profileId"));
+      case "profiles.newIdentity":
+        return await this.newIdentity(stringParam(params, "profileId"));
       case "browser.open":
         return await this.openProfile(params);
       case "browser.status":
@@ -549,6 +559,42 @@ export class AgentControlSession {
       case "browser.close":
         return await this.closeProfile(stringParam(params, "profileId"),
           params.expectedEndpoint === undefined ? undefined : stringParam(params, "expectedEndpoint"));
+      case "scripts.list":
+        return { scripts: (await this.scriptTools().library.list()).map(({ id, name, language, description }) => ({ id, name, language, description })) };
+      case "scripts.get":
+        return { script: await this.scriptTools().library.get(stringParam(params, "scriptId")) };
+      case "scripts.save":
+        return await this.saveScript(params);
+      case "scripts.run":
+        return { run: this.scriptTools().runner.start({
+          scriptId: stringParam(params, "scriptId"),
+          profileIds: Array.isArray(params.profileIds) ? params.profileIds as string[] : [],
+          inputs: params.inputs === undefined ? {} : object(params.inputs),
+          useCredentials: params.useCredentials === undefined ? false : params.useCredentials as boolean,
+          ...(params.headless === undefined ? {} : { headless: params.headless as boolean }),
+        }) };
+      case "scripts.status":
+        return { run: this.maskedRun(this.scriptTools().runner.status()) };
+      case "scripts.log":
+        return this.scriptLog(stringParam(params, "runId"), params.offset === undefined ? 0 : Number(params.offset));
+      case "scripts.stop":
+        return { run: this.maskedRun(await this.scriptTools().runner.stop()) };
+      case "scripts.onOpen":
+        return await this.setScriptOnOpen(params);
+      case "schedules.list": {
+        const state = this.schedules().list();
+        return { ...state, history: state.history.map((entry) => {
+          const secrets = this.secrets(entry.runId, entry.profiles.map((item) => item.id));
+          return { ...entry, ...(entry.error === undefined ? {} : { error: maskSecrets(entry.error, secrets) }), profiles: maskProfiles(entry.profiles, secrets) };
+        }) };
+      }
+      case "schedules.save":
+        return await this.saveSchedule(params);
+      case "schedules.delete": {
+        const scheduleId = stringParam(params, "scheduleId");
+        this.schedules().remove(scheduleId);
+        return { scheduleId, deleted: true as const };
+      }
       case "mcp.connectors.create":
         return await this.createMcpConnector(stringParam(params, "label"));
       case "mcp.connectors.list":
@@ -1345,6 +1391,97 @@ export class AgentControlSession {
     return { applied: false, proxy: null, preProxyAction, preProxy };
   }
 
+  private scriptTools(): NonNullable<AgentControlDeps["scripts"]> {
+    if (!this.deps.scripts) throw agentError("scripts_unavailable", "Scripts are not available here; use the AliasMode desktop app");
+    return this.deps.scripts;
+  }
+
+  /** Creates a script, or updates the one named by scriptId; omitted fields keep their current value. */
+  private async saveScript(params: Record<string, unknown>) {
+    const { library } = this.scriptTools();
+    const current = params.scriptId === undefined ? undefined : await library.get(stringParam(params, "scriptId"));
+    const field = (name: "name" | "description" | "language" | "source") => params[name] ?? current?.[name] ?? (name === "description" ? "" : undefined);
+    const { source: _source, ...saved } = await library.save(
+      { name: field("name"), description: field("description"), language: field("language"), source: field("source") } as ScriptInput,
+      current?.id,
+      current && (params.expectedRevision === undefined ? current.revision : Number(params.expectedRevision)),
+    );
+    return { script: saved };
+  }
+
+  /** The saved login values of a run's profiles, and of `profileIds` as stored now, which AI clients never see. */
+  private secrets(runId: string, profileIds: string[] = []): string[] {
+    const values = new Set(this.scriptTools().runner.secrets(runId));
+    for (const id of profileIds) {
+      const profile = this.deps.store?.getProfile(id) as unknown as Record<string, unknown> | null | undefined;
+      for (const key of CREDENTIAL_FIELDS) if (typeof profile?.[key] === "string") values.add(profile[key] as string);
+    }
+    return maskableSecrets(values);
+  }
+
+  private maskedRun(run: ScriptRun | null): ScriptRun | null {
+    return run && { ...run, profiles: maskProfiles(run.profiles, this.secrets(run.id)) };
+  }
+
+  private scriptLog(runId: string, offset: number) {
+    const { runner } = this.scriptTools();
+    // Read before the log, so output written after this check is never taken for the end.
+    const finished = runner.status()?.status === "finished";
+    const secrets = this.secrets(runId);
+    const longest = Math.max(0, ...secrets.map((secret) => Buffer.byteLength(secret)));
+    // An offset inside a saved value moves back to the value's start, so no part of it is returned.
+    let start = offset;
+    for (let moved = longest > 1; moved;) {
+      moved = false;
+      const from = Math.max(0, start - longest + 1);
+      const around = runner.logBytes(runId, from, start - from + longest - 1);
+      for (const secret of secrets.map((value) => Buffer.from(value))) {
+        for (let at = around.indexOf(secret); at >= 0; at = around.indexOf(secret, at + 1)) {
+          if (from + at < start && from + at + secret.length > start) { start = from + at; moved = true; }
+        }
+      }
+    }
+    const log = runner.log(runId, start);
+    const text = maskSecrets(log.text, secrets);
+    // UTF-8 trimming can end a full read up to 3 bytes early.
+    if (finished && log.nextOffset - start <= LOG_READ_BYTES - 4) return { text, nextOffset: log.nextOffset };
+    // A value cut off at the end of this read is held back, so the next read masks it whole.
+    const held = Math.max(0, ...secrets.map((secret) => {
+      for (let length = secret.length - 1; length > 0; length--) if (text.endsWith(secret.slice(0, length))) return length;
+      return 0;
+    }));
+    return { text: text.slice(0, text.length - held), nextOffset: log.nextOffset - Buffer.byteLength(text.slice(text.length - held)) };
+  }
+
+  private schedules(): NonNullable<NonNullable<AgentControlDeps["scripts"]>["scheduler"]> {
+    const scheduler = this.deps.scripts?.scheduler;
+    if (!scheduler) throw agentError("schedules_unavailable", "Schedules are not available here; use the AliasMode desktop app");
+    return scheduler;
+  }
+
+  /** Creates a schedule, or updates the one named by scheduleId; omitted fields keep their current value. */
+  private async saveSchedule(params: Record<string, unknown>) {
+    const scheduler = this.schedules();
+    const { scheduleId, ...fields } = params;
+    const current = scheduleId === undefined ? undefined : scheduler.list().jobs.find((job) => job.id === scheduleId);
+    if (scheduleId !== undefined && !current) throw agentError("schedule_not_found", "Schedule not found");
+    const { id: _id, nextRun: _nextRun, lastRun: _lastRun, everyHours, dailyAt, ...kept } = current ?? {};
+    // A new cadence replaces the old one; only one of everyHours and dailyAt may be set.
+    const cadence = fields.everyHours !== undefined || fields.dailyAt !== undefined ? {} : { ...(everyHours === undefined ? {} : { everyHours }), ...(dailyAt === undefined ? {} : { dailyAt }) };
+    const job = { inputs: {}, ...kept, ...cadence, ...fields };
+    if (typeof job.scriptId === "string") await this.scriptTools().library.get(job.scriptId);
+    return { job: scheduler.save(job, current?.id) };
+  }
+
+  private async setScriptOnOpen(params: Record<string, unknown>) {
+    const profileId = stringParam(params, "profileId");
+    const scriptId = params.scriptId === undefined || params.scriptId === null ? null : stringParam(params, "scriptId");
+    const scheduler = this.schedules();
+    if (scriptId) await this.scriptTools().library.get(scriptId);
+    scheduler.setOnOpen(profileId, scriptId);
+    return { profileId, scriptId };
+  }
+
   private cloudMcpConnection(): { connection: CloudConnectionRuntime; deviceId: string } {
     const connection = this.deps.cloudConnection;
     const deviceId = connection?.deviceId();
@@ -1450,6 +1587,7 @@ export class AgentControlSession {
       const valid = stringFields.includes(field) ? typeof value === "string"
         : field === "extensions" || field === "tags"
           ? (field === "tags" && typeof value === "string") || Array.isArray(value) && value.every((item) => typeof item === "string")
+          : field === "blockMedia" ? typeof value === "boolean"
           : false;
       if (!valid) throw agentError("invalid_request", `invalid editable field: ${field}`);
     }
@@ -1544,7 +1682,15 @@ export class AgentControlSession {
         throw agentError("invalid_request", error instanceof Error ? error.message : String(error));
       }
       if (proxyChanged && profile.proxy && !("timezone" in set) && !profile.timezoneManual) {
-        await attachTimezones([profile], this.deps.timezoneFetch, !("locale" in set)).catch(() => {});
+        if (this.deps.timezoneFetch) {
+          await attachTimezones([profile], this.deps.timezoneFetch, !("locale" in set)).catch(() => {});
+        } else {
+          const exit = await lookupExitLocation(profile.proxy).catch(() => null);
+          if (exit) {
+            if (!("locale" in set)) profile.locale = localeAfterProxyExit(profile, exit);
+            profile.timezone = exit.timezone;
+          }
+        }
         syncFirefoxTimezone(profile);
       } else if (proxyChanged && !profile.proxy && profile.engine !== "firefox" && !("timezone" in set) && !profile.timezoneManual) {
         profile.timezone = "";
@@ -1713,6 +1859,7 @@ export class AgentControlSession {
     if (this.deps.remote) {
       id = (await this.deps.remote.createProfile(input as NewProfileInput)).id;
     } else {
+      await waitForHostGpu();
       const profile = buildNewProfile(input as NewProfileInput, (candidate) => !!this.deps.store.getProfile(candidate));
       if (this.isCloudMode()) {
         this.assertCloudAllowedProxy(profile.proxy);
@@ -1804,14 +1951,14 @@ export class AgentControlSession {
           if (!result.ok || !result.ws || !result.port) {
             throw agentError("open_failed", result.error ?? "Cloud browser open failed");
           }
-          return { ws: result.ws, port: result.port, alreadyOpen: false, headless: options.headless ?? false };
+          return { ws: result.ws, port: result.port, alreadyOpen: false, headless: options.headless ?? false, warning: result.warning };
         }
         if (this.deps.remote) {
           const result = await this.deps.remote.open(profileId, startupUrls, false, options);
           if (!result.ok || !result.ws || !result.port) {
             throw agentError("open_failed", result.error ?? "remote browser open failed");
           }
-          return { ws: result.ws, port: result.port, alreadyOpen: false, headless: options.headless ?? false };
+          return { ws: result.ws, port: result.port, alreadyOpen: false, headless: options.headless ?? false, warning: result.warning };
         }
         const result = await this.deps.launcher.start(profileId, startupUrls, options);
         const launch = this.deps.store.getLaunch(profileId);
@@ -1829,6 +1976,7 @@ export class AgentControlSession {
           // user's, unless this connection opened it; this connection must not close the user's.
           alreadyOpen: !!result.reattached && !this.openedByConnection.has(profileId),
           headless: launch?.headless ?? options.headless ?? false,
+          warning: result.warning,
         };
       },
     );
@@ -1862,6 +2010,7 @@ export class AgentControlSession {
       alreadyOpen: opened.alreadyOpen,
       ownedByConnection: !opened.alreadyOpen,
       ...(currentGuard ? { protectedByMaitian: true } : {}),
+      ...(opened.warning ? { warning: opened.warning } : {}),
     };
   }
 
@@ -2012,6 +2161,38 @@ export class AgentControlSession {
         return { profileId, deleted: await this.deleteClosedProfile(profileId) };
       },
     );
+  }
+
+  private async newIdentity(profileId: string) {
+    return await this.deps.admission.run({ kind: "cleanup", profileIds: [profileId] }, async () => {
+      let result;
+      try {
+        result = await startNewIdentity({
+          launcher: this.deps.launcher,
+          store: this.deps.store,
+          remote: this.deps.remote,
+          cloudBrowser: this.deps.cloudBrowser,
+          cloudClient: this.deps.cloudConnection?.client,
+          scriptBusy: (id) => this.deps.scripts?.runner.usesProfile(id) ?? false,
+        }, profileId);
+      } catch (error) {
+        if (error instanceof CloudApiError) throw agentError(error.code, error.message);
+        if (error instanceof NewIdentityError || error instanceof CloudProfileEditorError) {
+          const codes: Record<number, string> = { 400: "invalid_request", 404: "profile_not_found", 409: "conflict", 503: "cloud_unavailable" };
+          throw agentError(codes[error.status] ?? "operation_failed", error.message);
+        }
+        throw error;
+      }
+      // The browser opened again has a new endpoint; a connection that owned the old one owns it.
+      const launch = result.reopened ? this.deps.store.getLaunch(profileId) : null;
+      if (launch && this.openedEndpoints.has(profileId)) this.openedEndpoints.set(profileId, launch.ws);
+      if (!launch) {
+        this.openedByConnection.delete(profileId);
+        this.openedEndpoints.delete(profileId);
+        this.attachedExisting.delete(profileId);
+      }
+      return result;
+    });
   }
 
   private async deleteClosedProfile(profileId: string): Promise<boolean> {
