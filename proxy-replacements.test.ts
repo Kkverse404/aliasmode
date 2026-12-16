@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseProxyReplacementCsv, ProxyReplacementInputError } from "./proxy-replacements.ts";
+import { parseProxyReplacementCsv, ProxyReplacementInputError } from "./proxy-bulk.ts";
 
 describe("proxy replacement CSV parsing", () => {
   test("parses BOM, CRLF, quoted fields, commas, and escaped quotes", () => {

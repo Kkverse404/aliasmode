@@ -15,7 +15,7 @@ function setup(ids = ["p1", "p2"]) {
   const launcher = { cacheCleanupSettled: async () => {}, profileDeletionBlocked: (id: string) => blocked.has(id) } as unknown as Launcher;
   const options: UiRuntimeOptions = { timezoneFetch: async () => new Response('{"status":"success","timezone":"Europe/London"}') };
   const request = (action: string, body: unknown, extra: UiRuntimeOptions = options, headers = { "Content-Type": "application/json" }) =>
-    handleUiRequest(new Request(`http://localhost/ui/api/proxies/${action}`, { method: "POST", headers, body: JSON.stringify(body) }), launcher, store, null, extra).then((r) => r!);
+    handleUiRequest(new Request(`http://localhost/ui/api/proxies/${action}`, { method: "POST", headers, body: JSON.stringify(body) }), launcher, store, extra).then((r) => r!);
   const preview = async () => (await request("preview", { scope: { all: true }, mode: "list", input: "new.example:9000\nnew.example:9001" })).json() as Promise<ProxyPreview>;
   return { store, launcher, blocked, options, request, preview };
 }
@@ -160,7 +160,7 @@ test("a check result is kept: the next list shows it, and a new proxy starts unc
   const listed = rowsOf(await events(await request("list", { scope: { all: true } })));
   expect(listed.map((row) => [row.status, row.reason])).toEqual([["failed", "authentication_failed"]]);
   // The health view names the profiles and the proxy, never the address or the login.
-  const health = await (await handleUiRequest(new Request("http://localhost/ui/api/proxy-health"), launcher, store, null, options))!.json();
+  const health = await (await handleUiRequest(new Request("http://localhost/ui/api/proxy-health"), launcher, store, options))!.json();
   expect(Object.keys(health.profiles).sort()).toEqual(["p1", "p2"]);
   expect(health.profiles.p1).toMatchObject({ status: "failed", reason: "authentication_failed" });
   expect(health.profiles.p1.proxy).toBe(health.profiles.p2.proxy);
@@ -174,7 +174,7 @@ test("a check result is kept: the next list shows it, and a new proxy starts unc
   store.upsertProfile({ ...profile, proxy: { ...proxy, host: "new.example" } });
   const after = rowsOf(await events(await request("list", { scope: { all: true } })));
   expect(after.map((row) => [row.proxy, row.status]).sort()).toEqual([["http://new.example:8080", "unchecked"], ["http://old.example:8080", "failed"]]);
-  expect(Object.keys((await (await handleUiRequest(new Request("http://localhost/ui/api/proxy-health"), launcher, store, null, options))!.json()).profiles)).toEqual(["p2"]);
+  expect(Object.keys((await (await handleUiRequest(new Request("http://localhost/ui/api/proxy-health"), launcher, store, options))!.json()).profiles)).toEqual(["p2"]);
 });
 
 test("a background check leaves recent results alone and checks the rest", async () => {

@@ -6,8 +6,6 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { ProfileStore } from "./store.ts";
 import { AutofillBridge } from "./autofill-bridge.ts";
-import { CloudBrowserCoordinator } from "./cloud-browser.ts";
-import { PendingSyncQueue } from "./pending-sync.ts";
 import { profileGeolocation, type ExitLocation } from "./geoip.ts";
 import { autofillExtensionDir } from "./autofill-extension.ts";
 import {
@@ -357,73 +355,6 @@ test("autofill is retired after a post-spawn session restore failure", async () 
     rmSync(testDataRoot(store), { recursive: true, force: true });
   }
 });
-
-for (const proxied of [false, true]) {
-  test(`Cloud login preserves a pre-autofill survivor without restarting it (proxied=${proxied})`, async () => {
-    const store = seeded();
-    if (!proxied) makeDirect(store);
-    const f = fleet();
-    const prior = newLauncher(store, f, []);
-    const autofill = new AutofillBridge(store);
-    const spawned: string[][] = [];
-    const killed: number[] = [];
-    const next = newLauncher(store, f, spawned, killed, undefined, { autofill });
-    const root = testDataRoot(store);
-    mkdirSync(root, { recursive: true });
-    const queue = new PendingSyncQueue(join(root, "pending.sqlite"), new Uint8Array(32).fill(7));
-    const id = "k1d0cd11";
-    try {
-      await prior.start(id, [], { sessionBaseVersion: 7 });
-      (prior as any).closeRelay(id);
-      const original = store.getLaunch(id)!;
-      const profile = store.getProfile(id)!;
-      queue.recordOpen({ accountId: "test-account", profileId: id, registrationId: "test-registration", expectedVersion: 7 });
-      queue.updateOpen(id, "test-account", "running", { debugPort: original.debugPort, startedAt: original.startedAt });
-      autofill.listen();
-      const coordinator = new CloudBrowserCoordinator({
-        cloud: {} as any,
-        launcher: next,
-        store,
-        queue: () => queue,
-        accountId: () => "test-account",
-        deviceId: () => "test-device",
-        readSession: async () => { throw new Error("healthy survivor must not be captured"); },
-        applySession: async () => { throw new Error("healthy survivor must not be restored"); },
-        heartbeatMs: 0,
-        storageCheckpoints: false,
-      });
-
-      await next.reconcileOrphans();
-      await coordinator.resumeAfterAuthentication();
-      await next.verifyRunningIdentity(id);
-      await next.start(id);
-
-      expect(spawned).toHaveLength(0);
-      expect(killed).toEqual([]);
-      expect(store.getLaunch(id)).toMatchObject({
-        pid: original.pid, debugPort: original.debugPort, startedAt: original.startedAt,
-        personaDigest: original.personaDigest, sessionBaseVersion: 7,
-      });
-      expect(store.getProfile(id)).toEqual(profile);
-      expect(queue.getOpen(id, "test-account")?.registrationId).toBe("test-registration");
-      expect(queue.list("test-account")).toEqual([]);
-      const manifest = join(autofillExtensionDir(next.userDataDir(id)), "manifest.json");
-      expect(existsSync(manifest)).toBe(false);
-      expect(await next.stop(id)).toBe(true);
-      await next.start(id);
-      expect(spawned).toHaveLength(1);
-      expect(existsSync(manifest)).toBe(true);
-      expect(store.getLaunch(id)!.personaDigest).not.toBe(original.personaDigest);
-    } finally {
-      await next.stop(id);
-      (prior as any).closeRelay(id);
-      autofill.close();
-      queue.close();
-      store.close();
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-}
 
 test("a proxied survivor logs its relay restoration once, not at every Cloud checkpoint check", async () => {
   const store = seeded();
@@ -1109,41 +1040,6 @@ test("a Local Windows profile with no saved cookies or with a pending session op
     expect(await launcher.stop("k1d0cd11")).toBe(true);
     store.close();
   }
-});
-
-test("cloud session authority marker is durable and invalidatable", () => {
-  const store = seeded();
-  const f = fleet();
-  const signature = createHash("sha256").update("cloud session").digest("hex");
-  const otherSignature = createHash("sha256").update("other cloud session").digest("hex");
-  const first = newLauncher(store, f, []);
-
-  expect(first.matchesCloudSession("k1d0cd11", signature)).toBe(false);
-  first.recordCloudSession("k1d0cd11", signature);
-
-  const marker = join(first.userDataDir("k1d0cd11"), ".aliasmode-cloud-session-authority-v1");
-  expect(readFileSync(marker, "utf8")).toBe(signature);
-  const restarted = newLauncher(store, f, []);
-  expect(restarted.matchesCloudSession("k1d0cd11", signature)).toBe(true);
-  expect(restarted.matchesCloudSession("k1d0cd11", otherSignature)).toBe(false);
-
-  writeFileSync(marker, "malformed");
-  expect(restarted.matchesCloudSession("k1d0cd11", signature)).toBe(false);
-  restarted.recordCloudSession("k1d0cd11", signature);
-  restarted.recordCloudSession("k1d0cd11", null);
-  expect(existsSync(marker)).toBe(false);
-  expect(restarted.matchesCloudSession("k1d0cd11", signature)).toBe(false);
-  store.close();
-});
-
-test("Cloud session marker invalidation fails closed", () => {
-  const store = seeded();
-  const launcher = newLauncher(store, fleet(), []);
-  const marker = join(launcher.userDataDir("k1d0cd11"), ".aliasmode-cloud-session-authority-v1");
-  mkdirSync(marker, { recursive: true });
-
-  expect(() => launcher.recordCloudSession("k1d0cd11", null)).toThrow("cannot invalidate Cloud session");
-  store.close();
 });
 
 test("reattach safely migrates one revision-1 browser through managed search setup", async () => {
@@ -4605,20 +4501,6 @@ test("resetUserData deletes a closed profile's whole dir, refuses unsafe or open
   expect(killed).toEqual(["4242:true"]);
   expect(existsSync(profileDir)).toBe(false);
   expect(existsSync(components)).toBe(true);
-
-  // The New identity marker lives in the profile's folder, so a reset or a deleted folder forgets it.
-  const token = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
-  expect(launcher.newIdentityApplied("k1d0cd11", token)).toBe(false);
-  launcher.recordNewIdentity("k1d0cd11", token);
-  expect(launcher.newIdentityApplied("k1d0cd11", token)).toBe(true);
-  expect(launcher.newIdentityApplied("k1d0cd11", "0f8fad5b-d9cb-469f-a165-70867728950e")).toBe(false);
-  expect(launcher.newIdentityApplied("cloud-cache", token)).toBe(false);
-  expect(() => launcher.recordNewIdentity("cloud-cache", token)).toThrow("unsafe");
-  await launcher.resetUserData("k1d0cd11");
-  expect(launcher.newIdentityApplied("k1d0cd11", token)).toBe(false);
-  // Only a missing marker means "not applied"; a marker it cannot read throws, so nothing is deleted.
-  mkdirSync(join(profileDir, ".aliasmode-new-identity"), { recursive: true });
-  expect(() => launcher.newIdentityApplied("k1d0cd11", token)).toThrow();
 
   rmSync(root, { recursive: true, force: true });
   store.close();

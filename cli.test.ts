@@ -158,7 +158,15 @@ for (const mode of ["unconfigured", "local", "cloud"] as const) {
   test(`source start migrates ${mode} config to local mode and serves the loopback dashboard`, async () => {
     const stateRoot = mkdtempSync(join(tmpdir(), "aliasmode-cli-source-start-"));
     if (mode !== "unconfigured") {
-      new AppConfigStore(statePaths(stateRoot).config).setMode(mode, mode === "cloud" ? "http://127.0.0.1:1" : undefined);
+      writeFileSync(
+        statePaths(stateRoot).config,
+        JSON.stringify({
+          version: 1,
+          mode,
+          ...(mode === "cloud" ? { cloudUrl: "http://127.0.0.1:1" } : {}),
+          localAnalytics: false,
+        }),
+      );
     }
     const port = await freeLoopbackPort();
     const child = Bun.spawn([

@@ -121,7 +121,6 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         new Request("http://127.0.0.1/ui/api/plugins"),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       const listJson = (await listRes!.json()) as any;
@@ -134,7 +133,6 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         new Request("http://127.0.0.1/ui/api/plugins/maitian/matrix"),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       expect(blockedRes!.status).toBe(404);
@@ -145,7 +143,6 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         jsonReq("http://127.0.0.1/ui/api/plugins/maitian-ops/install", "POST", {}),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       expect(installRes!.status).toBe(200);
@@ -169,7 +166,6 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         }),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       expect(createRes!.status).toBe(200);
@@ -178,7 +174,6 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         new Request("http://127.0.0.1/ui/api/plugins/maitian/matrix"),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       const matrix1 = (await matrixRes1!.json()) as any;
@@ -190,7 +185,6 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         jsonReq("http://127.0.0.1/ui/api/plugins/maitian-ops/uninstall", "POST", { purgeData: false }),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       expect(uninstKeepRes!.status).toBe(200);
@@ -201,7 +195,6 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         new Request("http://127.0.0.1/ui/api/plugins/maitian/matrix"),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       expect(afterUninstMatrix!.status).toBe(404);
@@ -211,14 +204,12 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         jsonReq("http://127.0.0.1/ui/api/plugins/maitian-ops/install", "POST", {}),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       const matrixRes2 = await handleUiRequest(
         new Request("http://127.0.0.1/ui/api/plugins/maitian/matrix"),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       const matrix2 = (await matrixRes2!.json()) as any;
@@ -230,7 +221,6 @@ describe("Built-in Plugin System & Maitian Ops Center", () => {
         jsonReq("http://127.0.0.1/ui/api/plugins/maitian-ops/uninstall", "POST", { purgeData: true }),
         launcher,
         store,
-        null,
         { appConfig, paths, plugins: host },
       );
       expect(uninstPurgeRes!.status).toBe(200);
@@ -3086,7 +3076,7 @@ test("R4-Blocker 1 guard: /ui/api/plugins/* enforces desktop capability authoriz
     // 1. Missing Authorization header -> 401 on GET matrix, POST settings, and GET media
     const rNoAuth = await handleUiRequest(
       new Request("http://127.0.0.1:50971/ui/api/plugins/maitian/matrix"),
-      f.browser.launcher, f.profiles, null,
+      f.browser.launcher, f.profiles,
       { appConfig: f.appConfig, plugins: host, scripts },
     );
     expect(rNoAuth!.status).toBe(401);
@@ -3097,7 +3087,7 @@ test("R4-Blocker 1 guard: /ui/api/plugins/* enforces desktop capability authoriz
         headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-token" },
         body: JSON.stringify({ pluginDir: "C:/evil" }),
       }),
-      f.browser.launcher, f.profiles, null,
+      f.browser.launcher, f.profiles,
       { appConfig: f.appConfig, plugins: host, scripts },
     );
     expect(rWrongAuth!.status).toBe(401);
@@ -3107,7 +3097,7 @@ test("R4-Blocker 1 guard: /ui/api/plugins/* enforces desktop capability authoriz
       new Request("http://127.0.0.1:50971/ui/api/plugins/maitian/matrix", {
         headers: { Authorization: "Bearer a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4" },
       }),
-      f.browser.launcher, f.profiles, null,
+      f.browser.launcher, f.profiles,
       { appConfig: f.appConfig, plugins: host, scripts },
     );
     expect(rValid!.status).toBe(200);

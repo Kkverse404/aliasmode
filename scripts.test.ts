@@ -191,7 +191,7 @@ test("the scripts API prefetches Python only for Python scripts and reports the 
     const response = await handleUiRequest(new Request(`http://127.0.0.1/ui/api/scripts${path}`, {
       method, headers: { authorization: `Bearer ${nonce}`, ...(method === "GET" ? {} : { "content-type": "application/json" }) },
       ...(method === "GET" ? {} : { body: JSON.stringify(body ?? {}) }),
-    }), {} as any, {} as any, null, { scripts: { library: h.library, runner: h.supervisor, nonce, python } });
+    }), {} as any, {} as any, { scripts: { library: h.library, runner: h.supervisor, nonce, python } });
     expect(response?.status).toBe(200);
     return response!.json();
   };
@@ -211,7 +211,7 @@ test("the scripts API prefetches Python only for Python scripts and reports the 
   const source = { scripts: { library: h.library, runner: h.supervisor, nonce } };
   const response = await handleUiRequest(new Request("http://127.0.0.1/ui/api/scripts/python-runtime", {
     headers: { authorization: `Bearer ${nonce}` },
-  }), {} as any, {} as any, null, source);
+  }), {} as any, {} as any, source);
   expect(await response!.json()).toEqual({ ok: true, python: null });
 });
 
@@ -223,7 +223,7 @@ test("the user can retry a failed Python runtime download from the scripts page"
   const call = async (method: string) => (await handleUiRequest(new Request("http://127.0.0.1/ui/api/scripts/python-runtime", {
     method, headers: { authorization: `Bearer ${nonce}`, ...(method === "POST" ? { "content-type": "application/json" } : {}) },
     ...(method === "POST" ? { body: "{}" } : {}),
-  }), {} as any, {} as any, null, { scripts: { library: h.library, runner: h.supervisor, nonce, python } }))!.json();
+  }), {} as any, {} as any, { scripts: { library: h.library, runner: h.supervisor, nonce, python } }))!.json();
   await h.library.save(pythonInput);
   python.prefetch();
   await Bun.sleep(10);
@@ -497,7 +497,7 @@ test("New identity is refused while a script run has the profile queued or runni
   const store = { getProfile: () => null, getLaunch: () => null } as any;
   const scripts = { library: h.library, runner: h.supervisor };
 
-  const ui = await handleUiRequest(new Request("http://x/ui/api/profiles/b/new-identity", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), {} as any, store, null, { scripts: scripts as any });
+  const ui = await handleUiRequest(new Request("http://x/ui/api/profiles/b/new-identity", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), {} as any, store, { scripts: scripts as any });
   expect(ui!.status).toBe(409);
   expect((await ui!.json()).error).toBe(refusal);
   const session = new AgentControlSession({ store, admission: { run: async (_: unknown, work: () => Promise<unknown>) => work() }, scripts } as any);
@@ -583,16 +583,16 @@ test("all script API operations require the desktop nonce and trusted origin", a
   const nonce = "a".repeat(64);
   const options = { scripts: { library: h.library, runner: h.supervisor, nonce } };
   for (const [method, path] of [["GET", ""], ["POST", ""], ["GET", "/run"], ["POST", "/run"], ["POST", "/stop"], ["GET", "/log"], ["GET", "/id"], ["PATCH", "/id"], ["DELETE", "/id"], ["GET", "/python-runtime"], ["POST", "/python-runtime"], ["GET", "/schedules"], ["POST", "/schedules"], ["PUT", "/schedules/id"], ["DELETE", "/schedules/id"], ["PUT", "/on-open/p1"], ["DELETE", "/on-open/p1"]]) {
-    const response = await handleUiRequest(new Request(`http://127.0.0.1/ui/api/scripts${path}`, { method }), {} as any, {} as any, null, options);
+    const response = await handleUiRequest(new Request(`http://127.0.0.1/ui/api/scripts${path}`, { method }), {} as any, {} as any, options);
     expect(response?.status).toBe(401);
   }
   const foreign = await handleUiRequest(new Request("http://127.0.0.1/ui/api/scripts", {
     headers: { authorization: `Bearer ${nonce}`, origin: "https://foreign.test" },
-  }), {} as any, {} as any, null, options);
+  }), {} as any, {} as any, options);
   expect(foreign?.status).toBe(403);
   const imported = await handleUiRequest(new Request("http://127.0.0.1/ui/api/scripts", {
     method: "POST", headers: { authorization: `Bearer ${nonce}`, "content-type": "application/json" }, body: JSON.stringify(input),
-  }), {} as any, {} as any, null, options);
+  }), {} as any, {} as any, options);
   expect(imported?.status).toBe(200);
   expect(imported?.headers.get("cache-control")).toBe("no-store");
   expect(h.events).toEqual([]);
@@ -810,7 +810,7 @@ test("schedule and run-on-open routes save, list, and delete under the nonce", a
   const call = async (method: string, path: string, body?: unknown) => {
     const response = (await handleUiRequest(new Request(`http://127.0.0.1/ui/api/scripts${path}`, {
       method, headers: { authorization: `Bearer ${nonce}`, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
-    }), {} as any, {} as any, null, options))!;
+    }), {} as any, {} as any, options))!;
     return { status: response.status, body: await response.json() as any };
   };
   const job = { scriptId: "s1", profileIds: ["a"], inputs: {}, everyHours: 6 };
@@ -833,7 +833,7 @@ test("opening a profile from the dashboard queues its run-on-open script", async
   const launcher = { start: async () => ({ ws: "ws://test/p1", port: 9000 }) } as any;
   const store = { getProfile: (id: string) => ({ id, name: id }) } as any;
   const options = { scripts: { scheduler } as any };
-  const response = await handleUiRequest(new Request("http://127.0.0.1/ui/api/profiles/p1/open", { method: "POST" }), launcher, store, null, options);
+  const response = await handleUiRequest(new Request("http://127.0.0.1/ui/api/profiles/p1/open", { method: "POST" }), launcher, store, options);
   expect(response?.status).toBe(200);
   expect(queued).toEqual(["p1"]);
 });

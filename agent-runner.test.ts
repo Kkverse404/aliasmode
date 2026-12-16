@@ -407,33 +407,33 @@ describe("agent UI routes", () => {
     const nonce = "b".repeat(64);
     const options = { scripts: { nonce } as any, agent };
     for (const [method, path] of [["GET", ""], ["POST", "/settings"], ["POST", "/conversations"], ["GET", "/conversations/x"], ["POST", "/conversations/x/stop"], ["DELETE", "/conversations/x"]]) {
-      const response = await handleUiRequest(new Request(`http://127.0.0.1/ui/api/agent${path}`, { method }), {} as any, {} as any, null, options);
+      const response = await handleUiRequest(new Request(`http://127.0.0.1/ui/api/agent${path}`, { method }), {} as any, {} as any, options);
       expect(response?.status).toBe(401);
     }
     const foreign = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent", {
       headers: { authorization: `Bearer ${nonce}`, origin: "https://foreign.test" },
-    }), {} as any, {} as any, null, options);
+    }), {} as any, {} as any, options);
     expect(foreign?.status).toBe(403);
     const started = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent/conversations", {
       method: "POST", headers: { authorization: `Bearer ${nonce}`, "content-type": "application/json" }, body: JSON.stringify({ prompt: "Say hello" }),
-    }), {} as any, {} as any, null, options);
+    }), {} as any, {} as any, options);
     expect(started?.status).toBe(200);
     const { conversation } = await started!.json() as any;
     expect((await settled(agent, conversation.id)).messages.at(-1)?.content).toBe("Hello.");
-    const listed = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent", { headers: { authorization: `Bearer ${nonce}` } }), {} as any, {} as any, null, options);
+    const listed = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent", { headers: { authorization: `Bearer ${nonce}` } }), {} as any, {} as any, options);
     expect(((await listed!.json()) as any).conversations).toHaveLength(1);
-    const missing = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent/conversations/not-a-uuid", { headers: { authorization: `Bearer ${nonce}` } }), {} as any, {} as any, null, options);
+    const missing = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent/conversations/not-a-uuid", { headers: { authorization: `Bearer ${nonce}` } }), {} as any, {} as any, options);
     expect(missing?.status).toBe(404);
   });
 
   test("a source checkout (no desktop capability) needs no nonce but still refuses other origins", async () => {
     const { handleUiRequest } = await import("./ui.ts");
     const { agent } = runner(async () => ({ message: { role: "assistant", content: "Hi." } }));
-    const listed = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent"), {} as any, {} as any, null, { agent });
+    const listed = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent"), {} as any, {} as any, { agent });
     expect(listed?.status).toBe(200);
     const foreign = await handleUiRequest(new Request("http://127.0.0.1/ui/api/agent/conversations", {
       method: "POST", headers: { origin: "https://foreign.test", "content-type": "application/json" }, body: JSON.stringify({ prompt: "x" }),
-    }), {} as any, {} as any, null, { agent });
+    }), {} as any, {} as any, { agent });
     expect(foreign?.status).toBe(403);
   });
 });

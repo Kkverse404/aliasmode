@@ -6,9 +6,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync, brotliCompressSync } from "node:zlib";
-import { AppConfigStore } from "./app-config.ts";
 import { buildProxyPreview } from "./proxy-bulk.ts";
-import { runProxyReplacements } from "./proxy-replacements.ts";
 import { handleUiRequest } from "./ui.ts";
 import { ProfileStore } from "./store.ts";
 import {
@@ -35,7 +33,7 @@ import {
   sanitizeSubscriptionError,
 } from "./proxy-subscription.ts";
 import { checkProxy } from "./proxy-check.ts";
-import { applyProfileEdits } from "./cloud-profile-editor.ts";
+import { applyProfileEdits } from "./profile-edit.ts";
 import {
   buildMihomoBatchConfig,
   buildMihomoSubprocessEnv,
@@ -1279,7 +1277,6 @@ describe("Mihomo config builder & real sidecar relay", () => {
         }),
         fakeLauncher,
         uiStore,
-        undefined,
         {
           proxyCheck: async (px) => {
             checkedProxy = px;
@@ -1794,7 +1791,6 @@ describe("Mihomo config builder & real sidecar relay", () => {
         }),
         uiLauncher,
         uiStore,
-        null,
         {
           proxyCheck: async (px) => {
             checkedSpec = px;
@@ -1816,7 +1812,6 @@ describe("Mihomo config builder & real sidecar relay", () => {
         }),
         uiLauncher,
         uiStore,
-        null,
         {
           proxyCheck: async (px) => {
             checkedSpec = px;
@@ -1836,52 +1831,12 @@ describe("Mihomo config builder & real sidecar relay", () => {
         }),
         uiLauncher,
         uiStore,
-        null,
       );
       expect(updateManualPre?.status).toBe(200);
       expect(uiStore.getProfile(snellChained.id)?.proxy?.preProxy?.type).toBe("http");
       expect(uiStore.getProfile(snellChained.id)?.proxy?.preProxy?.host).toBe("198.51.100.10");
 
-      // P1-4: Cloud mode blocks local-clash across /check-proxy ({}), /proxy/check, /proxy-pool, and CloudProfileEditor.applyProfileEdits
-      const fakeCloudBrowser = {
-        canEditLive: () => true,
-        listRoster: async () => ({ profiles: [], healthSources: [] }),
-      } as any;
-      const cloudCheckSaved = await handleUiRequest(
-        new Request(`http://127.0.0.1:50400/ui/api/profiles/${localClashProf.id}/check-proxy`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({}),
-        }),
-        uiLauncher,
-        uiStore,
-        null,
-        { cloudBrowser: fakeCloudBrowser },
-      );
-      expect(cloudCheckSaved?.status).toBe(400);
-
-      const cloudProxyCheck = await handleUiRequest(
-        new Request("http://127.0.0.1:50400/ui/api/proxy/check", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ proxy: { mode: "local-clash" } }),
-        }),
-        uiLauncher,
-        uiStore,
-        null,
-        { cloudBrowser: fakeCloudBrowser },
-      );
-      expect(cloudProxyCheck?.status).toBe(400);
-
-      const cloudPoolRes = await handleUiRequest(
-        new Request("http://127.0.0.1:50400/ui/api/proxy-pool"),
-        uiLauncher,
-        uiStore,
-        null,
-        { cloudBrowser: fakeCloudBrowser },
-      );
-      expect(cloudPoolRes?.status).toBe(400);
-
+      // P1-4: applyProfileEdits blocks local-clash unless allowLocalClash is explicitly enabled
       expect(() => applyProfileEdits(structuredClone(snellChained), { proxy: "local-clash://", proxyType: "http" })).toThrow(/Local Clash/i);
 
       // P1-5: /ui/api/network includes external Mihomo TUN rule even when options.paths.browser is provided
@@ -1894,7 +1849,6 @@ describe("Mihomo config builder & real sidecar relay", () => {
           new Request("http://127.0.0.1:50400/ui/api/network"),
           uiLauncher,
           uiStore,
-          null,
           { paths: { root: uiDir, browser: join(uiDir, "browser") } as any },
         );
         expect(netRes?.status).toBe(200);
@@ -2105,80 +2059,16 @@ describe("Mihomo config builder & real sidecar relay", () => {
       mihomo: { type: "socks5", server: "93.184.216.34", port: 1080, tls: true },
     })).toThrow(/tls/i);
 
-    // P1-5 & P1-6: real AppConfigStore(mode="cloud") allows /check-proxy (200 on valid HTTP, 400 on local-clash),
-    // blocks unauth Cloud /proxy/check local-clash and /network, and blocks local-clash in buildProxyPreview & runProxyReplacements
-    const cloudDir = mkdtempSync(join(tmpdir(), "aliasmode-r8-cloud-"));
-    const cloudStore = new ProfileStore(join(cloudDir, "profiles.sqlite"));
-    try {
-      const cloudConfig = new AppConfigStore(join(cloudDir, "app-config.json"));
-      cloudConfig.setMode("cloud", "https://cloud.aliasmode.test");
-      const cloudLauncher = new Launcher({ store: cloudStore, headless: true });
-      const httpProf = buildNewProfile({
-        name: "Cloud HTTP Prof",
-        proxy: { type: "http", host: "203.0.113.50", port: "8080", user: "u", pass: "p" },
-      }, (id) => !!cloudStore.getProfile(id));
-      cloudStore.upsertProfile(httpProf);
-      const fakeCloudBrowser = {
-        canEditLive: () => true,
-        listRoster: async () => ({ profiles: [], healthSources: [] }),
-      } as any;
-
-      // P1-5: real AppConfigStore(mode="cloud") + cloudBrowser returns 200 (NOT 501!) on /profiles/:id/check-proxy
-      const cloudCheckOk = await handleUiRequest(
-        new Request(`http://127.0.0.1:50400/ui/api/profiles/${httpProf.id}/check-proxy`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({}),
-        }),
-        cloudLauncher,
-        cloudStore,
-        null,
-        {
-          appConfig: cloudConfig,
-          cloudBrowser: fakeCloudBrowser,
-          proxyCheck: async () => ({ status: "working", successes: 1, attempts: 1, ip: "203.0.113.50", latencyMs: 10, country: "US" }),
-        },
-      );
-      expect(cloudCheckOk?.status).toBe(200);
-
-      // P1-6: unauthenticated Cloud mode (no cloudBrowser yet, only appConfig=cloud) still blocks local-clash on /proxy/check & /network
-      const unauthLocalClashCheck = await handleUiRequest(
-        new Request("http://127.0.0.1:50400/ui/api/proxy/check", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ proxy: { mode: "local-clash" } }),
-        }),
-        cloudLauncher,
-        cloudStore,
-        null,
-        { appConfig: cloudConfig },
-      );
-      expect(unauthLocalClashCheck?.status).toBe(400);
-
-      const unauthCloudNet = await handleUiRequest(
-        new Request("http://127.0.0.1:50400/ui/api/network"),
-        cloudLauncher,
-        cloudStore,
-        null,
-        { appConfig: cloudConfig },
-      );
-      expect(unauthCloudNet?.status).toBe(400);
-
-      // P1-6: buildProxyPreview(allowLocalClash=false) and runProxyReplacements reject local-clash
-      expect(() => buildProxyPreview(
-        [{ id: httpProf.id, name: httpProf.name, group: httpProf.group, proxy: httpProf.proxy, permission: "edit", running: false }],
-        { mode: "list", scope: { all: true }, input: "local-clash://" },
-        { allowLocalClash: false },
-      )).toThrow(/Local Clash/i);
-
-      await expect(runProxyReplacements(
-        { replaceProfileProxies: async () => { throw new Error("should not call cloud"); } },
-        { dryRun: true, replacements: [{ profileId: httpProf.id, proxy: { type: "local-clash", host: "127.0.0.1", port: "7897", user: "", pass: "" } }] },
-      )).rejects.toThrow(/Local Clash/i);
-    } finally {
-      cloudStore.close();
-      rmSync(cloudDir, { recursive: true, force: true });
-    }
+    // P1-6: buildProxyPreview(allowLocalClash=false) rejects local-clash
+    const previewProf = buildNewProfile({
+      name: "HTTP Prof",
+      proxy: { type: "http", host: "203.0.113.50", port: "8080", user: "u", pass: "p" },
+    }, () => false);
+    expect(() => buildProxyPreview(
+      [{ id: previewProf.id, name: previewProf.name, group: previewProf.group, proxy: previewProf.proxy, permission: "edit", running: false }],
+      { mode: "list", scope: { all: true }, input: "local-clash://" },
+      { allowLocalClash: false },
+    )).toThrow(/Local Clash/i);
 
     // P2-1: Raw HTTP/1.1 transport rejects truncated Content-Length and truncated chunked responses, supports Brotli (`br`) & Content-Length: 0
     const rawHttpCases = async (rawReply: Buffer) => {
@@ -2492,41 +2382,6 @@ describe("Mihomo config builder & real sidecar relay", () => {
     expect(r9Yaml.nodes[4]!.proxy.mihomo?.port).toBeUndefined();
     expect(r9Yaml.nodes[4]!.proxy.mihomo?.["port-range"]).toBe("2000-2010");
 
-    // P1-6 & P2-1: runProxyReplacements rejects mode:["local-clash"] & Cloud /update returns HTTP 400
-    let r9ReplCalled = false;
-    await expect(
-      runProxyReplacements(
-        { async replaceProfileProxies() { r9ReplCalled = true; return { ok: true, dryRun: true, counts: { received: 0, matched: 0, ready: 0, updated: 0, unchanged: 0, missing: 0, skipped: 0 }, results: [], missingUsernames: [] }; } },
-        {
-          dryRun: true,
-          replacements: [
-            { profileId: "p1", expectedVersion: 1, proxy: { type: "http", mode: ["local-clash"], host: "127.0.0.1", port: "7897", user: "", pass: "" } },
-          ],
-        },
-      ),
-    ).rejects.toThrow(/Local mode/i);
-    expect(r9ReplCalled).toBe(false);
-
-    const cloudUpdDir = mkdtempSync(join(tmpdir(), "am-r9-cloudupd-"));
-    try {
-      const s = new ProfileStore(join(cloudUpdDir, "db.sqlite"));
-      const updRes = await handleUiRequest(
-        new Request("http://127.0.0.1/ui/api/profiles/cloud1/update", {
-          method: "POST",
-          headers: { "content-type": "application/json", origin: "http://127.0.0.1" },
-          body: JSON.stringify({ expectedVersion: 1, set: { proxyMode: "local-clash" } }),
-        }),
-        {} as any,
-        s,
-        undefined,
-        { cloudBrowser: { listProfiles: async () => [], canEditLive: () => false } as any },
-      );
-      expect(updRes!.status).toBe(400);
-      s.close();
-    } finally {
-      rmSync(cloudUpdDir, { recursive: true, force: true });
-    }
-
     // P1-7: cross-hop preProxy.label secret leak & single-line SSH PEM redaction
     const crossHopChain = normalizeProxySpec({
       uri: "vless://99999999-8888-7777-6666-555555555555@203.0.113.80:443?security=none#SafeLanding",
@@ -2658,18 +2513,6 @@ proxies:
       uri: "hysteria2://pw@203.0.113.10:443?sni=203.0.113.10&obfs=salamander&obfs-password=secret",
       mihomo: { type: "hysteria2", server: "203.0.113.10", port: 443, password: "pw", sni: "203.0.113.10" },
     })).toThrow(/hysteria2 obfs/i);
-
-    // P1-4: runProxyReplacements blocks top-level string/array "local-clash"
-    let r10ReplCalled = false;
-    for (const badProxy of ["local-clash", "local-clash://", ["local-clash"]]) {
-      await expect(
-        runProxyReplacements(
-          { async replaceProfileProxies() { r10ReplCalled = true; return { ok: true, dryRun: true, counts: { received: 0, matched: 0, ready: 0, updated: 0, unchanged: 0, missing: 0, skipped: 0 }, results: [], missingUsernames: [] }; } },
-          { dryRun: true, replacements: [{ profileId: "p1", expectedVersion: 1, proxy: badProxy }] },
-        ),
-      ).rejects.toThrow(/Local mode/i);
-    }
-    expect(r10ReplCalled).toBe(false);
 
     // P1-5: buildMihomoConfig includes IP-CIDR6,fc00::/7,REJECT,no-resolve
     const ulaCfg = buildMihomoConfig(

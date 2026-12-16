@@ -129,7 +129,7 @@ export const NATIVE_UPDATE_ERRORS = [
   "AliasMode could not verify the downloaded update. Your browsers are still open. Try again.",
   "AliasMode cannot safely update this installation. Close AliasMode and run the full offline installer from the release page. Do not uninstall.",
   "AliasMode cannot update this copy. Move AliasMode to the Applications folder and open it again, or run the install command again.",
-  "AliasMode cannot update this copy. Close AliasMode and run the install command from aliasmode.com/download again.",
+  "AliasMode cannot update this copy. Close AliasMode and run the install command from https://github.com/Kkverse404/aliasmode/releases again.",
   "The update was not installed because AliasMode could not safely close browser services. The current version remains installed.",
   "AliasMode could not start the verified update. The current version will restart.",
   "AliasMode updates are not available on this system.",

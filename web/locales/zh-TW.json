@@ -552,7 +552,7 @@
   "AliasMode could not verify the downloaded update. Your browsers are still open. Try again.": "AliasMode 無法驗證已下載的更新，您的瀏覽器仍保持開啟。請重試。",
   "AliasMode cannot safely update this installation. Close AliasMode and run the full offline installer from the release page. Do not uninstall.": "AliasMode 無法安全更新此安裝。請關閉 AliasMode，並執行發佈頁面上的完整離線安裝程式，請勿解除安裝。",
   "AliasMode cannot update this copy. Move AliasMode to the Applications folder and open it again, or run the install command again.": "AliasMode 無法更新此副本。請將 AliasMode 移至「應用程式」資料夾後重新開啟，或再次執行安裝指令。",
-  "AliasMode cannot update this copy. Close AliasMode and run the install command from aliasmode.com/download again.": "AliasMode 無法更新此副本。請關閉 AliasMode，並再次執行 aliasmode.com/download 上的安裝指令。",
+  "AliasMode cannot update this copy. Close AliasMode and run the install command from https://github.com/Kkverse404/aliasmode/releases again.": "AliasMode 無法更新此副本。請關閉 AliasMode，並從 https://github.com/Kkverse404/aliasmode/releases 重新執行安裝指令。",
   "The update was not installed because AliasMode could not safely close browser services. The current version remains installed.": "因 AliasMode 無法安全關閉瀏覽器服務，更新未安裝，目前版本維持不變。",
   "AliasMode could not start the verified update. The current version will restart.": "AliasMode 無法啟動已驗證的更新，將重新啟動目前版本。",
   "AliasMode updates are not available on this system.": "此系統不支援 AliasMode 更新。",

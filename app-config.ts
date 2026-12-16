@@ -1,36 +1,21 @@
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
-export type AppMode = "unconfigured" | "local" | "cloud";
+export type AppMode = "local";
 
 export interface AppConfig {
   version: 1;
   mode: AppMode;
-  cloudUrl?: string;
   localAnalytics: boolean;
-  /** Set when the user hid the Services page from the sidebar. */
-  servicesHidden?: boolean;
   /** Optional built-in plugins explicitly installed/enabled by the user (empty = pure browser). */
   installedPlugins?: string[];
 }
 
 const DEFAULT_CONFIG: AppConfig = {
   version: 1,
-  mode: "unconfigured",
+  mode: "local",
   localAnalytics: false,
 };
-
-export function normalizeSecureServiceUrl(value: string, label: string): string {
-  const parsed = new URL(value.trim());
-  const loopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]";
-  if (parsed.protocol !== "https:" && !loopback) throw new Error(`${label} URL must use HTTPS`);
-  return parsed.toString().replace(/\/$/, "");
-}
-
-function normalizeCloudUrl(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value.trim()) return undefined;
-  return normalizeSecureServiceUrl(value, "Cloud");
-}
 
 const PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
@@ -45,31 +30,23 @@ function normalizeInstalledPlugins(value: unknown): string[] | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+/**
+ * Normalize any current or legacy `config.json` payload (including `cloud`,
+ * `remote`, `unconfigured`, or partial/corrupt objects) into pure local mode
+ * while preserving `installedPlugins` and `localAnalytics`.
+ */
 export function parseAppConfig(value: unknown): AppConfig {
-  if (!value || typeof value !== "object") throw new Error("AliasMode config must be an object");
-  const raw = value as Record<string, unknown>;
-  if (raw.version !== 1) throw new Error("unsupported AliasMode config version");
-  if (raw.mode !== "unconfigured" && raw.mode !== "local" && raw.mode !== "cloud") {
-    throw new Error("invalid AliasMode mode");
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { ...DEFAULT_CONFIG };
   }
-  const cloudUrl = normalizeCloudUrl(raw.cloudUrl);
-  if (raw.mode === "cloud" && !cloudUrl) throw new Error("Cloud mode requires a Cloud URL");
+  const raw = value as Record<string, unknown>;
   const installedPlugins = normalizeInstalledPlugins(raw.installedPlugins);
   return {
     version: 1,
-    mode: raw.mode,
-    ...(cloudUrl ? { cloudUrl } : {}),
+    mode: "local",
     localAnalytics: raw.localAnalytics === true,
-    ...(raw.servicesHidden === true ? { servicesHidden: true } : {}),
     ...(installedPlugins ? { installedPlugins } : {}),
   };
-}
-
-export function legacyHubUrl(
-  config: AppConfig,
-  env: Record<string, string | undefined> = process.env,
-): string | undefined {
-  return config.mode === "unconfigured" ? env.HUB_URL : undefined;
 }
 
 interface CachedAppConfig {
@@ -118,7 +95,12 @@ export class AppConfigStore {
     ) {
       return cloneAppConfig(cached.config);
     }
-    const parsed = parseAppConfig(JSON.parse(readFileSync(this.path, "utf8")));
+    let parsed: AppConfig;
+    try {
+      parsed = parseAppConfig(JSON.parse(readFileSync(this.path, "utf8")));
+    } catch {
+      parsed = { ...DEFAULT_CONFIG };
+    }
     appConfigCache.set(this.path, {
       config: parsed,
       exists: true,
@@ -144,10 +126,5 @@ export class AppConfigStore {
       size: st?.size ?? 0,
     });
     return cloneAppConfig(normalized);
-  }
-
-  setMode(mode: Exclude<AppMode, "unconfigured">, cloudUrl?: string): AppConfig {
-    const current = this.read();
-    return this.write({ ...current, mode, ...(mode === "cloud" ? { cloudUrl } : { cloudUrl: undefined }) });
   }
 }

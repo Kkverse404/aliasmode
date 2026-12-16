@@ -166,7 +166,6 @@ test("proxy check route works without storing proxy data", async () => {
       }),
       {} as any,
       s,
-      null,
       {
         proxyCheck: async (proxy: ProxySpec) => {
           checked.push(proxy);
@@ -204,7 +203,7 @@ test("proxy check route rejects untrusted or invalid input without echoing crede
       method: "POST",
       headers,
       body: typeof body === "string" ? body : JSON.stringify(body),
-    }), {} as any, s, null, options);
+    }), {} as any, s, options);
 
   const untrusted = await request({}, { "content-type": "text/plain" });
   expect(untrusted!.status).toBe(415);
@@ -346,7 +345,6 @@ test("cookie route adds one persistent cookie to an active browser without chang
     }),
     { certifiedActive: async () => true } as any,
     s,
-    null,
     {
       setCookies: async (ws: string, cookies: any[]) => { for (const cookie of cookies) calls.push({ ws, cookie }); },
     } as any,
@@ -383,14 +381,14 @@ test("cookie route rejects untrusted and malformed requests, and keeps cookies f
     method: "POST",
     headers: { "content-type": "text/plain", origin: "https://outside.invalid" },
     body: "{}",
-  }), launcher, s, null, options);
+  }), launcher, s, options);
   expect(untrusted!.status).toBe(415);
 
   const crossOrigin = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/cookies", {
     method: "POST",
     headers: { "content-type": "application/json", origin: "https://outside.invalid" },
     body: JSON.stringify({ name: "session", value: "value", domain: "example.com", path: "/" }),
-  }), launcher, s, null, options);
+  }), launcher, s, options);
   expect(crossOrigin!.status).toBe(403);
 
   for (const body of [
@@ -407,7 +405,7 @@ test("cookie route rejects untrusted and malformed requests, and keeps cookies f
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
-    }), launcher, s, null, options);
+    }), launcher, s, options);
     expect(malformed!.status).toBe(400);
   }
   expect(s.getPendingCookies("k1d0cd11")).toEqual([]);
@@ -416,19 +414,19 @@ test("cookie route rejects untrusted and malformed requests, and keeps cookies f
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "session", value: "value", domain: "example.com", path: "/" }),
-  }), launcher, s, null, options);
+  }), launcher, s, options);
   expect(closed!.status).toBe(200);
   expect(await closed!.json()).toEqual({ ok: true, applied: "next-start", count: 1 });
   expect(s.getPendingCookies("k1d0cd11")).toMatchObject([{ name: "session", value: "value", domain: "example.com", path: "/" }]);
   expect(listUiProfiles(s).find((profile) => profile.id === "k1d0cd11")!.pendingCookieCount).toBe(1);
   // The pending list shows domain and name only, and can be removed.
-  const listed = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/pending-cookies"), launcher, s, null, options);
+  const listed = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/pending-cookies"), launcher, s, options);
   expect(await listed!.json()).toEqual({ ok: true, cookies: [{ domain: "example.com", name: "session" }] });
   const removed = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/pending-cookies/clear", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: "{}",
-  }), launcher, s, null, options);
+  }), launcher, s, options);
   expect(await removed!.json()).toEqual({ ok: true, removed: 1 });
   expect(s.getPendingCookies("k1d0cd11")).toEqual([]);
   expect(listUiProfiles(s).find((profile) => profile.id === "k1d0cd11")!.pendingCookieCount).toBeUndefined();
@@ -439,7 +437,7 @@ test("cookie route rejects untrusted and malformed requests, and keeps cookies f
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "other", value: "value", domain: "example.com", path: "/" }),
-  }), launcher, s, null, options);
+  }), launcher, s, options);
   expect(starting!.status).toBe(409);
   expect(await starting!.json()).toEqual({ ok: false, error: "profile browser is not open" });
   expect(certifications).toBe(1);
@@ -458,7 +456,7 @@ test("bulk cookie route sets open browsers now and keeps cookies for closed prof
   const calls: Array<{ ws: string; cookies: any[] }> = [];
   const post = (body: unknown) => handleUiRequest(new Request("http://x/ui/api/profiles/cookies", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-  }), { certifiedActive: async () => true } as any, s, null, {
+  }), { certifiedActive: async () => true } as any, s, {
     setCookies: async (ws: string, cookies: any[]) => { calls.push({ ws, cookies }); },
   } as any);
 
@@ -495,7 +493,7 @@ test("cookie route never returns the cookie value or a raw worker error", async 
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "session", value: secret, domain: "example.com", path: "/" }),
-  }), { certifiedActive: async () => true } as any, s, null, {
+  }), { certifiedActive: async () => true } as any, s, {
     setCookies: async () => { throw new Error(`worker rejected ${secret}`); },
   } as any);
   const body = await response!.text();
@@ -571,7 +569,6 @@ test("GET /ui/api/health uses desktop parent metadata when supplied", async () =
     new Request("http://x/ui/api/health"),
     {} as any,
     s,
-    null,
     { health },
   );
   expect(await res!.json()).toEqual({ ok: true, ...health });
@@ -1012,7 +1009,6 @@ test("bulk proxy edits resolve changed timezones", async () => {
     new Request("http://x/ui/api/profiles/update-file", { method: "POST", body: form }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({ "first-proxy.example": "Europe/London" }, calls) },
   );
 
@@ -1147,7 +1143,6 @@ test("a changed proxy gets its exit timezone", async () => {
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }, calls) },
   );
 
@@ -1177,7 +1172,6 @@ test("a changed proxy gets its exit language", async () => {
       }),
       {} as any,
       s,
-      null,
       { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }) },
     );
 
@@ -1207,7 +1201,6 @@ test("a language the user set earlier stays when the proxy changes", async () =>
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }) },
   );
   expect(res!.status).toBe(200);
@@ -1226,7 +1219,7 @@ test("a typed language stays through several proxy changes, even when it matches
     s.upsertProfile(before);
     const update = (set: Record<string, unknown>, exit?: string) => handleUiRequest(
       new Request("http://x/ui/api/profiles/k1d0cd11/update", { method: "POST", body: JSON.stringify({ set }) }),
-      {} as any, s, null, { timezoneFetch: timezoneFetch(exit ? { "next-proxy.example": exit } : {}) },
+      {} as any, s, { timezoneFetch: timezoneFetch(exit ? { "next-proxy.example": exit } : {}) },
     );
     expect((await update({ locale: typed }))!.status).toBe(200);
     expect(s.getProfile("k1d0cd11")!.localeManual).toBe(true);
@@ -1248,7 +1241,6 @@ test("a language typed with a new proxy stays", async () => {
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }) },
   );
 
@@ -1271,7 +1263,6 @@ test("a failed proxy lookup keeps the saved language", async () => {
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({}) },
   );
 
@@ -1293,7 +1284,7 @@ test("bulk proxy edits follow the exit language unless the user typed one", asyn
     const expected = typed ? "hi-IN" : "fr-FR";
     const form = new FormData();
     form.append("files", new File(["id,proxy,proxytype\nk1d0cd11,next-proxy.example:8080,http"], "updates.csv", { type: "text/csv" }));
-    const bulk = await handleUiRequest(new Request("http://x/ui/api/profiles/update-file", { method: "POST", body: form }), {} as any, s, null, { timezoneFetch: paris });
+    const bulk = await handleUiRequest(new Request("http://x/ui/api/profiles/update-file", { method: "POST", body: form }), {} as any, s, { timezoneFetch: paris });
     expect(bulk!.status).toBe(200);
     expect(s.getProfile("k1d0cd11")).toMatchObject({ proxy: { host: "next-proxy.example" }, timezone: "Europe/Paris", locale: expected });
     s.close();
@@ -1306,7 +1297,6 @@ test("a typed timezone stays when the proxy changes, and a blank one follows the
     new Request("http://x/ui/api/profiles/k1d0cd11/update", { method: "POST", body: JSON.stringify({ set }) }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }, []) },
   );
 
@@ -1357,7 +1347,6 @@ test("a proxy edit keeps changes saved during its timezone lookup", async () => 
       }),
       {} as any,
       s,
-      null,
       { timezoneFetch: async () => {
         const updated = s.getProfile("k1d0cd11")!;
         updated.name = "renamed during lookup";
@@ -1385,7 +1374,6 @@ test("bulk proxy edits keep changes saved during the timezone lookups", async ()
     new Request("http://x/ui/api/profiles/update-file", { method: "POST", body: form }),
     {} as any,
     s,
-    null,
     { timezoneFetch: async () => {
       const updated = s.getProfile("k1d0cd11")!;
       updated.name = "renamed during lookup";
@@ -1412,7 +1400,6 @@ test("bulk proxy edits save an open profile for its next start", async () => {
     new Request("http://x/ui/api/profiles/update-file", { method: "POST", body: form }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }, calls) },
   );
   expect(res!.status).toBe(200);
@@ -1432,7 +1419,6 @@ test("an explicit timezone action updates a Local proxy timezone", async () => {
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({ "1.2.3.4": "Europe/London" }, calls) },
   );
   expect(res!.status).toBe(200);
@@ -1454,7 +1440,6 @@ test("an explicit timezone action updates Firefox configuration", async () => {
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({ "1.2.3.4": "Europe/London" }) },
   );
   expect(res!.status).toBe(200);
@@ -1475,7 +1460,7 @@ test("explicit connection timezone lookup supports system VPNs in both engines",
     s.upsertProfile(profile);
     const response = await handleUiRequest(new Request("http://x/ui/api/profiles/vpn-profile/timezone", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-    }), {} as any, s, null, { timezoneFetch: async (_url, init) => {
+    }), {} as any, s, { timezoneFetch: async (_url, init) => {
       expect(init).not.toHaveProperty("proxy");
       return { json: async () => ({ status: "success", timezone: "America/Toronto" }) };
     } });
@@ -1499,7 +1484,7 @@ test("timezone lookup does not treat a quarantined proxy as a direct connection"
   let calls = 0;
   const response = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/timezone", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-  }), {} as any, s, null, { timezoneFetch: async () => {
+  }), {} as any, s, { timezoneFetch: async () => {
     calls++;
     return { json: async () => ({ status: "success", timezone: "Europe/Paris" }) };
   } });
@@ -1516,7 +1501,7 @@ test("failed timezone lookups report failure without changing the saved identity
   s.upsertProfile(before);
   const response = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/timezone", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-  }), {} as any, s, null, { timezoneFetch: async () => { throw new Error("offline"); } });
+  }), {} as any, s, { timezoneFetch: async () => { throw new Error("offline"); } });
   expect(response!.status).toBe(502);
   expect(await response!.json()).toMatchObject({ ok: false, error: expect.any(String) });
   expect(s.getProfile(before.id)).toEqual(before);
@@ -1528,7 +1513,7 @@ test("timezone lookup cannot overwrite a changed connection or unrelated edits",
     const s = store();
     const response = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/timezone", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-    }), {} as any, s, null, { timezoneFetch: async () => {
+    }), {} as any, s, { timezoneFetch: async () => {
       const updated = s.getProfile("k1d0cd11")!;
       updated.name = "edited while lookup was pending";
       if (changeProxy) updated.proxy = null;
@@ -1556,7 +1541,6 @@ test("an explicit blank proxy edit preserves the stored timezone", async () => {
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({}, calls) },
   );
   expect(res!.status).toBe(200);
@@ -1589,7 +1573,6 @@ test("an IPv6 proxy round-trips through the edit view without losing its identit
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: timezoneFetch({}, calls) },
   );
   expect(saved!.status).toBe(200);
@@ -1611,7 +1594,7 @@ test("Chrome Web Store endpoint installs once and reuses the registered extensio
     body: JSON.stringify({ source: `https://chromewebstore.google.com/detail/fixture/${id}` }),
   });
 
-  const first = await handleUiRequest(request(), {} as any, s, null, {
+  const first = await handleUiRequest(request(), {} as any, s, {
     paths: { extensions: root } as any,
     extensionFetch: async () => { fetches++; return extensionResponse(); },
   });
@@ -1620,7 +1603,7 @@ test("Chrome Web Store endpoint installs once and reuses the registered extensio
   expect(s.getExtension(id)?.loadDir).toBe(join(root, id));
   expect(existsSync(join(root, id, "manifest.json"))).toBe(true);
 
-  const second = await handleUiRequest(request(), {} as any, s, null, {
+  const second = await handleUiRequest(request(), {} as any, s, {
     paths: { extensions: root } as any,
     extensionFetch: async () => { fetches++; throw new Error("must not fetch again"); },
   });
@@ -1644,7 +1627,6 @@ test("Chrome Web Store endpoint leaves no registry or files after identity failu
     }),
     {} as any,
     s,
-    null,
     {
       paths: { extensions: root } as any,
       extensionFetch: async () => extensionResponse(),
@@ -1671,7 +1653,6 @@ test("Chrome Web Store endpoint rejects cross-origin simple requests", async () 
     }),
     {} as any,
     s,
-    null,
     {
       extensionFetch: async () => {
         fetches++;
@@ -1769,7 +1750,7 @@ test("closed fingerprint edits persist and preserve the rest of the identity", a
       const set = { timezone, proxy: "next-proxy.example:8080", ...(engine === "chromium" ? { platformOs: "macos", resolution: "1920x1080" } : {}) };
       const res = await handleUiRequest(new Request(`http://x/ui/api/profiles/${id}/update`, {
         method: "POST", body: JSON.stringify({ set }),
-      }), {} as any, s, null, { timezoneFetch: timezoneFetch({}, calls) });
+      }), {} as any, s, { timezoneFetch: timezoneFetch({}, calls) });
       expect(res!.status).toBe(200);
       const saved = s.getProfile(id)!;
       expect(saved.timezone).toBe(timezone);
@@ -1815,7 +1796,7 @@ test("timezone lookup of an open profile saves the timezone for its next start",
   const calls: string[][] = [];
   const res = await handleUiRequest(new Request("http://x/ui/api/profiles/k1d0cd11/timezone", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-  }), {} as any, s, null, { timezoneFetch: timezoneFetch({ "1.2.3.4": "Europe/London" }, calls) });
+  }), {} as any, s, { timezoneFetch: timezoneFetch({ "1.2.3.4": "Europe/London" }, calls) });
   expect(res!.status).toBe(200);
   expect(await res!.json()).toMatchObject({ ok: true, timezone: "Europe/London", restartRequired: true });
   s.close();
@@ -1925,7 +1906,6 @@ test("create (local mode) sets the timezone from the proxy", async () => {
       }),
       {} as any,
       s,
-      null,
       { timezoneFetch: timezoneFetch({ "new-proxy.example": "Europe/Paris" }, calls) },
     );
     const body = await res!.json();
@@ -1947,7 +1927,6 @@ test("create (local mode) keeps the host timezone when the proxy lookup fails", 
     }),
     {} as any,
     s,
-    null,
     { timezoneFetch: async () => { throw new Error("offline"); } },
   );
   const body = await res!.json();
@@ -1967,7 +1946,6 @@ test("blank Local creation and edit do not request timezones for either browser"
       }),
       {} as any,
       s,
-      null,
       { timezoneFetch: timezoneFetch({ "1.2.3.4": "Europe/London" }, calls) },
     );
     const body = await created!.json();
@@ -1981,7 +1959,6 @@ test("blank Local creation and edit do not request timezones for either browser"
       }),
       {} as any,
       s,
-      null,
       { timezoneFetch: timezoneFetch({ "1.2.3.4": "Europe/London" }, calls) },
     );
     expect((await edited!.json()).ok).toBe(true);
@@ -2405,7 +2382,7 @@ test("shell-language round-trips through the server and rejects invalid tags", a
   const s = store();
   const root = mkdtempSync(join(tmpdir(), "shell-lang-"));
   const paths = { root } as any;
-  const call = (req: Request) => handleUiRequest(req, {} as any, s, null, { paths });
+  const call = (req: Request) => handleUiRequest(req, {} as any, s, { paths });
 
   // Nothing stored yet: null, so the UI follows the system language.
   let res = await call(new Request("http://x/ui/api/shell-language"));
@@ -2441,7 +2418,7 @@ test("shell-theme persists alongside shell-language in shell.json and enforces C
   const s = store();
   const root = mkdtempSync(join(tmpdir(), "shell-theme-"));
   const paths = { root } as any;
-  const call = (req: Request) => handleUiRequest(req, {} as any, s, null, { paths });
+  const call = (req: Request) => handleUiRequest(req, {} as any, s, { paths });
 
   expect(await (await call(new Request("http://x/ui/api/shell-theme")))!.json()).toEqual({ theme: null });
 
@@ -2504,7 +2481,7 @@ test("fingerprint check route opens only the AliasMode test page in a running pr
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ page }),
-  }), launcher, s, null, {} as any);
+  }), launcher, s, {} as any);
 
   expect((await request("ru"))!.status).toBe(200);
   expect((await request("https://evil.invalid/"))!.status).toBe(200);
@@ -2572,6 +2549,112 @@ test("app-mode API always normalizes to local mode and removed online routes ret
       const res = await handleUiRequest(new Request(`http://x${path}`, { method, headers: authHeaders }), {} as any, s, { appConfig, scripts, agent });
       expect(res!.status, `${method} ${path}`).toBe(404);
     }
+  } finally {
+    s.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("GET /ui/api/profiles and /ui/api/proxy-health support strong ETag 304 and invalidate on mutations", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aliasmode-etag-"));
+  const dbPath = join(root, "profiles.sqlite");
+  const s = new ProfileStore(dbPath);
+  for (const p of parseExport(SAMPLE).profiles) s.upsertProfile(p);
+  const launcher = { reconcileOrphans: async () => {} } as any;
+  try {
+    // 1. Initial GET /ui/api/profiles returns 200 with ETag and Cache-Control: no-store
+    const r1 = await handleUiRequest(new Request("http://127.0.0.1/ui/api/profiles"), launcher, s);
+    expect(r1!.status).toBe(200);
+    const etag1 = r1!.headers.get("etag");
+    expect(etag1).toBeTruthy();
+    expect(r1!.headers.get("cache-control")).toBe("no-store");
+    const body1 = await r1!.json() as { profiles: Array<{ id: string; name: string }>; groups: string[]; folders: unknown[] };
+    expect(body1.profiles).toHaveLength(1);
+    expect(body1.profiles[0]!.id).toBe("k1d0cd11");
+
+    // 2. Conditional GET with matching If-None-Match (exact or weak W/) returns 304 with empty body
+    const r2 = await handleUiRequest(
+      new Request("http://127.0.0.1/ui/api/profiles", { headers: { "If-None-Match": etag1! } }),
+      launcher,
+      s,
+    );
+    expect(r2!.status).toBe(304);
+    expect(r2!.headers.get("etag")).toBe(etag1);
+    expect(r2!.headers.get("cache-control")).toBe("no-store");
+    expect(await r2!.text()).toBe("");
+
+    const r2Weak = await handleUiRequest(
+      new Request("http://127.0.0.1/ui/api/profiles", { headers: { "If-None-Match": `W/${etag1}` } }),
+      launcher,
+      s,
+    );
+    expect(r2Weak!.status).toBe(304);
+
+    // 3. Mutating profile state changes ETag and serves 200 with updated data
+    s.rename("k1d0cd11", "sophia-renamed");
+    const r3 = await handleUiRequest(
+      new Request("http://127.0.0.1/ui/api/profiles", { headers: { "If-None-Match": etag1! } }),
+      launcher,
+      s,
+    );
+    expect(r3!.status).toBe(200);
+    const etag3 = r3!.headers.get("etag");
+    expect(etag3).toBeTruthy();
+    expect(etag3).not.toBe(etag1);
+    const body3 = await r3!.json() as { profiles: Array<{ id: string; name: string }> };
+    expect(body3.profiles[0]!.name).toBe("sophia-renamed");
+
+    // 4. Launch state change invalidates ETag
+    s.recordLaunch({ profileId: "k1d0cd11", pid: 99999, debugPort: 19222, ws: "ws://127.0.0.1:19222/devtools/browser/x", startedAt: Date.now() });
+    const r4 = await handleUiRequest(
+      new Request("http://127.0.0.1/ui/api/profiles", { headers: { "If-None-Match": etag3! } }),
+      launcher,
+      s,
+    );
+    expect(r4!.status).toBe(200);
+    const etag4 = r4!.headers.get("etag")!;
+    expect(etag4).not.toBe(etag3);
+
+    // 5. External SQLite connection write invalidates ETag via PRAGMA data_version
+    const external = new ProfileStore(dbPath);
+    try {
+      external.createGroup("ExternalGroup");
+    } finally {
+      external.close();
+    }
+    const r5 = await handleUiRequest(
+      new Request("http://127.0.0.1/ui/api/profiles", { headers: { "If-None-Match": etag4 } }),
+      launcher,
+      s,
+    );
+    expect(r5!.status).toBe(200);
+    const body5 = await r5!.json() as { groups: string[] };
+    expect(body5.groups).toContain("ExternalGroup");
+
+    // 6. GET /ui/api/proxy-health returns ETag, hits 304, and invalidates on proxy check update
+    const h1 = await handleUiRequest(new Request("http://127.0.0.1/ui/api/proxy-health"), launcher, s);
+    expect(h1!.status).toBe(200);
+    const hEtag1 = h1!.headers.get("etag");
+    expect(hEtag1).toBeTruthy();
+    expect(h1!.headers.get("cache-control")).toBe("no-store");
+
+    const h2 = await handleUiRequest(
+      new Request("http://127.0.0.1/ui/api/proxy-health", { headers: { "If-None-Match": hEtag1! } }),
+      launcher,
+      s,
+    );
+    expect(h2!.status).toBe(304);
+    expect(h2!.headers.get("etag")).toBe(hEtag1);
+    expect(h2!.headers.get("cache-control")).toBe("no-store");
+
+    s.saveProxyCheck("deadbeef12345678", { status: "failed", reason: "timeout", checkedAt: Date.now() });
+    const h3 = await handleUiRequest(
+      new Request("http://127.0.0.1/ui/api/proxy-health", { headers: { "If-None-Match": hEtag1! } }),
+      launcher,
+      s,
+    );
+    expect(h3!.status).toBe(200);
+    expect(h3!.headers.get("etag")).not.toBe(hEtag1);
   } finally {
     s.close();
     rmSync(root, { recursive: true, force: true });

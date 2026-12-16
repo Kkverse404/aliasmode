@@ -109,42 +109,25 @@ export async function runCloakpitImportCommand(
  * silently to Local mode while preserving installedPlugins and localAnalytics.
  */
 export function ensureLocalAppConfig(appConfig: AppConfigStore): AppConfig {
-  try {
-    const current = appConfig.read();
-    if (current.mode === "local" && !current.cloudUrl && current.servicesHidden === undefined) {
-      return current;
-    }
-    return appConfig.write({
-      version: 1,
-      mode: "local",
-      localAnalytics: current.localAnalytics === true,
-      ...(current.installedPlugins?.length ? { installedPlugins: current.installedPlugins } : {}),
-    });
-  } catch {
-    let localAnalytics = false;
-    let installedPlugins: string[] | undefined;
+  const normalized = appConfig.read();
+  if (existsSync(appConfig.path)) {
     try {
-      if (existsSync(appConfig.path)) {
-        const raw = JSON.parse(readFileSync(appConfig.path, "utf8")) as Record<string, unknown>;
-        localAnalytics = raw.localAnalytics === true;
-        if (Array.isArray(raw.installedPlugins)) {
-          const cleaned = [...new Set(
-            raw.installedPlugins
-              .filter((item): item is string => typeof item === "string")
-              .map((item) => item.trim().toLowerCase())
-              .filter((item) => /^[a-z0-9][a-z0-9-]{0,62}$/.test(item)),
-          )];
-          if (cleaned.length > 0) installedPlugins = cleaned;
-        }
+      const raw = JSON.parse(readFileSync(appConfig.path, "utf8")) as Record<string, unknown>;
+      if (
+        raw
+        && typeof raw === "object"
+        && !Array.isArray(raw)
+        && raw.version === 1
+        && raw.mode === "local"
+        && raw.cloudUrl === undefined
+        && raw.servicesHidden === undefined
+        && raw.localAnalytics === normalized.localAnalytics
+      ) {
+        return normalized;
       }
     } catch {}
-    return appConfig.write({
-      version: 1,
-      mode: "local",
-      localAnalytics,
-      ...(installedPlugins ? { installedPlugins } : {}),
-    });
   }
+  return appConfig.write(normalized);
 }
 
 export function lifecycleAdmissionOptionsFromEnv(

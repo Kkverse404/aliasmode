@@ -44,7 +44,7 @@ import {
 } from "./extensions.ts";
 import { normalizeMihomoScheme } from "./mihomo-uri.ts";
 import { isSafeProfileId, PROFILE_ID_ERROR } from "./profile-id.ts";
-import { isMihomoProxy, normalizeProxySpec, parseProxySpec, proxyDisplaySummary, proxyHostPort, proxyIdentityKey, proxyLegacyString, type ProxyInput } from "./proxy.ts";
+import { isMihomoProxy, normalizeProxySpec, parseProxySpec, proxyIdentityKey, proxyLegacyString, type ProxyInput } from "./proxy.ts";
 import {
   buildClashTunRules,
   buildClashVergeScript,
@@ -98,6 +98,8 @@ export interface UiProfile {
   group: string;
   /** Account platform: "x.com", "telegram.org", or "" (none). */
   platform: string;
+  /** Free-form custom tags. */
+  tags: string[];
   /** "host:port" only — never user/pass. Null when the profile has no proxy. */
   proxy: string | null;
   /** Safe validation message for a quarantined legacy proxy. */
@@ -163,46 +165,34 @@ function openResponse(
 }
 
 /**
- * Map the store into redacted UiProfiles joined with running state. Status comes
- * from the launches table, which is authoritative for every browser THIS manager
- * started — campaign-launched or dashboard-launched alike (one manager per box).
+ * Map the store into redacted UiProfiles joined with running state via the
+ * narrow `profile_projections` table (never reads `session_json` or full rows
+ * for idle profiles).
  */
 export function listUiProfiles(store: ProfileStore): UiProfile[] {
-  const launches = new Map(store.listLaunches().map((l) => [l.profileId, l]));
-  const meta = store.listProfileMeta();
-  const pendingCookies = store.pendingCookieCounts();
-  return store.listProfiles().map((p) => {
-    const l = launches.get(p.id);
-    return {
-      id: p.id,
-      name: p.name,
-      engine: profileEngine(p),
-      ...(p.chromiumRuntime ? { chromiumRuntime: p.chromiumRuntime } : {}),
-      group: p.group,
-      platform: p.platform ?? "",
-      tags: p.tags ?? [],
-      proxy: p.proxy ? (isMihomoProxy(p.proxy) ? proxyDisplaySummary(p.proxy) : proxyHostPort(p.proxy)) : null,
-      ...(p.proxyError ? { proxyError: p.proxyError } : {}),
-      timezone: p.timezone,
-      cookieCount: p.cookies.length,
-      seeded: p.seeded,
-      screen: `${p.screenWidth}x${p.screenHeight}`,
-      has2fa: !!(p.twofa && p.twofa.trim()),
-      serial: meta.get(p.id)?.serial ?? null,
-      createdAt: meta.get(p.id)?.createdAt ?? 0,
-      lastOpenAt: meta.get(p.id)?.lastOpenAt ?? 0,
-      customNo: p.customNo ?? "",
-      mobilePersona: isMobileUserAgent(p.ua),
-      running: !!l,
-      ...(l && launchIdentityChanged(p, l) ? { restartPending: true } : {}),
-      ...(pendingCookies.get(p.id) ? { pendingCookieCount: pendingCookies.get(p.id) } : {}),
-      ...(profileEngine(p) === "chromium" ? { debugPort: l?.debugPort } : {}),
-      startedAt: l?.startedAt,
-      // null when nothing was imported to check this profile against.
-      fpVerdict: p.fpVerdict ?? null,
-      fpCapturedAt: p.fpObserved?.capturedAt ?? "",
-    };
-  });
+  return store.listUiProfiles({ isRestartPending: launchIdentityChanged });
+}
+
+function etagMatches(ifNoneMatch: string | null, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const trimmed = ifNoneMatch.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+  const target = etag.startsWith("W/") ? etag.slice(2) : etag;
+  for (const part of trimmed.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if ((token.startsWith("W/") ? token.slice(2) : token) === target) return true;
+  }
+  return false;
+}
+
+function computeRosterEtag(store: ProfileStore): string {
+  return `"r-${store.getInstanceEpoch()}-${store.getRosterRevision()}-${store.getDataVersion()}-${store.getLaunchFingerprint()}"`;
+}
+
+function computeProxyHealthEtag(store: ProfileStore): string {
+  return `"h-${store.getInstanceEpoch()}-${store.getProxyHealthRevision()}-${store.getDataVersion()}"`;
 }
 
 async function readLatestDiagnose(reportsRoot = "reports"): Promise<unknown | null> {
@@ -654,32 +644,7 @@ function readNormalizedLocalAppConfig(appConfig?: AppConfigStore): {
   localAnalytics: boolean;
   installedPlugins?: string[];
 } {
-  if (!appConfig) return { version: 1, mode: "local", localAnalytics: false };
-  try {
-    const config = appConfig.read();
-    return {
-      version: 1,
-      mode: "local",
-      localAnalytics: config.localAnalytics === true,
-      ...(config.installedPlugins?.length ? { installedPlugins: config.installedPlugins } : {}),
-    };
-  } catch {
-    // Gracefully fall back if a legacy config.json had cloud mode without cloudUrl.
-    try {
-      const raw = JSON.parse(readFileSync(appConfig.path, "utf8")) as Record<string, unknown>;
-      const installedPlugins = Array.isArray(raw.installedPlugins)
-        ? [...new Set(raw.installedPlugins.filter((item): item is string => typeof item === "string" && /^[a-z0-9][a-z0-9-]{0,62}$/.test(item.trim().toLowerCase())).map((item) => item.trim().toLowerCase()))]
-        : [];
-      return {
-        version: 1,
-        mode: "local",
-        localAnalytics: raw.localAnalytics === true,
-        ...(installedPlugins.length ? { installedPlugins } : {}),
-      };
-    } catch {
-      return { version: 1, mode: "local", localAnalytics: false };
-    }
-  }
+  return appConfig ? appConfig.read() : { version: 1, mode: "local", localAnalytics: false };
 }
 
 /**
@@ -690,10 +655,8 @@ export async function handleUiRequest(
   req: Request,
   launcher: Launcher,
   store: ProfileStore,
-  optionsOrLegacy?: UiRuntimeOptions | null,
-  legacyOptions?: UiRuntimeOptions,
+  options: UiRuntimeOptions = {},
 ): Promise<Response | null> {
-  const options: UiRuntimeOptions = (optionsOrLegacy ?? legacyOptions) ?? {};
   const { pathname } = new URL(req.url);
   if (!pathname.startsWith("/ui/api/")) return null;
 
@@ -1101,7 +1064,22 @@ export async function handleUiRequest(
 
   // Which profiles have a proxy that failed its last check: saved results only, so this is cheap to ask often.
   if (pathname === "/ui/api/proxy-health" && req.method === "GET") {
-    return noStoreJson(proxyHealth(store, false));
+    const etag = computeProxyHealthEtag(store);
+    if (etagMatches(req.headers.get("if-none-match"), etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    return Response.json(proxyHealth(store, false), {
+      headers: {
+        ETag: etag,
+        "Cache-Control": "no-store",
+      },
+    });
   }
 
   if (pathname.startsWith("/ui/api/proxies/")) {
@@ -1147,7 +1125,25 @@ export async function handleUiRequest(
       // otherwise show "running" forever and hide the Open action. reconcileOrphans
       // probes active() per launch and drops dead rows (it never kills processes).
       await launcher.reconcileOrphans();
-      return Response.json({ profiles: listUiProfiles(store), groups: store.listGroups(), folders: store.listFolders() });
+      const etag = computeRosterEtag(store);
+      if (etagMatches(req.headers.get("if-none-match"), etag)) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            ETag: etag,
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      return Response.json(
+        { profiles: listUiProfiles(store), groups: store.listGroups(), folders: store.listFolders() },
+        {
+          headers: {
+            ETag: etag,
+            "Cache-Control": "no-store",
+          },
+        },
+      );
     } catch (error) {
       return Response.json(
         { ok: false, error: `profile roster failed: ${msg(error)}` },
@@ -1208,7 +1204,7 @@ export async function handleUiRequest(
       if (ids.length === 0) return Response.json({ ok: false, error: "no profiles selected" }, { status: 400 });
       // Deletion never closes a browser implicitly. Preflight the full selection
       // before mutation so a mixed open/closed batch is atomic.
-      const existing = ids.filter((id) => store.getProfile(id));
+      const existing = store.filterActiveProfileIds(ids);
       await Promise.all(existing.map((id) => launcher.cacheCleanupSettled(id)));
       const locked = existing.filter((id) => launcher.profileDeletionBlocked(id));
       if (locked.length > 0) {
@@ -1219,10 +1215,7 @@ export async function handleUiRequest(
           locked,
         }, { status: 409 });
       }
-      let deleted = 0;
-      for (const id of existing) {
-        if (store.trashProfile(id)) deleted++;
-      }
+      const deleted = store.trashProfilesBatch(existing);
       return Response.json({ ok: true, deleted, locked: [] });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
@@ -1634,9 +1627,10 @@ export async function handleUiRequest(
       const body = (await req.json()) as { id?: unknown };
       const id = String(body.id ?? "").trim();
       if (!id) return Response.json({ ok: false, error: "extension id required" }, { status: 400 });
-      const liveIds = store.listProfiles()
-        .filter((profile) => profile.extensions?.includes(id) && store.getLaunch(profile.id))
-        .map((profile) => profile.id);
+      const liveIds = store.listLaunches()
+        .filter((launch) => store.getProfile(launch.profileId)?.extensions?.includes(id))
+        .map((launch) => launch.profileId)
+        .sort();
       if (liveIds.length > 0) {
         return Response.json(
           { ok: false, error: `extension is assigned to open profile(s) ${liveIds.join(", ")}; close them before deleting it` },
@@ -1665,9 +1659,9 @@ export async function handleUiRequest(
       if (add && !store.getExtension(extId)) return Response.json({ ok: false, error: "unknown extension" }, { status: 404 });
       // A Chrome extension goes only to Chromium profiles and a Firefox add-on only to Firefox profiles.
       const engine = isFirefoxAddonId(extId) ? "firefox" : "chromium";
-      const targets = add ? ids.filter((id) => profileEngine(store.getProfile(id)) === engine) : ids;
+      const targets = add ? store.filterProfileIdsByEngine(ids, engine) : ids;
       // An open browser loads the change at its next start.
-      return Response.json({ ok: true, updated: store.assignExtension(targets, extId, add) });
+      return Response.json({ ok: true, updated: store.assignExtensionBatch(targets, extId, add) });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 500 });
     }

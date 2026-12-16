@@ -1502,7 +1502,9 @@ function App() {
   const [deleting, setDeleting] = useState(false);
   const deleteInFlight = useRef(false);
   const profilesEtagRef = useRef<string | undefined>(undefined);
+  const profilesEtagGenRef = useRef(0);
   const proxyHealthEtagRef = useRef<string | undefined>(undefined);
+  const proxyHealthEtagGenRef = useRef(0);
   const rosterLoader = useRef(serialLoader(() => loadRoster()));
   // Active profile export: null when idle, otherwise how far the server-side
   // collection has progressed ({completed: total} = file being built).
@@ -1632,9 +1634,15 @@ function App() {
   const [proxyAsk, setProxyAsk] = useState<{ filter: ProxyFilter; key: number }>({ filter: "all", key: 0 });
   const proxyToolsReady = !!appMode && loaded;
   const loadProxyHealth = useCallback(async (force = false) => {
+    if (force) {
+      proxyHealthEtagGenRef.current += 1;
+      proxyHealthEtagRef.current = undefined;
+    }
+    const gen = proxyHealthEtagGenRef.current;
     try {
       const res = await fetchProxyHealth(force ? undefined : { ifNoneMatch: proxyHealthEtagRef.current });
       if (!res) return;
+      if (proxyHealthEtagGenRef.current !== gen) return;
       if (res.etag) proxyHealthEtagRef.current = res.etag;
       if (res.notModified) return;
       setProxyHealth(res.profiles ?? {});
@@ -1720,14 +1728,18 @@ function App() {
   // every one of them fails.
   const { load: loadSerialRoster, poll: pollRoster } = rosterLoader.current;
   const load = useCallback(() => {
+    profilesEtagGenRef.current += 1;
     profilesEtagRef.current = undefined;
     return loadSerialRoster();
   }, [loadSerialRoster]);
 
   const loadRoster = async () => {
+    const gen = profilesEtagGenRef.current;
     try {
       const roster = await fetchProfiles({ ifNoneMatch: profilesEtagRef.current });
-      if (roster.etag) profilesEtagRef.current = roster.etag;
+      if (roster.etag && profilesEtagGenRef.current === gen) {
+        profilesEtagRef.current = roster.etag;
+      }
       if (!roster.notModified) {
         setProfiles(roster.profiles);
         setRegisteredGroups(roster.groups);

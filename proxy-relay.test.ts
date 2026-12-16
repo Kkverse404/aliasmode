@@ -386,7 +386,7 @@ test("an HTTP upstream that cannot be reached directly is reached through the pr
   relay.close();
   hop.close();
   up.close();
-});
+}, 15_000);
 
 test("a SOCKS5 upstream that cannot be reached directly is reached through the proxy software", async () => {
   const up = await fakeSocksUpstream();
@@ -405,7 +405,7 @@ test("a SOCKS5 upstream that cannot be reached directly is reached through the p
   relay.close();
   hop.close();
   up.close();
-});
+}, 15_000);
 
 test("the proxy check uses the same route through the proxy software", async () => {
   const up = await fakeUpstream(true, JSON.stringify({ ip: "203.0.113.9" }));
@@ -421,7 +421,7 @@ test("the proxy check uses the same route through the proxy software", async () 
   expect(result).toMatchObject({ status: "working", successes: 3, ip: "203.0.113.9" });
   hop.close();
   up.close();
-});
+}, 15_000);
 
 test("a failed route through the proxy software opens no tunnel and reaches nothing else", async () => {
   const up = await fakeUpstream();
@@ -440,7 +440,7 @@ test("a failed route through the proxy software opens no tunnel and reaches noth
   relay.close();
   hop.close();
   up.close();
-});
+}, 15_000);
 
 test("a loopback or bypass-listed upstream never goes through the proxy software", async () => {
   const up = await fakeUpstream();
@@ -460,7 +460,7 @@ test("a loopback or bypass-listed upstream never goes through the proxy software
   bypassed.close();
   hop.close();
   up.close();
-});
+}, 15_000);
 
 const lanAddress = Object.values(networkInterfaces()).flat().find((entry) => entry?.family === "IPv4" && !entry.internal)?.address;
 

@@ -114,9 +114,6 @@ export function needsProxyRelay(profile: Profile): boolean {
 
 const SEARCH_PROVIDER_BOOTSTRAP_REVISION = 2;
 const SEARCH_PROVIDER_BOOTSTRAP_MARKER = `.aliasmode-search-bootstrap-v${SEARCH_PROVIDER_BOOTSTRAP_REVISION}`;
-const CLOUD_SESSION_AUTHORITY_MARKER = ".aliasmode-cloud-session-authority-v1";
-/** Holds the token of the last New identity this computer applied to the profile's data folder. */
-const NEW_IDENTITY_MARKER = ".aliasmode-new-identity";
 /** App folders that can sit in the profile data root (see profileDataPaths). No profile may use their name. */
 const RESERVED_DATA_DIRS = new Set(["cloud-cache"]);
 const UNGOOGLED_FIRST_RUN_URL = "chrome://ungoogled-first-run/";
@@ -3413,18 +3410,6 @@ export class Launcher {
     );
   }
 
-  /** Whether this profile's native state belongs to the supplied Cloud session. */
-  public matchesCloudSession(profileId: string, signature: string): boolean {
-    const base = this.containedUserDataDir(profileId, "matchesCloudSession");
-    if (!base) return false;
-    try {
-      const marker = readFileSync(join(base, CLOUD_SESSION_AUTHORITY_MARKER), "utf8");
-      return /^[a-f0-9]{64}$/.test(marker) && marker === signature;
-    } catch {
-      return false;
-    }
-  }
-
   /**
    * False only when Windows proves this account cannot decrypt the profile's
    * cookie key (written under another Windows account), so its native session
@@ -3441,38 +3426,6 @@ export class Launcher {
     if (readable === undefined) return true;
     this.cookieKeyReadable.set(key, readable);
     return readable;
-  }
-
-  /** Record the Cloud session authorized to reuse this profile's native state. */
-  public recordCloudSession(profileId: string, signature: string | null): void {
-    const base = this.containedUserDataDir(profileId, "recordCloudSession");
-    if (!base) throw new Error(`cannot record Cloud session for unsafe profile id ${JSON.stringify(profileId)}`);
-    const marker = join(base, CLOUD_SESSION_AUTHORITY_MARKER);
-    if (signature === null) {
-      try {
-        rmSync(marker, { force: true });
-      } catch (error) {
-        throw new Error(`cannot invalidate Cloud session for ${profileId}: ${error instanceof Error ? error.message : error}`);
-      }
-      return;
-    }
-    if (!/^[a-f0-9]{64}$/.test(signature)) throw new Error(`invalid Cloud session signature for ${profileId}`);
-
-    const temporary = `${marker}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-      mkdirSync(base, { recursive: true });
-      writeFileSync(temporary, signature, { flag: "wx" });
-      renameSync(temporary, marker);
-    } catch (error) {
-      try { rmSync(temporary, { force: true }); } catch {}
-      try {
-        rmSync(marker, { force: true });
-      } catch (invalidationError) {
-        throw new Error(`cannot invalidate Cloud session for ${profileId}: ${invalidationError instanceof Error ? invalidationError.message : invalidationError}`);
-      }
-      this.log(`Cloud session marker failed for ${profileId}; invalidated it instead: ${error instanceof Error ? error.message : error}`);
-      return;
-    }
   }
 
   private writeSearchBootstrapMarker(profileId: string, userDataDir: string): boolean {
@@ -4940,35 +4893,6 @@ export class Launcher {
     if (existsSync(dir)) await this.reapForeignProfileDirHolders(profileId, dir);
     // Async, as in clearCacheDirs: a synchronous delete of a large profile stalls every proxy relay.
     await rm(dir, { recursive: true, force: true });
-  }
-
-  /** Whether this computer already deleted the profile's browser data for the New identity with this token. */
-  newIdentityApplied(profileId: string, token: string): boolean {
-    const base = this.containedUserDataDir(profileId, "newIdentityApplied");
-    if (!base) return false;
-    try {
-      return readFileSync(join(base, NEW_IDENTITY_MARKER), "utf8") === token;
-    } catch (error) {
-      // Only a missing marker means "not applied". Any other read error fails the open instead of deleting data.
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false;
-      throw error;
-    }
-  }
-
-  /** Note, right after resetUserData, that this computer applied the New identity with this token. */
-  recordNewIdentity(profileId: string, token: string): void {
-    const base = this.containedUserDataDir(profileId, "recordNewIdentity");
-    if (!base) throw new Error(`refusing unsafe profile id ${JSON.stringify(profileId)}`);
-    const marker = join(base, NEW_IDENTITY_MARKER);
-    const temporary = `${marker}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-      mkdirSync(base, { recursive: true });
-      writeFileSync(temporary, token, { flag: "wx" });
-      renameSync(temporary, marker);
-    } catch (error) {
-      try { rmSync(temporary, { force: true }); } catch {}
-      throw error;
-    }
   }
 
   /** Why resetUserData refuses this profile whether it is open or not; callers check it before they close it. */

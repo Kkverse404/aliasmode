@@ -370,9 +370,20 @@ export async function migrateLegacyState(
     const sourceExtensions = join(source, "extensions");
     if (existsSync(sourceExtensions)) assertNoLinks(sourceExtensions);
     if (existsSync(destination.root)) copyPreservedDestination(destination, staging);
-    // Imported profiles are Local: a desktop first run starts on Cloud sign-in, which would hide them.
+    // Ensure migrated config is normalized in local mode on disk while preserving clean existing local config.
     const stagedConfig = new AppConfigStore(staging.config);
-    if (stagedConfig.read().mode !== "local") stagedConfig.setMode("local");
+    let alreadyCleanLocal = false;
+    if (existsSync(staging.config)) {
+      try {
+        const raw = JSON.parse(readFileSync(staging.config, "utf8")) as Record<string, unknown>;
+        alreadyCleanLocal = Boolean(
+          raw && typeof raw === "object" && !Array.isArray(raw)
+          && raw.version === 1 && raw.mode === "local"
+          && raw.cloudUrl === undefined && raw.servicesHidden === undefined,
+        );
+      } catch {}
+    }
+    if (!alreadyCleanLocal) stagedConfig.write(stagedConfig.read());
     const stagedDb = new Database(staging.database);
     try {
       integrityCheck(stagedDb);

@@ -33,7 +33,7 @@ function fixture(fileDatabase = false) {
   } as unknown as Launcher;
   const request = (path: string, body?: unknown, options: UiRuntimeOptions = {}) => handleUiRequest(new Request(`http://localhost/ui/api/${path}`, {
     method: body === undefined ? "GET" : "POST", headers: { "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  }), launcher, store, null, options).then((r) => r!);
+  }), launcher, store, options).then((r) => r!);
   return { dir, path, data, store, profile, launcher, blocked, request };
 }
 

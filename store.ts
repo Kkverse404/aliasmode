@@ -117,6 +117,7 @@ export interface ProxyNodeCheckUpdate {
 export class ProfileStore {
   private db: Database;
   private readonly stmts = new Map<string, Statement<any, any>>();
+  private readonly instanceEpoch = crypto.randomUUID().slice(0, 8);
   private rosterRevision = 1;
   private proxyHealthRevision = 1;
   /** Called after each profile save, so the app can start the downloads that profile needs. */
@@ -167,6 +168,31 @@ export class ProfileStore {
     } finally {
       stmt.finalize();
     }
+  }
+
+  /** Per-instance opaque token so ETag values never collide across store/server restarts. */
+  getInstanceEpoch(): string {
+    return this.instanceEpoch;
+  }
+
+  /** SQLite connection-level data_version (increments whenever another connection commits writes). */
+  getDataVersion(): number {
+    return this.query<{ data_version: number }, []>(`PRAGMA data_version`).get()?.data_version ?? 0;
+  }
+
+  /** Compact fingerprint of currently active launches (id, started_at, debug_port) for roster ETag calculation. */
+  getLaunchFingerprint(): string {
+    const rows = this.query<{ profile_id: string; started_at: number; debug_port: number }, []>(
+      `SELECT profile_id, started_at, debug_port FROM launches ORDER BY profile_id`,
+    ).all();
+    if (rows.length === 0) return "0";
+    const parts = new Array<string>(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!;
+      parts[i] = `${r.profile_id}:${r.started_at}:${r.debug_port}`;
+    }
+    const raw = parts.join(",");
+    return raw.length <= 64 ? raw : new Bun.CryptoHasher("sha256").update(raw).digest("hex").slice(0, 16);
   }
 
   /** Monotonically increasing revision for roster/profile/group/launch changes (supports ETag / 304). */
@@ -1124,6 +1150,45 @@ export class ProfileStore {
     return this.query<{ id: string; name: string; group: string; trashedAt: number }, []>(
       `SELECT profile_id AS id, name, "group", trashed_at AS trashedAt FROM profile_projections WHERE trashed_at > 0 ORDER BY trashed_at DESC, profile_id`,
     ).all();
+  }
+
+  /** Narrow-projection filter: return active (non-trashed) IDs from `ids` without loading full profile rows. */
+  filterActiveProfileIds(ids: readonly string[]): string[] {
+    if (ids.length === 0) return [];
+    const found = new Set<string>();
+    const uniqueIds = ids.length === 1 ? [ids[0]!] : [...new Set(ids)];
+    const CHUNK = 400;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const chunk = uniqueIds.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = this.withStmt(
+        `SELECT profile_id FROM profile_projections WHERE trashed_at = 0 AND profile_id IN (${placeholders})`,
+        (s) => s.all(...chunk) as Array<{ profile_id: string }>,
+      );
+      for (const row of rows) found.add(row.profile_id);
+    }
+    return ids.filter((id) => found.has(id));
+  }
+
+  /** Narrow-projection filter: return active IDs from `ids` whose browser engine matches `engine`. */
+  filterProfileIdsByEngine(ids: readonly string[], engine: ProfileEngine): string[] {
+    if (ids.length === 0) return [];
+    const found = new Set<string>();
+    const uniqueIds = ids.length === 1 ? [ids[0]!] : [...new Set(ids)];
+    const CHUNK = 400;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const chunk = uniqueIds.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = this.withStmt(
+        `SELECT profile_id, engine FROM profile_projections WHERE trashed_at = 0 AND profile_id IN (${placeholders})`,
+        (s) => s.all(...chunk) as Array<{ profile_id: string; engine: string }>,
+      );
+      for (const row of rows) {
+        const rowEngine: ProfileEngine = row.engine === "firefox" ? "firefox" : "chromium";
+        if (rowEngine === engine) found.add(row.profile_id);
+      }
+    }
+    return ids.filter((id) => found.has(id));
   }
 
   trashProfile(id: string): boolean {
