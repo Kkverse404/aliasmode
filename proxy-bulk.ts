@@ -248,8 +248,9 @@ export async function checkProfileProxies(
         if (item.row.status !== "unsupported" && !item.known) {
           try {
             const preError = pooledBatch?.errors.get(item.row.key);
+            const isBindFallback = Boolean(preError && /^listener bind error:/i.test(preError));
             let result: ProxyCheckResult;
-            if (preError) {
+            if (preError && !isBindFallback) {
               result = {
                 status: "failed",
                 attempts: 3,

@@ -593,8 +593,9 @@ export async function handleProxyPoolRequest(
                 const startedAt = Date.now();
                 try {
                   const preError = pooledBatch?.errors.get(node.id);
+                  const isBindFallback = Boolean(preError && /^listener bind error:/i.test(preError));
                   let res: ProxyCheckResult;
-                  if (preError) {
+                  if (preError && !isBindFallback) {
                     res = {
                       status: "failed",
                       attempts: 1,
@@ -892,7 +893,7 @@ export async function handleProxyPoolRequest(
         await attachTimezones(geoBatch, deps.timezoneFetch ?? options.timezoneFetch, true).catch(() => {});
       }
 
-      const toSave: Profile[] = [];
+      const toSave: Array<{ item: PlannedAssign; updated: Profile }> = [];
       for (const item of planned) {
         try {
           const updated: Profile = { ...item.stored, proxy: item.nextProxy };
@@ -902,7 +903,7 @@ export async function handleProxyPoolRequest(
             if (item.geoInput.locale) updated.locale = item.geoInput.locale;
             syncFirefoxTimezone(updated);
           }
-          toSave.push(updated);
+          toSave.push({ item, updated });
         } catch (error) {
           failed++;
           results[item.resultIndex] = {
@@ -914,8 +915,27 @@ export async function handleProxyPoolRequest(
         }
       }
       if (toSave.length > 0) {
-        store.upsertProfiles(toSave);
-        assigned += toSave.length;
+        try {
+          store.upsertProfiles(toSave.map((entry) => entry.updated));
+          assigned += toSave.length;
+        } catch {
+          // If one profile was concurrently trashed/mutated during GeoIP wait, fall back to
+          // per-profile commits so every remaining valid profile still saves cleanly.
+          for (const entry of toSave) {
+            try {
+              store.upsertProfile(entry.updated);
+              assigned++;
+            } catch (error) {
+              failed++;
+              results[entry.item.resultIndex] = {
+                profileId: entry.item.target.id,
+                name: entry.item.target.name,
+                status: "failed",
+                reason: sanitizeSubscriptionError(error),
+              };
+            }
+          }
+        }
       }
 
       return noStoreJson({ ok: true, assigned, skipped, failed, skippedFailedNodes, results });

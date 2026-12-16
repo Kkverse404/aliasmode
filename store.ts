@@ -660,6 +660,7 @@ export class ProfileStore {
     // Defense in depth for direct hub/API/remote callers that bypass the import
     // parser. Invalid full-profile JSON must never reach persistent identity.
     assertValidProfile(p);
+    const saved = this.transaction(() => {
     const existing = this.query<{ seeded: number; trashed_at: number; engine: unknown; chromium_runtime: unknown; hardware_json: string; locale: string }, [string]>("SELECT seeded, trashed_at, engine, chromium_runtime, hardware_json, locale FROM profiles WHERE id = ?")
       .get(p.id);
     if (!p.locale && existing?.locale) p = { ...p, locale: existing.locale };
@@ -842,9 +843,11 @@ export class ProfileStore {
     const identity = chromiumRuntime ? normalizeProfileIdentity(p.identity) : undefined;
     if (identity) this.query("UPDATE profiles SET identity_json = ? WHERE id = ?").run(JSON.stringify(identity), p.id);
     if (p.group) this.registerGroup(p.group);
+    return p;
+    })();
     this.bumpRosterRevision();
     this.bumpProxyHealthRevision();
-    this.onProfileSaved?.(p);
+    this.onProfileSaved?.(saved);
   }
 
   /**

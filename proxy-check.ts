@@ -257,7 +257,7 @@ function hasRelayOutboundError(logs: readonly string[]): boolean {
 async function runEgressAttempt(
   proxiedFetch: typeof fetch,
   lookupOptions: EgressLookupOptions,
-  logs: readonly string[],
+  logsOrGetter: readonly string[] | (() => readonly string[]),
   fastFailEndpoints = false,
 ): Promise<ProxyCheckAttempt> {
   let serviceFailed = false;
@@ -272,16 +272,17 @@ async function runEgressAttempt(
     if (failure === "service_failed") serviceFailed = true;
     if (failure === "proxy_authentication_failed") authenticationFailed = true;
   });
-  return info
-    ? { info, latencyMs }
-    : {
-        info: null,
-        reason: authenticationFailed
-          ? "authentication_failed"
-          : (serviceFailed && !hasRelayOutboundError(logs))
-            ? "check_unavailable"
-            : safeFailureReason(logs),
-      };
+  if (info) return { info, latencyMs };
+  // Read logs AFTER fetch finishes so runtime outbound errors emitted during the probe are captured.
+  const latestLogs = typeof logsOrGetter === "function" ? logsOrGetter() : logsOrGetter;
+  return {
+    info: null,
+    reason: authenticationFailed
+      ? "authentication_failed"
+      : (serviceFailed && !hasRelayOutboundError(latestLogs))
+        ? "check_unavailable"
+        : safeFailureReason(latestLogs),
+  };
 }
 
 function hasFatalRelayLog(logs: readonly string[]): boolean {
@@ -355,7 +356,7 @@ async function runAttemptsOnSharedRelay(
           endpoints: options.latencyEndpoints,
           timeoutMs: options.timeoutMs,
         }),
-        runEgressAttempt(proxiedFetch, options, currentLogs(), false),
+        runEgressAttempt(proxiedFetch, options, currentLogs, false),
       ]);
       if (probe.authenticationFailed) {
         return {
@@ -364,15 +365,6 @@ async function runAttemptsOnSharedRelay(
         };
       }
       latency204Ms = probe.latencyMs;
-      if (!attempt.info && options.externalRelayLogs) {
-        const mergedLogs = currentLogs();
-        if (mergedLogs.length && attempt.reason === "connection_failed") {
-          return {
-            attempts: [{ info: null, reason: safeFailureReason(mergedLogs) }],
-            latency204Ms,
-          };
-        }
-      }
       return { attempts: [attempt], latency204Ms };
     }
     if (options.measure204) {
@@ -399,7 +391,7 @@ async function runAttemptsOnSharedRelay(
     const snapLogs = currentLogs();
     const fastFail = options.measure204 && latency204Ms === null && hasRelayOutboundError(snapLogs);
     const attempts = await Promise.all(
-      Array.from({ length: attemptCount }, () => runEgressAttempt(proxiedFetch, options, currentLogs(), fastFail)),
+      Array.from({ length: attemptCount }, () => runEgressAttempt(proxiedFetch, options, currentLogs, fastFail)),
     );
     return { attempts, latency204Ms };
   } catch (error) {

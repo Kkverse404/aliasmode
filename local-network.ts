@@ -88,34 +88,34 @@ interface CachedNetworkSettings {
   settings: LocalNetworkSettings;
   exists: boolean;
   mtimeMs: number;
+  ctimeMs: number;
   size: number;
-  checkedAt: number;
 }
 
-const LOCAL_NETWORK_STAT_DEBOUNCE_MS = 250;
 const localNetworkCache = new Map<string, CachedNetworkSettings>();
 
 export function readLocalNetworkSettings(settingsPath: string | null = configuredSettingsPath): LocalNetworkSettings {
   if (!settingsPath) return { ...DEFAULT_LOCAL_NETWORK_SETTINGS };
   const key = resolve(settingsPath);
-  const now = Date.now();
   const cached = localNetworkCache.get(key);
-  if (cached && now - cached.checkedAt < LOCAL_NETWORK_STAT_DEBOUNCE_MS) {
-    return { ...cached.settings };
-  }
   const st = statSync(key, { throwIfNoEntry: false });
   if (!st) {
     localNetworkCache.set(key, {
       settings: { ...DEFAULT_LOCAL_NETWORK_SETTINGS },
       exists: false,
       mtimeMs: 0,
+      ctimeMs: 0,
       size: 0,
-      checkedAt: now,
     });
     return { ...DEFAULT_LOCAL_NETWORK_SETTINGS };
   }
-  if (cached && cached.exists && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    cached.checkedAt = now;
+  if (
+    cached
+    && cached.exists
+    && cached.mtimeMs === st.mtimeMs
+    && cached.ctimeMs === st.ctimeMs
+    && cached.size === st.size
+  ) {
     return { ...cached.settings };
   }
   try {
@@ -131,8 +131,8 @@ export function readLocalNetworkSettings(settingsPath: string | null = configure
       settings,
       exists: true,
       mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
       size: st.size,
-      checkedAt: now,
     });
     return { ...settings };
   } catch {
@@ -175,8 +175,8 @@ export function writeLocalNetworkSettings(
       settings: next,
       exists: Boolean(st),
       mtimeMs: st?.mtimeMs ?? 0,
+      ctimeMs: st?.ctimeMs ?? 0,
       size: st?.size ?? 0,
-      checkedAt: Date.now(),
     });
   }
   return { ...next };

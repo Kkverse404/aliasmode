@@ -5,7 +5,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import { dlopen, FFIType, ptr, toArrayBuffer } from "bun:ffi";
 
 /** Base64 DPAPI blob (without the "DPAPI" prefix) from a Local State file, or null. */
 export function localStateDpapiKey(path: string): string | null {
@@ -93,9 +93,19 @@ function dpapiKeysReadableNative(keys: string[]): boolean[] | null | undefined {
       inView.setBigUint64(8, BigInt(ptr(bytes)), true);
       outBlob.fill(0);
       const ok = api.CryptUnprotectData(ptr(inBlob), null, null, null, null, 0x01 /* CRYPTPROTECT_UI_FORBIDDEN */, ptr(outBlob));
+      // Keep input/output buffers rooted across the FFI call (prevents JSC GC UAF).
+      void bytes.byteLength;
+      void inBlob.byteLength;
       if (ok !== 0) {
+        const outLen = outView.getUint32(0, true);
         const outPtr = Number(outView.getBigUint64(8, true));
-        if (outPtr) api.LocalFree(outPtr as any);
+        if (outPtr) {
+          if (outLen > 0) {
+            // Scrub decrypted cookie-key plaintext from native heap before freeing (defense in depth).
+            try { new Uint8Array(toArrayBuffer(outPtr as any, 0, outLen)).fill(0); } catch {}
+          }
+          api.LocalFree(outPtr as any);
+        }
         results.push(true);
       } else {
         results.push(false);

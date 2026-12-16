@@ -919,9 +919,16 @@ function detectWindowsPhysicalInterfaceNative(): HostTunDetection | null {
       hasGw: boolean;
     }
     const adapters: WinAdapter[] = [];
+    const bufBase = BigInt(ptr(buf));
+    const bufEnd = bufBase + BigInt(buf.byteLength);
     let cur: number | bigint = ptr(buf);
     let guard = 0;
     while (cur && guard++ < 256) {
+      const curAddr = BigInt(cur);
+      // IP_ADAPTER_ADDRESSES_LH fields read up to FirstGatewayAddress (offset 208, 8 bytes -> 216 bytes).
+      if (curAddr < bufBase || curAddr + 216n > bufEnd) break;
+      const structLen = read.u32(cur as any, 0);
+      if (structLen < 216 || curAddr + BigInt(structLen) > bufEnd) break;
       const ifIndex = read.u32(cur as any, 4);
       const next = read.ptr(cur as any, 8);
       const firstUnicast = read.ptr(cur as any, 24);
@@ -941,6 +948,8 @@ function detectWindowsPhysicalInterfaceNative(): HostTunDetection | null {
       });
       cur = next;
     }
+    // Keep `buf` rooted until after all native pointer reads finish (prevents JSC GC UAF).
+    void buf.byteLength;
     if (adapters.length === 0) return null;
 
     const classify = (a: WinAdapter) => {
@@ -1986,6 +1995,8 @@ export async function startMihomoRelay(
 export interface MihomoBatchEntry {
   id: string;
   proxy: ProxySpec;
+  /** Optional explicit loopback port override (primarily for tests / fixed bindings). */
+  port?: number;
 }
 
 export interface MihomoBatchRelayOptions extends Omit<MihomoRelayOptions, "port"> {
@@ -1996,9 +2007,9 @@ export interface MihomoBatchRelayOptions extends Omit<MihomoRelayOptions, "port"
 export interface MihomoBatchRelay {
   /** Loopback mixed (HTTP+SOCKS5) port dedicated to each mounted entry id. */
   ports: ReadonlyMap<string, number>;
-  /** Entries that failed validation or host pre-resolution before Mihomo spawned. */
+  /** Entries that failed validation, pre-resolution, or listener binding. */
   errors: ReadonlyMap<string, string>;
-  /** Sanitized warning/error logs observed for a mounted entry (or shared fatal logs). */
+  /** Sanitized warning/error logs strictly attributed to this mounted entry id. */
   getLogs(entryId: string): readonly string[];
   /** Terminate the single shared Mihomo instance and release all reserved ports & temp dirs. */
   close(syncExit?: boolean): void;
@@ -2006,13 +2017,14 @@ export interface MihomoBatchRelay {
 
 export interface MihomoBatchConfigBuildResult {
   config: Record<string, unknown>;
-  mounted: Array<{ id: string; port: number; outboundName: string }>;
+  mounted: Array<{ id: string; port: number; outboundName: string; listenerIndex: number; listenerName: string }>;
   errors: Map<string, string>;
 }
 
 /**
  * Build a single Mihomo multi-listener configuration mounting many independent proxies / chains
- * behind isolated `127.0.0.1:<port>` mixed listeners (`listeners[].proxy -> n<i>-out`).
+ * behind isolated `127.0.0.1:<port>` mixed listeners routed via `IN-NAME,in-<i>,n<i>-out`
+ * strictly AFTER all SSRF `REJECT` rules.
  */
 export function buildMihomoBatchConfig(
   entries: ReadonlyArray<{ id: string; proxy: ProxySpec; port: number }>,
@@ -2041,10 +2053,10 @@ export function buildMihomoBatchConfig(
 
   const listeners: Array<Record<string, unknown>> = [];
   const proxies: Array<Record<string, unknown>> = [];
-  const mounted: Array<{ id: string; port: number; outboundName: string }> = [];
+  const mounted: Array<{ id: string; port: number; outboundName: string; listenerIndex: number; listenerName: string }> = [];
   const errors = new Map<string, string>();
   let baseDns: Record<string, unknown> | undefined;
-  let baseRules: string[] | undefined;
+  let ssrfRejectRules: string[] | undefined;
 
   for (let i = 0; i < entries.length; i++) {
     const item = entries[i]!;
@@ -2053,8 +2065,8 @@ export function buildMihomoBatchConfig(
         allowLoopbackTargets: options.allowLoopbackTargets,
       });
       if (!baseDns) baseDns = single.dns;
-      if (!baseRules) {
-        baseRules = single.rules.map((rule) => (rule === "MATCH,proxy" ? "MATCH,REJECT" : rule));
+      if (!ssrfRejectRules) {
+        ssrfRejectRules = single.rules.filter((rule) => rule !== "MATCH,proxy");
       }
       const hops = flattenProxyChain(item.proxy);
       const outermostIsLoopback = hops.length > 0 && isLoopbackServerHost(hops[0]!.host);
@@ -2075,20 +2087,29 @@ export function buildMihomoBatchConfig(
         renamedHops.push(rawHop);
       }
       const outboundName = `n${i}-out`;
+      const listenerName = `in-${i}`;
       proxies.push(...renamedHops);
+      // Do NOT set `proxy` on the listener: in Mihomo, `listeners[].proxy` bypasses the
+      // entire `rules:` engine (disabling SSRF REJECT guards for loopback/link-local/ULA).
+      // Instead, route each listener after SSRF reject rules via `IN-NAME,in-<i>,n<i>-out`.
       listeners.push({
-        name: `in-${i}`,
+        name: listenerName,
         type: "mixed",
         port: item.port,
         listen: "127.0.0.1",
-        proxy: outboundName,
       });
-      mounted.push({ id: item.id, port: item.port, outboundName });
+      mounted.push({ id: item.id, port: item.port, outboundName, listenerIndex: i, listenerName });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       errors.set(item.id, msg || "invalid proxy configuration");
     }
   }
+
+  const rules: string[] = [
+    ...(ssrfRejectRules ?? []),
+    ...mounted.map((m) => `IN-NAME,${m.listenerName},${m.outboundName}`),
+    "MATCH,REJECT",
+  ];
 
   const config: Record<string, unknown> = {
     "bind-address": "127.0.0.1",
@@ -2105,7 +2126,7 @@ export function buildMihomoBatchConfig(
     ...(baseDns ? { dns: baseDns } : {}),
     listeners,
     proxies,
-    rules: baseRules ?? ["MATCH,REJECT"],
+    rules,
   };
   return { config, mounted, errors };
 }
@@ -2217,16 +2238,21 @@ export async function startMihomoBatchRelay(
   };
 
   try {
-    // Allocate loopback ports concurrently in bounded batches.
+    // Allocate loopback ports concurrently in bounded batches (respecting optional explicit ports).
     const portConcurrency = Math.min(16, validEntries.length);
     let pCursor = 0;
     const portsByIdx = new Array<number>(validEntries.length);
     await Promise.all(Array.from({ length: portConcurrency }, async () => {
       while (pCursor < validEntries.length) {
         const idx = pCursor++;
-        const port = await allocateLoopbackPort();
-        portsByIdx[idx] = port;
-        allocatedPorts.push(port);
+        const explicitPort = validEntries[idx]?.port;
+        if (typeof explicitPort === "number" && Number.isInteger(explicitPort) && explicitPort >= 1 && explicitPort <= 65535) {
+          portsByIdx[idx] = explicitPort;
+        } else {
+          const port = await allocateLoopbackPort();
+          portsByIdx[idx] = port;
+          allocatedPorts.push(port);
+        }
       }
     }));
 
@@ -2302,9 +2328,9 @@ export async function startMihomoBatchRelay(
     }
 
     const sharedLogs: string[] = [];
-    const logsByOutbound = new Map<string, string[]>();
-    const outboundToEntryId = new Map(built.mounted.map((m) => [m.outboundName, m.id]));
-    const entryIdToOutbound = new Map(built.mounted.map((m) => [m.id, m.outboundName]));
+    const logsByEntryId = new Map<string, string[]>();
+    const indexToMounted = new Map(built.mounted.map((m) => [m.listenerIndex, m]));
+    const failedEntryIds = new Set<string>();
 
     const collectStream = async (stream: ReadableStream<Uint8Array> | null) => {
       if (!stream) return;
@@ -2315,16 +2341,30 @@ export async function startMihomoBatchRelay(
         if (/\blevel=info\b/i.test(rawLine)) return;
         const clean = sanitizeMihomoLogLine(rawLine, secrets);
         if (!clean) return;
-        const match = clean.match(/\b(n\d+-out)\b/);
-        if (match && outboundToEntryId.has(match[1]!)) {
-          const key = match[1]!;
-          let bucket = logsByOutbound.get(key);
+        // Detect individual listener bind failures (Mihomo logs error without exiting).
+        const listenErr = clean.match(/\bListener\s+in-(\d+)\s+listen\s+err:\s*(.*)$/i);
+        if (listenErr) {
+          const idx = Number(listenErr[1]);
+          const failed = indexToMounted.get(idx);
+          if (failed) {
+            failedEntryIds.add(failed.id);
+            const reason = listenErr[2]?.replace(/"$/, "").trim() || "bind failed";
+            preResolveErrors.set(failed.id, `listener bind error: ${reason}`);
+            reservedLoopbackPorts.delete(failed.port);
+          }
+        }
+        // Attribute logs across final outbound (`n<i>-out`), chain hops (`n<i>-h<h>`), and listener (`in-<i>`).
+        const attr = clean.match(/\b(?:n(\d+)-(?:out|h\d+)|in-(\d+))\b/);
+        const attrIdx = attr ? Number(attr[1] ?? attr[2]) : -1;
+        const owner = attrIdx >= 0 ? indexToMounted.get(attrIdx) : undefined;
+        if (owner) {
+          let bucket = logsByEntryId.get(owner.id);
           if (!bucket) {
             bucket = [];
-            logsByOutbound.set(key, bucket);
+            logsByEntryId.set(owner.id, bucket);
           }
           bucket.push(clean);
-          if (bucket.length > 12) bucket.shift();
+          if (bucket.length > 16) bucket.shift();
         } else {
           sharedLogs.push(clean);
           if (sharedLogs.length > 30) sharedLogs.shift();
@@ -2384,8 +2424,8 @@ export async function startMihomoBatchRelay(
     installExitHooks();
     activeRelays.add(handle);
 
-    const firstPort = built.mounted[0]!.port;
-    const lastPort = built.mounted[built.mounted.length - 1]!.port;
+    const readyEntryIds = new Set<string>();
+    let booted = false;
     const deadline = Date.now() + (opts.startupTimeoutMs ?? 10_000);
     try {
       while (Date.now() < deadline) {
@@ -2394,19 +2434,53 @@ export async function startMihomoBatchRelay(
           const detail = sharedLogs.join(" | ").trim().slice(0, 400);
           throw new Error(`Mihomo batch exited prematurely (code ${exitCode})${detail ? `: ${detail}` : ""}`);
         }
-        const firstOk = await probeMihomoLoopbackPort(firstPort, 200);
-        const lastOk = firstOk && (lastPort === firstPort || await probeMihomoLoopbackPort(lastPort, 200));
-        if (firstOk && lastOk && !exited && child.exitCode === null) {
+        const activeEntries = built.mounted.filter((m) => !failedEntryIds.has(m.id));
+        if (activeEntries.length === 0) {
+          throw new Error("Mihomo batch could not bind any loopback listener ports");
+        }
+        // Phase 1: wait for a single sentinel listener (last active port) before fanning out.
+        // Probing 64-100 unready ports simultaneously on Windows triggers ~200ms SYN timeouts per wave.
+        if (!booted) {
+          const sentinel = activeEntries[activeEntries.length - 1]!;
+          if (await probeMihomoLoopbackPort(sentinel.port, 150)) {
+            readyEntryIds.add(sentinel.id);
+            booted = true;
+          } else {
+            await Promise.race([Bun.sleep(10), exitPromise]);
+            continue;
+          }
+        }
+        // Phase 2: Mihomo is booted — concurrently verify EVERY remaining active listener port.
+        const pendingEntries = activeEntries.filter((m) => !readyEntryIds.has(m.id));
+        if (pendingEntries.length > 0) {
+          await Promise.all(pendingEntries.map(async (m) => {
+            if (await probeMihomoLoopbackPort(m.port, 200)) {
+              readyEntryIds.add(m.id);
+            }
+          }));
+        }
+        const remaining = built.mounted.filter((m) => !failedEntryIds.has(m.id) && !readyEntryIds.has(m.id));
+        if (remaining.length === 0 && !exited && child.exitCode === null) {
+          // Brief yield so any in-flight `Listener in-<i> listen err:` stderr chunk is processed
+          // before we commit `portsMap` (prevents returning a port occupied by another SOCKS5 process).
+          await Promise.race([Bun.sleep(10), exitPromise]);
+          if (exited || child.exitCode !== null) continue;
           try { unlinkSync(configPath); } catch {}
           const portsMap = new Map<string, number>();
-          for (const m of built.mounted) portsMap.set(m.id, m.port);
+          for (const m of built.mounted) {
+            if (!failedEntryIds.has(m.id) && readyEntryIds.has(m.id)) {
+              portsMap.set(m.id, m.port);
+            }
+          }
+          if (portsMap.size === 0) {
+            throw new Error("Mihomo batch could not bind any loopback listener ports");
+          }
           return {
             ports: portsMap,
             errors: preResolveErrors,
             getLogs(entryId: string) {
-              const outName = entryIdToOutbound.get(entryId);
-              const entryLogs = outName ? logsByOutbound.get(outName) : undefined;
-              return entryLogs?.length ? entryLogs : sharedLogs;
+              // Strictly per-entry logs only — never fall back to sharedLogs (prevents cross-node contamination).
+              return logsByEntryId.get(entryId) ?? [];
             },
             close,
           };

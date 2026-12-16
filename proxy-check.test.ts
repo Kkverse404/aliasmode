@@ -512,3 +512,25 @@ test("P1-6 & P2-1: real Mihomo SOCKS5 auth rejection & DNS NXDOMAIN logs trigger
   expect(deadHttps.status).toBe("failed");
   expect(deadHttps.reason).toBe("connection_failed");
 });
+
+test("externalRelayLogs emitted during fetchFn are read post-fetch so failure reason is classified accurately", async () => {
+  const dynamicLogs: string[] = [];
+  const res = await checkProxy(
+    { type: "socks5", host: "203.0.113.55", port: "1080", user: "u", pass: "bad" },
+    {
+      attempts: 1,
+      reuseRelay: true,
+      measureLatency: false,
+      direct: null,
+      skipDirect: true,
+      externalRelayPort: 46299,
+      externalRelayLogs: () => dynamicLogs,
+      fetchFn: (async () => {
+        dynamicLogs.push("mihomo-batch: warning dial n0-out: HTTP 407 Proxy Authentication Required");
+        throw new Error("socket closed");
+      }) as unknown as typeof fetch,
+    },
+  );
+  expect(res.status).toBe("failed");
+  expect(res.reason).toBe("authentication_failed");
+});

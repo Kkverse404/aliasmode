@@ -76,11 +76,10 @@ interface CachedAppConfig {
   config: AppConfig;
   exists: boolean;
   mtimeMs: number;
+  ctimeMs: number;
   size: number;
-  checkedAt: number;
 }
 
-const APP_CONFIG_STAT_DEBOUNCE_MS = 250;
 const appConfigCache = new Map<string, CachedAppConfig>();
 
 function cloneAppConfig(config: AppConfig): AppConfig {
@@ -98,24 +97,25 @@ export class AppConfigStore {
   }
 
   read(): AppConfig {
-    const now = Date.now();
     const cached = appConfigCache.get(this.path);
-    if (cached && now - cached.checkedAt < APP_CONFIG_STAT_DEBOUNCE_MS) {
-      return cloneAppConfig(cached.config);
-    }
     const st = statSync(this.path, { throwIfNoEntry: false });
     if (!st) {
       appConfigCache.set(this.path, {
         config: { ...DEFAULT_CONFIG },
         exists: false,
         mtimeMs: 0,
+        ctimeMs: 0,
         size: 0,
-        checkedAt: now,
       });
       return { ...DEFAULT_CONFIG };
     }
-    if (cached && cached.exists && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-      cached.checkedAt = now;
+    if (
+      cached
+      && cached.exists
+      && cached.mtimeMs === st.mtimeMs
+      && cached.ctimeMs === st.ctimeMs
+      && cached.size === st.size
+    ) {
       return cloneAppConfig(cached.config);
     }
     const parsed = parseAppConfig(JSON.parse(readFileSync(this.path, "utf8")));
@@ -123,8 +123,8 @@ export class AppConfigStore {
       config: parsed,
       exists: true,
       mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
       size: st.size,
-      checkedAt: now,
     });
     return cloneAppConfig(parsed);
   }
@@ -140,8 +140,8 @@ export class AppConfigStore {
       config: normalized,
       exists: Boolean(st),
       mtimeMs: st?.mtimeMs ?? 0,
+      ctimeMs: st?.ctimeMs ?? 0,
       size: st?.size ?? 0,
-      checkedAt: Date.now(),
     });
     return cloneAppConfig(normalized);
   }

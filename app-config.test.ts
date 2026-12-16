@@ -55,7 +55,7 @@ describe("AliasMode app config", () => {
     }, env)).toBeUndefined();
   });
 
-  test("write-through config caches isolate mutations and pick up external disk edits", async () => {
+  test("write-through config caches isolate mutations and immediately pick up external disk edits", () => {
     const root = mkdtempSync(join(tmpdir(), "aliasmode-config-cache-"));
     const cfgPath = join(root, "config.json");
     const store = new AppConfigStore(cfgPath);
@@ -64,18 +64,16 @@ describe("AliasMode app config", () => {
     first.mode = "cloud";
     expect(store.read().mode).toBe("local");
 
-    // External manual edit with a bumped mtime is detected after the stat debounce window
-    await Bun.sleep(280);
+    // External manual edit with changed mtime/size is detected IMMEDIATELY (zero stale window)
     writeFileSync(cfgPath, JSON.stringify({ version: 1, mode: "cloud", cloudUrl: "https://edited.example", localAnalytics: true }));
     const future = new Date(Date.now() + 2000);
     utimesSync(cfgPath, future, future);
     expect(store.read()).toMatchObject({ mode: "cloud", cloudUrl: "https://edited.example", localAnalytics: true });
 
-    // Local network settings write-through cache + external edit detection
+    // Local network settings write-through cache + immediate external edit detection
     const netPath = join(root, "network-settings.json");
     writeLocalNetworkSettings({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaMihomo: true }, netPath);
     expect(readLocalNetworkSettings(netPath)).toMatchObject({ localClashUrl: "http://127.0.0.1:7897", routeNodesViaMihomo: true });
-    await Bun.sleep(280);
     writeFileSync(netPath, JSON.stringify({ localClashUrl: "http://127.0.0.1:7899", routeNodesViaMihomo: false }));
     utimesSync(netPath, future, future);
     expect(readLocalNetworkSettings(netPath)).toMatchObject({ localClashUrl: "http://127.0.0.1:7899", routeNodesViaMihomo: false });

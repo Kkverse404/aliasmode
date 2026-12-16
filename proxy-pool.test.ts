@@ -463,4 +463,51 @@ describe("proxy pool & subscription API", () => {
       store.close();
     }
   });
+
+  test("assign isolates partial failure when one profile is concurrently trashed during GeoIP lookup", async () => {
+    const store = createTestStore();
+    try {
+      const p1 = buildNewProfile({ name: "KeepMe", group: "G2" }, () => false);
+      const p2 = buildNewProfile({ name: "TrashMe", group: "G2" }, () => false);
+      store.upsertProfiles([p1, p2]);
+
+      const importRes = await handleProxyPoolRequest(
+        new Request("http://127.0.0.1/ui/api/proxy-pool/nodes/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ input: "socks5://u1:p1@203.0.113.41:1080\nsocks5://u2:p2@203.0.113.42:1080" }),
+        }),
+        store,
+        mockLauncher,
+      );
+      const nodes = ((await importRes.json()) as any).nodes as Array<{ id: string }>;
+
+      let trashedOnce = false;
+      const assignRes = await handleProxyPoolRequest(
+        new Request("http://127.0.0.1/ui/api/proxy-pool/assign", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scope: { groups: ["G2"] }, nodeIds: nodes.map((n) => n.id) }),
+        }),
+        store,
+        mockLauncher,
+        {},
+        {
+          timezoneFetch: async () => {
+            if (!trashedOnce) {
+              trashedOnce = true;
+              store.trashProfile(p2.id);
+            }
+            return { json: async () => ({ timezone: "America/New_York", country_code: "US", ip: "203.0.113.41" }) };
+          },
+        },
+      );
+      expect(assignRes.status).toBe(200);
+      const body = (await assignRes.json()) as any;
+      expect(body).toMatchObject({ ok: true, assigned: 1, failed: 1 });
+      expect(store.getProfile(p1.id)?.proxy?.type).toBe("socks5");
+    } finally {
+      store.close();
+    }
+  });
 });

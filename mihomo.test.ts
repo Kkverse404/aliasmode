@@ -4022,9 +4022,19 @@ proxies:
     expect(built.errors.has("k-bad")).toBe(true);
     const listeners = built.config.listeners as Array<Record<string, unknown>>;
     const proxies = built.config.proxies as Array<Record<string, unknown>>;
+    const rules = built.config.rules as string[];
     expect(listeners).toHaveLength(2);
-    expect(listeners[0]).toMatchObject({ type: "mixed", port: 24101, listen: "127.0.0.1", proxy: "n0-out" });
-    expect(listeners[1]).toMatchObject({ type: "mixed", port: 24102, listen: "127.0.0.1", proxy: "n1-out" });
+    expect(listeners[0]).toEqual({ name: "in-0", type: "mixed", port: 24101, listen: "127.0.0.1" });
+    expect(listeners[1]).toEqual({ name: "in-1", type: "mixed", port: 24102, listen: "127.0.0.1" });
+    // Listener MUST NOT specify `proxy` (would bypass SSRF rules); routing uses IN-NAME after REJECT rules.
+    expect(listeners[0]?.proxy).toBeUndefined();
+    const loopbackRejectIdx = rules.indexOf("IP-CIDR,127.0.0.0/8,REJECT,no-resolve");
+    const in0RouteIdx = rules.indexOf("IN-NAME,in-0,n0-out");
+    const in1RouteIdx = rules.indexOf("IN-NAME,in-1,n1-out");
+    expect(loopbackRejectIdx).toBeGreaterThanOrEqual(0);
+    expect(in0RouteIdx).toBeGreaterThan(loopbackRejectIdx);
+    expect(in1RouteIdx).toBeGreaterThan(loopbackRejectIdx);
+    expect(rules[rules.length - 1]).toBe("MATCH,REJECT");
     // Non-loopback outermost hop gets per-outbound interface-name; loopback outermost hop does NOT
     const vlessProxy = proxies.find((p) => p.name === "n0-out")!;
     expect(vlessProxy["interface-name"]).toBe("WLAN");
@@ -4139,6 +4149,8 @@ proxies:
         expect(seen).toContain(`pA->127.0.0.1:${originA.port}`);
         expect(seen).toContain(`transit->127.0.0.1:${proxyLanding.port}`);
         expect(seen).toContain(`landing->127.0.0.1:${originB.port}`);
+        // Unrelated entries must not receive shared or cross-node logs
+        expect(batch.getLogs("direct-a")).toEqual([]);
       } finally {
         batch.close();
         proxyA.close();
@@ -4146,6 +4158,113 @@ proxies:
         proxyLanding.close();
         originA.stop(true);
         originB.stop(true);
+      }
+    },
+    20_000,
+  );
+
+  test.skipIf(!detectedBinary || !existsSync(detectedBinary))(
+    "startMihomoBatchRelay enforces SSRF REJECT rules (127.0.0.1 & localhost blocked when allowLoopbackTargets is false)",
+    async () => {
+      let secretHits = 0;
+      const secretOrigin = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => {
+          secretHits++;
+          return new Response("SECRET_LOCAL_DATA", { status: 200 });
+        },
+      });
+      let upstreamHits = 0;
+      const upstreamProxy = net.createServer((client) => {
+        client.on("error", () => client.destroy());
+        let buf = Buffer.alloc(0);
+        const onData = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          const end = buf.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          client.off("data", onData);
+          upstreamHits++;
+          const firstLine = buf.subarray(0, end).toString("utf8").split("\r\n")[0] ?? "";
+          const reqM = firstLine.match(/^[A-Z]+\s+http:\/\/([^:/\s]+):(\d+)(\/[^\s]*)\s+HTTP\/1\.[01]$/i);
+          if (!reqM) { client.destroy(); return; }
+          const up = net.connect(Number(reqM[2]), reqM[1]!, () => {
+            up.write(buf.toString("utf8").replace(`http://${reqM[1]}:${reqM[2]}`, ""));
+            client.pipe(up);
+            up.pipe(client);
+          });
+          up.on("error", () => client.destroy());
+        };
+        client.on("data", onData);
+      });
+      await new Promise<void>((resolve) => upstreamProxy.listen(0, "127.0.0.1", () => resolve()));
+      const upPort = (upstreamProxy.address() as AddressInfo).port;
+
+      const batch = await startMihomoBatchRelay(
+        [{ id: "ssrf-node", proxy: { type: "http", host: "127.0.0.1", port: String(upPort), user: "", pass: "" } }],
+        { binaryPath: detectedBinary!, allowLoopbackTargets: false, startupTimeoutMs: 8_000 },
+      );
+      try {
+        const port = batch.ports.get("ssrf-node")!;
+        expect(port).toBeGreaterThan(0);
+        for (const targetUrl of [
+          `http://127.0.0.1:${secretOrigin.port}/secret`,
+          `http://localhost:${secretOrigin.port}/secret`,
+        ]) {
+          let status = 0;
+          let body = "";
+          try {
+            const res = await fetch(targetUrl, {
+              proxy: `http://127.0.0.1:${port}`,
+              signal: AbortSignal.timeout(4_000),
+            } as RequestInit);
+            status = res.status;
+            body = await res.text();
+          } catch {
+            status = 0;
+          }
+          expect(status).not.toBe(200);
+          expect(body).not.toContain("SECRET_LOCAL_DATA");
+        }
+        expect(secretHits).toBe(0);
+        expect(upstreamHits).toBe(0);
+      } finally {
+        batch.close();
+        upstreamProxy.close();
+        secretOrigin.stop(true);
+      }
+    },
+    20_000,
+  );
+
+  test.skipIf(!detectedBinary || !existsSync(detectedBinary))(
+    "startMihomoBatchRelay excludes mid-batch occupied ports from portsMap and records listener bind errors",
+    async () => {
+      const blocker = net.createServer((s) => s.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+      await new Promise<void>((r) => blocker.listen(0, "127.0.0.1", r));
+      const blockedPort = (blocker.address() as AddressInfo).port;
+      const upstream = { type: "http" as const, host: "127.0.0.1", port: String(blockedPort), user: "", pass: "" };
+
+      const batch = await startMihomoBatchRelay(
+        [
+          { id: "ok-first", proxy: upstream },
+          { id: "conflict-mid", proxy: upstream, port: blockedPort },
+          { id: "ok-last", proxy: upstream },
+        ],
+        { binaryPath: detectedBinary!, allowLoopbackTargets: true, startupTimeoutMs: 8_000 },
+      );
+      try {
+        expect(batch.ports.has("ok-first")).toBe(true);
+        expect(batch.ports.has("ok-last")).toBe(true);
+        expect(batch.ports.has("conflict-mid")).toBe(false);
+        expect(batch.errors.get("conflict-mid")).toMatch(/listener bind error/i);
+        // Log attributed to conflict-mid must NOT leak into ok-first or ok-last
+        expect(batch.getLogs("ok-first")).toEqual([]);
+        expect(batch.getLogs("ok-last")).toEqual([]);
+        expect(batch.getLogs("conflict-mid").some((line) => /in-1/.test(line))).toBe(true);
+      } finally {
+        batch.close();
+        blocker.close();
       }
     },
     20_000,
