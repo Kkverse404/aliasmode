@@ -3,13 +3,11 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "./i18n.tsx";
 import { useConfirm } from "./confirm.tsx";
 import { Markdown } from "./markdown.tsx";
-import { WalletPanel, formatUsd } from "./store.tsx";
 import { readPref, writePref } from "./shell-prefs.ts";
 import {
   deleteAgentConversation,
   fetchAgent,
   fetchAgentConversation,
-  fetchAgentUsage,
   resumeAgentConversation,
   saveAgentSettings,
   sendAgentMessage,
@@ -20,7 +18,6 @@ import {
   type AgentMessage,
   type AgentSettingsView,
 } from "./api.ts";
-import type { AiUsageResponse, GetWalletResponse } from "../contracts/cloud-v1.ts";
 
 const POLL_MS = 1500;
 const STEP_TEXT_MAX = 2000;
@@ -77,12 +74,6 @@ const SUGGESTIONS: { icon: GlyphName; title: string; text: string }[] = [
   { icon: "mail", title: "Summarize Gmail", text: "Open profile A, go to the Gmail inbox and summarize the unread emails" },
 ];
 
-/** Micro-USD (1,000,000 = $1) as dollars and cents; a tiny non-zero amount shows as "<$0.01". */
-export function formatMicroUsd(micro: number, language = "en-US"): string {
-  if (micro > 0 && micro < 5_000) return `<${formatUsd(1, language)}`;
-  return formatUsd(Math.round(micro / 10_000), language);
-}
-
 /** "aliasmode_profiles_list" → "Profiles list", "browser_navigate" → "Navigate". */
 export function toolLabel(name: string): string {
   const words = name.replace(/^aliasmode_/, "").replace(/^browser_/, "").split("_").filter(Boolean).join(" ");
@@ -118,7 +109,6 @@ export function describeStep(step: { name: string; args: string }, t: Translate)
     }
     case "aliasmode_profile_update": return { label: t("Updated a profile"), icon: "user" };
     case "aliasmode_profile_delete": return { label: t("Moved a profile to Trash"), icon: "trash" };
-    case "aliasmode_profiles_replace_proxies": return { label: t("Changed proxies"), icon: "shield" };
     case "aliasmode_trash_list": return { label: t("Checked Trash"), icon: "trash" };
     case "aliasmode_trash_restore": return { label: t("Restored from Trash"), icon: "trash" };
     case "aliasmode_scripts_list": return { label: t("Listed scripts"), icon: "list" };
@@ -236,7 +226,6 @@ function useAgentController(visible: boolean) {
   const [conversations, setConversations] = useState<AgentConversationSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [conversation, setConversation] = useState<AgentConversation | null>(null);
-  const [usage, setUsage] = useState<AiUsageResponse | null>(null);
   const [composer, setComposer] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -245,7 +234,6 @@ function useAgentController(visible: boolean) {
   selectedRef.current = selectedId;
 
   const fail = (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure));
-  const loadUsage = useCallback(() => fetchAgentUsage().then(setUsage, () => setUsage(null)), []);
   const loadList = useCallback(() => fetchAgent().then((result) => {
     setSettings(result.settings);
     setConversations(result.conversations);
@@ -271,28 +259,29 @@ function useAgentController(visible: boolean) {
   useEffect(() => {
     void loadList().catch((failure) => { if (visible) fail(failure); });
     if (!visible) return;
-    void loadUsage();
     refresh();
-  }, [visible, loadList, loadUsage, refresh]);
+  }, [visible, loadList, refresh]);
 
   // Runs continue in the background; poll while one is running.
   const anyRunning = conversation?.status === "running" || conversations.some((item) => item.status === "running");
   useEffect(() => {
     if (!anyRunning) return;
-    const timer = window.setInterval(() => { void loadList().catch(() => {}); refresh(); }, POLL_MS);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void loadList().catch(() => {});
+      refresh();
+    }, POLL_MS);
     return () => window.clearInterval(timer);
   }, [anyRunning, loadList, refresh]);
 
-  // A finished run changed the balance and the free allowance.
   const lastStatus = useRef(conversation?.status);
   useEffect(() => {
     if (lastStatus.current === "running" && conversation?.status !== "running") {
-      void loadUsage();
       // The agent may have saved a script; open Scripts pages reload it.
       window.dispatchEvent(new Event(AGENT_FINISHED_EVENT));
     }
     lastStatus.current = conversation?.status;
-  }, [conversation?.status, loadUsage]);
+  }, [conversation?.status]);
 
   const focus = () => setFocusKey((key) => key + 1);
   const open = (id: string) => {
@@ -307,7 +296,7 @@ function useAgentController(visible: boolean) {
   };
   const running = conversation?.status === "running";
   return {
-    settings, setSettings, conversations, selectedId, conversation, usage, loadUsage, composer, setComposer, busy, error,
+    settings, setSettings, conversations, selectedId, conversation, composer, setComposer, busy, error,
     focusKey, focus, running, anyRunning, open, newChat,
     remove: async (id: string, question: string) => {
       if (!await confirm({ title: t("Delete chat"), message: question, confirmLabel: t("Delete"), danger: true })) return;
@@ -342,23 +331,17 @@ type Agent = ReturnType<typeof useAgentController>;
  * The in-app agent: the full Agent page, plus a floating launcher and a side
  * panel on every other page. Both views share one controller.
  */
-export function AgentHost({ active, cloudMode, owner, wallet, draft, onReloadWallet, onUseCloud, onOpenPage }: {
+export function AgentHost({ active, draft, onOpenPage, initialPanelOpen = false }: {
   /** The full Agent page is the current view. */
   active: boolean;
-  cloudMode: boolean;
-  /** Only the workspace owner can add funds. */
-  owner: boolean;
-  /** The workspace wallet when this Cloud has the in-app store; null otherwise. */
-  wallet: GetWalletResponse | null;
   /** Text for the composer from "Ask agent" on the profile list; a new key starts a new chat with it. */
   draft: { text: string; key: number; send?: boolean };
-  onReloadWallet: () => Promise<void>;
-  onUseCloud: () => void;
   onOpenPage: () => void;
+  /** Open the side panel immediately upon lazy mount (e.g. user clicked the docked launcher). */
+  initialPanelOpen?: boolean;
 }) {
   const { t } = useTranslation();
-  const [panelOpen, setPanelOpen] = useState(false);
-  const [walletOpen, setWalletOpen] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(initialPanelOpen);
   const agent = useAgentController(active || panelOpen);
   const launcherRef = useRef<HTMLButtonElement>(null);
   const [chatsHidden, setChatsHidden] = useState(() => readPref(CHATS_HIDDEN_KEY) === "1");
@@ -372,7 +355,7 @@ export function AgentHost({ active, cloudMode, owner, wallet, draft, onReloadWal
     : "";
 
   useEffect(() => {
-    // A remount (account change) must not send the same prompt, and bill it, again.
+    // A remount must not send the same prompt again.
     if (!draft.key || draft.key === consumedDraftKey) return;
     consumedDraftKey = draft.key;
     if (draft.send) agent.ask(draft.text); else agent.newChat(draft.text);
@@ -380,13 +363,11 @@ export function AgentHost({ active, cloudMode, owner, wallet, draft, onReloadWal
   }, [draft.key]);
   useEffect(() => { if (active) setPanelOpen(false); }, [active]);
 
-  const openWallet = () => { setWalletOpen(true); void onReloadWallet(); };
   const closePanel = () => {
     setPanelOpen(false);
     requestAnimationFrame(() => launcherRef.current?.focus());
   };
-  const chat = (compact: boolean) => <AgentChat agent={agent} compact={compact} cloudMode={cloudMode} canTopUp={owner && !!wallet}
-    onAddFunds={openWallet} onUseCloud={onUseCloud} />;
+  const chat = (compact: boolean) => <AgentChat agent={agent} compact={compact} />;
 
   return <>
     {active && <div className={`workspace agent-page${chatsHidden ? " chats-hidden" : ""}`}>
@@ -441,13 +422,6 @@ export function AgentHost({ active, cloudMode, owner, wallet, draft, onReloadWal
       </header>
       {chat(true)}
     </aside>}
-
-    {walletOpen && wallet && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setWalletOpen(false); }}
-      onKeyDown={(event) => { if (event.key === "Escape") setWalletOpen(false); }}>
-      <div className="agent-wallet proxy-page" role="dialog" aria-modal="true" aria-label={t("Add funds")}>
-        <WalletPanel wallet={wallet} owner={owner} onClose={() => setWalletOpen(false)} onReload={async () => { await onReloadWallet(); await agent.loadUsage(); }} />
-      </div>
-    </div>}
   </>;
 }
 
@@ -494,21 +468,17 @@ function ChatSwitcher({ agent }: { agent: Agent }) {
   </div>;
 }
 
-function AgentChat({ agent, compact, cloudMode, canTopUp, onAddFunds, onUseCloud }: {
+function AgentChat({ agent, compact }: {
   agent: Agent;
   compact: boolean;
-  cloudMode: boolean;
-  canTopUp: boolean;
-  onAddFunds: () => void;
-  onUseCloud: () => void;
 }) {
-  const { t, language } = useTranslation();
+  const { t } = useTranslation();
   const [modelOpen, setModelOpen] = useState(false);
   const [away, setAway] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
-  const { settings, conversation, usage, busy, running } = agent;
+  const { settings, conversation, busy, running } = agent;
   const empty = !conversation && !agent.selectedId;
 
   const toBottom = (smooth = false) => {
@@ -548,36 +518,27 @@ function AgentChat({ agent, compact, cloudMode, canTopUp, onAddFunds, onUseCloud
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
   };
 
-  const ownModel = settings?.source === "own";
-  const needsCloud = !!settings && !ownModel && !cloudMode;
+  const needsModelConfig = !!settings && (!settings.baseUrl?.trim() || !settings.model?.trim());
   const turns = agentTurns(conversation?.messages ?? []);
   if (running && turns.at(-1)?.role !== "agent") turns.push({ role: "agent", steps: [], texts: [] });
 
   // The full page starts with the composer in the middle; a chat docks it at the bottom.
   const start = empty && !compact;
   const model = <ModelMenu settings={settings} open={modelOpen} onToggle={setModelOpen}
-    onSaved={(next) => { agent.setSettings(next); void agent.loadUsage(); }} />;
+    onSaved={(next) => { agent.setSettings(next); }} />;
   const suggestions = <div className="agent-suggestions">
     {SUGGESTIONS.map((item) => <button type="button" key={item.title} onClick={() => { agent.setComposer(t(item.text)); agent.focus(); }}>
       <span className="agent-suggestion-icon"><Glyph name={item.icon} /></span>
       <span className="agent-suggestion-text"><strong>{t(item.title)}</strong><span>{t(item.text)}</span></span>
     </button>)}
   </div>;
-  const fundsLink = canTopUp && <button type="button" className="agent-link" onClick={onAddFunds}>{t("Add funds")}</button>;
-  const credits = !ownModel && usage && <>
-    <span>{t("Free this month: {left} of {total} left", { left: formatMicroUsd(usage.freeLeftMicro, language), total: formatMicroUsd(usage.freeAllowanceMicro, language) })}</span>
-    <span>{t("Balance {amount}", { amount: formatUsd(Math.max(0, usage.balanceCents - Math.ceil(usage.pendingMicro / 10_000)), language) })}</span>
-    {fundsLink}
-  </>;
-  const cost = !!conversation?.billedMicro && <span className="agent-cost">{t("This chat: {amount}", { amount: formatMicroUsd(conversation.billedMicro, language) })}</span>;
-  const cloudCard = needsCloud && <div className="agent-notice">
+  const setupCard = needsModelConfig && <div className="agent-notice">
     <span className="agent-notice-icon"><Glyph name="sparkle" /></span>
     <div className="agent-notice-body">
-      <strong>{t("Get free AI credits every month")}</strong>
-      <p>{t("Sign in to AliasMode Cloud to get free monthly AI credits for the agent, or use your own model.")}</p>
+      <strong>{t("Configure your own model")}</strong>
+      <p>{t("Connect any OpenAI-compatible server such as Ollama, LM Studio, DeepSeek, or OpenRouter to use the local MCP agent.")}</p>
       <div className="agent-notice-actions">
-        <button type="button" className="btn primary sm" onClick={onUseCloud}>{t("Sign in to AliasMode Cloud")}</button>
-        <button type="button" className="btn sm" onClick={() => setModelOpen(true)}>{t("Use my own model")}</button>
+        <button type="button" className="btn primary sm" onClick={() => setModelOpen(true)}>{t("Configure model")}</button>
       </div>
     </div>
   </div>;
@@ -590,9 +551,9 @@ function AgentChat({ agent, compact, cloudMode, canTopUp, onAddFunds, onUseCloud
           <h2>{t("What should the agent do?")}</h2>
           <p>{t("The agent opens your profiles, browses like you and reports back. It keeps working in the background while you use AliasMode.")}</p>
           {compact && suggestions}
-          {compact && cloudCard}
+          {compact && setupCard}
         </div> : <>
-          {cloudCard}
+          {setupCard}
           {turns.map((turn, index) => turn.role === "user"
             ? <div key={index} className="agent-turn user"><div className="agent-bubble">{turn.text}</div></div>
             : <AgentReply key={index} turn={turn} live={running && index === turns.length - 1} />)}
@@ -602,19 +563,6 @@ function AgentChat({ agent, compact, cloudMode, canTopUp, onAddFunds, onUseCloud
               <strong>{t("The agent stopped with an error.")}</strong>
               {conversation.error && <p>{conversation.error}</p>}
               <div className="agent-notice-actions"><button type="button" className="btn sm" disabled={busy} onClick={agent.resume}>{t("Try again")}</button></div>
-            </div>
-          </div>}
-          {conversation?.status === "paused" && conversation.pauseReason === "credits" && <div className="agent-notice warn">
-            <span className="agent-notice-icon"><Glyph name="wallet" /></span>
-            <div className="agent-notice-body">
-              <strong>{usage && usage.freeLeftMicro <= 0 ? t("Your free AI credits for this month are used up") : t("Not enough credits")}</strong>
-              <p>{canTopUp ? t("Add funds to your workspace balance, then continue where the agent stopped.") : t("The agent continues where it stopped once the workspace has funds.")}</p>
-              <div className="agent-notice-actions">
-                {canTopUp
-                  ? <button type="button" className="btn primary sm" onClick={onAddFunds}>{t("Add funds")}</button>
-                  : <span className="agent-muted">{t("Ask the workspace owner to add funds.")}</span>}
-                <button type="button" className="btn sm" disabled={busy} onClick={agent.resume}>{t("Continue")}</button>
-              </div>
             </div>
           </div>}
         </>}
@@ -635,15 +583,14 @@ function AgentChat({ agent, compact, cloudMode, canTopUp, onAddFunds, onUseCloud
         <textarea ref={composerRef} rows={1} value={agent.composer} aria-label={t("Message to the agent")} placeholder={t("Message the agent…")}
           onChange={(event) => agent.setComposer(event.target.value)} onKeyDown={onComposerKey} />
         <div className="agent-composer-bar">
-          {model}<span className="spacer" />{cost}
+          {model}<span className="spacer" />
           {running
             ? <button type="button" className="agent-send stop" title={t("Stop")} aria-label={t("Stop")} disabled={busy} onClick={agent.stop}><Glyph name="stop" /></button>
             : <button type="submit" className="agent-send" title={t("Send")} aria-label={t("Send")} disabled={!agent.composer.trim() || busy}><Glyph name="arrowUp" /></button>}
         </div>
       </form>
-      {credits && <div className="agent-footnote"><div className="agent-footnote-row">{credits}</div></div>}
     </div>
-    {start && <div className="agent-start-more">{suggestions}{cloudCard}</div>}
+    {start && <div className="agent-start-more">{suggestions}{setupCard}</div>}
   </div>;
 }
 
@@ -721,7 +668,7 @@ function ModelMenu({ settings, open, onToggle, onSaved }: {
     const up = box.top > below;
     setPlace({ up, room: Math.max(200, (up ? box.top : below) - 24) });
   }, [open]);
-  const label = settings?.source === "own" ? settings.model || t("Your own model") : "AliasMode AI";
+  const label = settings?.model?.trim() || t("Configure model");
   return <div className="agent-model" ref={ref}>
     <button type="button" className="agent-model-chip" aria-haspopup="dialog" aria-expanded={open} title={t("Model")} disabled={!settings}
       onClick={() => onToggle(!open)}>
@@ -739,7 +686,6 @@ function AgentSettingsPanel({ settings, onSaved, onClose }: {
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const [source, setSource] = useState(settings.source);
   const [baseUrl, setBaseUrl] = useState(settings.baseUrl);
   const [model, setModel] = useState(settings.model);
   const [apiKey, setApiKey] = useState("");
@@ -748,33 +694,24 @@ function AgentSettingsPanel({ settings, onSaved, onClose }: {
   const save = async (key: string | undefined) => {
     setBusy(true); setError(null);
     try {
-      onSaved(await saveAgentSettings(source === "own" ? { source, baseUrl: baseUrl.trim(), model: model.trim(), apiKey: key } : { source }));
+      onSaved(await saveAgentSettings({ source: "own", baseUrl: baseUrl.trim(), model: model.trim(), apiKey: key }));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally { setBusy(false); }
   };
-  const option = (value: "aliasmode" | "own", title: string, hint: string) =>
-    <label className={`agent-source${source === value ? " on" : ""}`}>
-      <input type="radio" name="agent-source" checked={source === value} onChange={() => setSource(value)} />
-      <span><strong>{title}</strong><small>{hint}</small></span>
-      <Glyph name="check" className="sm agent-source-check" />
-    </label>;
   return <form className="agent-settings" onSubmit={(event) => { event.preventDefault(); void save(apiKey || undefined); }}>
-    <div role="radiogroup" aria-label={t("Model")} className="agent-sources">
-      {option("aliasmode", t("AliasMode AI (recommended)"), t("Uses your free monthly credits, then your workspace balance."))}
-      {option("own", t("Your own model (advanced)"), t("Any OpenAI-compatible server such as Ollama, LM Studio or OpenRouter."))}
-    </div>
-    {source === "own" && <div className="agent-own">
+    <div className="agent-own">
+      <p className="agent-settings-hint">{t("Any OpenAI-compatible server such as Ollama, LM Studio, DeepSeek, or OpenRouter.")}</p>
       <label className="fld"><span>{t("Server URL")}</span><input className="input" value={baseUrl} placeholder="http://localhost:11434/v1" onChange={(event) => setBaseUrl(event.target.value)} /></label>
       <label className="fld"><span>{t("Model")}</span><input className="input" value={model} placeholder="llama3.1" onChange={(event) => setModel(event.target.value)} /></label>
       <label className="fld"><span>{t("API key")}</span><input className="input" type="password" autoComplete="off" value={apiKey} placeholder={settings.hasKey ? t("Saved. Leave blank to keep it.") : t("Optional")} onChange={(event) => setApiKey(event.target.value)} /></label>
       {settings.hasKey && <button type="button" className="agent-link agent-remove-key" disabled={busy} onClick={() => void save("")}>{t("Remove saved key")}</button>}
-    </div>}
+    </div>
     <p className="agent-settings-hint">{t("Page content the agent reads is sent to the model you choose.")}</p>
     {error && <div className="agent-error" role="alert">{error}</div>}
     <div className="agent-settings-actions">
       <button type="button" className="btn ghost sm" onClick={onClose}>{t("Cancel")}</button>
-      <button type="submit" className="btn primary sm" disabled={busy || (source === "own" && (!baseUrl.trim() || !model.trim()))}>{busy ? t("Saving…") : t("Save")}</button>
+      <button type="submit" className="btn primary sm" disabled={busy || !baseUrl.trim() || !model.trim()}>{busy ? t("Saving…") : t("Save")}</button>
     </div>
   </form>;
 }

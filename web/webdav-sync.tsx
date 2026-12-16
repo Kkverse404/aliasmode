@@ -17,6 +17,30 @@ import {
   type WebDavSyncPublicConfigView,
 } from "./api.ts";
 import { useTranslation } from "./i18n.tsx";
+import { useConfirm } from "./confirm.tsx";
+
+const SYNC_ICONS = {
+  cloud: <path d="M7.5 19a4.5 4.5 0 01-.4-9 6 6 0 0111.4 1.6A3.9 3.9 0 0117.5 19z" />,
+  sync: <><path d="M20 11a8 8 0 10-2.3 5.7" /><path d="M20 4v7h-7" /></>,
+  network: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18" /></>,
+} as const;
+
+function SyncIcon({ name, className }: { name: keyof typeof SYNC_ICONS; className?: string }) {
+  return (
+    <svg className={className ? `icon ${className}` : "icon"} viewBox="0 0 24 24" aria-hidden="true">
+      {SYNC_ICONS[name]}
+    </svg>
+  );
+}
+
+function proxyPoolActionLabel(t: (key: string) => string, action: "push" | "pull" | "conflict" | "unchanged"): string {
+  switch (action) {
+    case "push": return t("Upload update");
+    case "pull": return t("Download update");
+    case "conflict": return t("Conflict");
+    default: return t("Up to date");
+  }
+}
 
 function actionLabel(t: (key: string) => string, action: SyncItemActionView): string {
   switch (action) {
@@ -48,6 +72,7 @@ export function WebDavSyncPanel({
   onConfigChanged?: (config: WebDavSyncPublicConfigView) => void;
 }) {
   const { t } = useTranslation();
+  const confirm = useConfirm();
   const [config, setConfig] = useState<WebDavSyncPublicConfigView | null>(null);
   const [deployGuide, setDeployGuide] = useState("");
   const [url, setUrl] = useState("");
@@ -136,7 +161,12 @@ export function WebDavSyncPanel({
   };
 
   const handleClear = async () => {
-    if (!confirm(t("Disconnect WebDAV sync and remove saved WebDAV credentials from this computer?"))) return;
+    if (!await confirm({
+      title: t("Disconnect"),
+      message: t("Disconnect WebDAV sync and remove saved WebDAV credentials from this computer?"),
+      confirmLabel: t("Disconnect"),
+      danger: true,
+    })) return;
     setBusy("clear");
     setErr(null);
     setNotice(null);
@@ -184,8 +214,18 @@ export function WebDavSyncPanel({
   };
 
   const handleSync = async (mode: WebDavSyncModeView) => {
-    if (mode === "push" && !confirm(t("Upload all local profiles, sessions, and proxy pool changes to WebDAV (overwriting remote differences)?"))) return;
-    if (mode === "pull" && !confirm(t("Pull all remote profiles, sessions, and proxy pool from WebDAV (overwriting local differences on closed profiles)?"))) return;
+    if (mode === "push" && !await confirm({
+      title: t("Upload all (Local → WebDAV)"),
+      message: t("Upload all local profiles, sessions, and proxy pool changes to WebDAV (overwriting remote differences)?"),
+      confirmLabel: t("Upload all (Local → WebDAV)"),
+      danger: true,
+    })) return;
+    if (mode === "pull" && !await confirm({
+      title: t("Download all (WebDAV → Local)"),
+      message: t("Pull all remote profiles, sessions, and proxy pool from WebDAV (overwriting local differences on closed profiles)?"),
+      confirmLabel: t("Download all (WebDAV → Local)"),
+      danger: true,
+    })) return;
     setBusy("sync");
     setErr(null);
     setNotice(null);
@@ -214,7 +254,7 @@ export function WebDavSyncPanel({
   return (
     <>
       <div className="identity-card">
-        <span className="identity-avatar">☁</span>
+        <span className="identity-avatar"><SyncIcon name="cloud" /></span>
         <span className="identity-lines">
           <b>{config?.configured ? t("WebDAV sync connected") : t("Local workspace (WebDAV not configured)")}</b>
           <span>
@@ -227,7 +267,7 @@ export function WebDavSyncPanel({
       </div>
 
       <section className="settings-card">
-        <header><h2>{t("WebDAV sync configuration")}</h2></header>
+        <header><SyncIcon name="cloud" className="sm" /><h2>{t("WebDAV sync configuration")}</h2></header>
         <div className="card-body">
           <p>{t("Sync profiles, portable login sessions (cookies & localStorage), and your Mihomo proxy pool across devices with client-side AES-256-GCM encryption.")}</p>
           <div className="settings-row"><span>{t("Local profiles")}</span><strong>{profileCount}</strong></div>
@@ -297,8 +337,8 @@ export function WebDavSyncPanel({
         </div>
       </section>
 
-      <section className="settings-card">
-        <header><h2>{t("Manual sync")}</h2></header>
+      <section className="settings-card settings-card-wide">
+        <header><SyncIcon name="sync" className="sm" /><h2>{t("Manual sync")}</h2></header>
         <div className="card-body">
           <p>{t("Open browsers automatically capture their latest cookies before upload. Pulling skips currently open profiles so nothing is overwritten mid-session.")}</p>
           <div className="proxy-actions">
@@ -339,7 +379,7 @@ export function WebDavSyncPanel({
                       <option value="remote">{t("Use remote")}</option>
                     </select>
                   ) : (
-                    <span>{preview.proxyPool.action}</span>
+                    <span>{proxyPoolActionLabel(t, preview.proxyPool.action)}</span>
                   )}
                 </strong>
               </div>
@@ -504,7 +544,7 @@ export function LocalNetworkPanel({
 
   return (
     <section className="settings-card">
-      <header><h2>{t("Local Clash & TUN routing")}</h2></header>
+      <header><SyncIcon name="network" className="sm" /><h2>{t("Local Clash & TUN routing")}</h2></header>
       <div className="card-body">
         <p>{t("Profiles support 3 modes: Direct (bypasses system proxy), Local Clash (uses the address below), and Proxy Node (independent Mihomo / chained node bypassing Clash TUN).")}</p>
         <div className="fld-row">

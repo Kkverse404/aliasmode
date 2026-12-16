@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "./i18n.tsx";
+import { useConfirm } from "./confirm.tsx";
 import { folderScope, folderTree, type FolderInfo } from "../folders.ts";
-import { ProxyProviderOffer } from "./proxy-offer.tsx";
 import {
   addProxySubscription,
   assignProxyPoolNodes,
@@ -14,7 +14,7 @@ import {
   revealProxyPoolNode,
   streamCheckProxyPoolNodes,
   type IpNetworkType,
-  type IpRiskLevel,
+  type ProxyPoolCheckResultItemView,
   type ProxyPoolNodeView,
   type ProxySubscriptionView,
   type MihomoKernelStatusView,
@@ -22,19 +22,55 @@ import {
 import { readPref, writePref } from "./shell-prefs.ts";
 import type {
   ProxyCheckView,
-  ProxyHealth,
   ProxyPreview,
   ProxyPreviewInput,
   ProxyProgressEvent,
-  ProxyReplacementMode,
   ProxyReplacementView,
   ProxyScope,
 } from "../proxy-tools-types.ts";
+import {
+  AUTO_CHECK_CHOICES,
+  AUTO_CHECK_DEFAULT,
+  AUTO_CHECK_KEY,
+  NATURAL_COLLATOR,
+  ProxyToolsError,
+  autoCheckDue,
+  autoCheckHours,
+  compareNullableNumber,
+  compareNullableString,
+  formatPoolPickerOption,
+  getRiskLevelLabel,
+  proxyProblemCount,
+  proxyRequest,
+  proxyResultPage,
+  proxyScope,
+  readProxyProgress,
+  sortNodesForPicker,
+  useProxyAutoCheck,
+  type ProxyFilter,
+  type SortDir,
+} from "./proxy-helpers.ts";
 
-export class ProxyToolsError extends Error {}
+export {
+  AUTO_CHECK_CHOICES,
+  AUTO_CHECK_DEFAULT,
+  AUTO_CHECK_KEY,
+  ProxyToolsError,
+  autoCheckDue,
+  autoCheckHours,
+  formatPoolPickerOption,
+  proxyProblemCount,
+  proxyRequest,
+  proxyResultPage,
+  proxyScope,
+  readProxyProgress,
+  sortNodesForPicker,
+  useProxyAutoCheck,
+  type ProxyFilter,
+  type SortDir,
+};
 
-const PAGE_SIZE = 50;
-const CHECK_STATUSES = ["working", "failed", "unstable", "unavailable", "missing", "invalid", "unsupported", "unchecked"] as const;
+const STREAM_FLUSH_MS = 120;
 function getCheckLabel(t: (key: string) => string, status: ProxyCheckView["status"]): string {
   const labels: Record<ProxyCheckView["status"], string> = {
     working: t("Alive"), failed: t("Dead"), unstable: t("Unstable"), unavailable: t("Unknown"),
@@ -63,17 +99,9 @@ function getReasonLabel(t: (key: string) => string, reason: string): string {
   return reasons[reason] || t("Check could not complete");
 }
 
-export type SortDir = "asc" | "desc";
 export type PoolSortKey = "default" | "latency" | "risk" | "status" | "country" | "protocol" | "name";
 export type PoolRiskFilter = "all" | "working" | "low" | "medium_or_low" | "high" | "unchecked";
 export type CheckSortKey = "default" | "latency" | "risk" | "status" | "ip";
-
-function getRiskLevelLabel(t: (key: string) => string, level: IpRiskLevel | ""): string {
-  if (level === "low") return t("Low risk");
-  if (level === "medium") return t("Medium risk");
-  if (level === "high") return t("High risk");
-  return "";
-}
 
 function getIpTypeLabel(t: (key: string) => string, type: IpNetworkType | "" | undefined): string {
   if (type === "residential") return t("Residential");
@@ -102,25 +130,6 @@ function statusRank(status: string): number {
   return 5;
 }
 
-function compareNullableNumber(a: number | null | undefined, b: number | null | undefined, dir: SortDir): number {
-  const aValid = typeof a === "number" && Number.isFinite(a);
-  const bValid = typeof b === "number" && Number.isFinite(b);
-  if (!aValid && !bValid) return 0;
-  if (!aValid) return 1;
-  if (!bValid) return -1;
-  return dir === "asc" ? a! - b! : b! - a!;
-}
-
-function compareNullableString(a: string | undefined, b: string | undefined, dir: SortDir): number {
-  const aVal = (a ?? "").trim();
-  const bVal = (b ?? "").trim();
-  if (!aVal && !bVal) return 0;
-  if (!aVal) return 1;
-  if (!bVal) return -1;
-  const cmp = aVal.localeCompare(bVal, undefined, { numeric: true, sensitivity: "base" });
-  return dir === "asc" ? cmp : -cmp;
-}
-
 export function sortPoolNodes(nodes: ProxyPoolNodeView[], sortKey: PoolSortKey, sortDir: SortDir): ProxyPoolNodeView[] {
   if (sortKey === "default") return nodes;
   return [...nodes].sort((a, b) => {
@@ -145,7 +154,7 @@ export function sortPoolNodes(nodes: ProxyPoolNodeView[], sortKey: PoolSortKey, 
     } else if (sortKey === "name") {
       diff = compareNullableString(a.name, b.name, sortDir);
     }
-    return diff || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+    return diff || NATURAL_COLLATOR.compare(a.name, b.name);
   });
 }
 
@@ -166,39 +175,8 @@ export function sortCheckRows(rows: ProxyCheckView[], sortKey: CheckSortKey, sor
       diff = compareNullableString(a.country || a.ip, b.country || b.ip, sortDir)
         || compareNullableNumber(a.riskScore, b.riskScore, "asc");
     }
-    return diff || (a.proxy ?? "").localeCompare(b.proxy ?? "");
+    return diff || NATURAL_COLLATOR.compare(a.proxy ?? "", b.proxy ?? "");
   });
-}
-
-export function sortNodesForPicker(nodes: ProxyPoolNodeView[]): ProxyPoolNodeView[] {
-  const tier = (status: ProxyPoolNodeView["lastStatus"]): number => {
-    if (status === "working") return 0;
-    if (status === "unstable") return 1;
-    if (status === "") return 2;
-    if (status === "unavailable") return 3;
-    return 4;
-  };
-  return [...nodes].sort((a, b) => (
-    tier(a.lastStatus) - tier(b.lastStatus)
-    || compareNullableNumber(a.lastRiskScore, b.lastRiskScore, "asc")
-    || compareNullableNumber(a.lastLatencyMs, b.lastLatencyMs, "asc")
-    || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
-  ));
-}
-
-export function formatPoolPickerOption(node: ProxyPoolNodeView, t: (key: string) => string): string {
-  const prefix = `[${node.type.toUpperCase()}] ${node.name}`;
-  if (node.lastStatus === "failed") {
-    return `${prefix} · ${t("Dead")}`;
-  }
-  const parts: string[] = [];
-  if (node.lastCountry) parts.push(node.lastCountry);
-  if (node.lastLatencyMs != null) parts.push(`${node.lastLatencyMs}ms`);
-  if (node.lastRiskScore != null && node.lastRiskLevel) {
-    parts.push(`${getRiskLevelLabel(t, node.lastRiskLevel)} ${node.lastRiskScore}`);
-  }
-  if (!parts.length) return `${prefix} (${node.host}:${node.port})`;
-  return `${prefix} · ${parts.join(" · ")}`;
 }
 
 function formatBytes(bytes?: number): string {
@@ -213,10 +191,6 @@ function formatBytes(bytes?: number): string {
   return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[idx]}`;
 }
 
-export function proxyScope(all: boolean, groups: string[], ids?: string[]): ProxyScope {
-  return { ...(all ? { all: true } : { groups: [...new Set(groups)] }), ...(ids ? { ids: [...new Set(ids)] } : {}) };
-}
-
 /** Rows of the folder chooser: tree order with a level, as the sidebar shows them.
  *  A search lists full paths instead, so the same "LinkedIn" under two clients stays distinct. */
 export function proxyFolderRows(folderNames: string[], folders: readonly FolderInfo[], query: string, ungrouped: string): Array<{ name: string; label: string; depth: number }> {
@@ -227,12 +201,6 @@ export function proxyFolderRows(folderNames: string[], folders: readonly FolderI
     .sort((a, b) => a.order - b.order)
     .filter((row) => !needle || (row.name || row.label).toLowerCase().includes(needle))
     .map((row) => needle ? { name: row.name, label: row.name || row.label, depth: 0 } : { name: row.name, label: row.label, depth: row.depth });
-}
-
-export function proxyResultPage<T>(rows: T[], requestedPage: number) {
-  const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
-  const page = Math.min(Math.max(0, requestedPage), pages - 1);
-  return { items: rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE), page, pages, total: rows.length };
 }
 
 export function mergeProxyCheckResult(rows: ProxyCheckView[], next: ProxyCheckView): ProxyCheckView[] {
@@ -249,12 +217,6 @@ export function mergeProxyCheckResult(rows: ProxyCheckView[], next: ProxyCheckVi
 export function retryProxyProfileIds(rows: ProxyReplacementView[]): string[] {
   return [...new Set(rows.filter((row) => row.status === "failed" || row.status === "skipped")
     .flatMap((row) => row.profileId ? [row.profileId] : []))];
-}
-
-export function proxyRequest(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
-  return fetch(`/ui/api/proxies/${path}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
-  });
 }
 
 async function previewResponse(response: Response, t: (key: string) => string): Promise<ProxyPreview> {
@@ -275,68 +237,8 @@ export async function requestProxyPreview(input: ProxyPreviewInput, t: (key: str
   return previewResponse(await proxyRequest("preview", input, signal), t);
 }
 
-export async function readProxyProgress(
-  response: Response, onEvent: (event: ProxyProgressEvent) => void, t: (key: string) => string, signal?: AbortSignal,
-): Promise<void> {
-  if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("application/x-ndjson")) {
-    throw new ProxyToolsError(t("The proxy operation could not start. Check your connection and server version."));
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let pending = "";
-  let done = false;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal?.addEventListener("abort", abort, { once: true });
-  const accept = (line: string) => {
-    if (!line.trim()) return;
-    let event: ProxyProgressEvent;
-    try { event = JSON.parse(line); } catch { throw new ProxyToolsError(t("The proxy operation returned incomplete data.")); }
-    if (!event || typeof event !== "object" || done) throw new ProxyToolsError(t("The proxy operation returned invalid data."));
-    switch (event.type) {
-      case "progress":
-        if (!["loading", "checking", "applying"].includes(event.phase) || !Number.isFinite(event.completed) || !Number.isFinite(event.total)) throw new ProxyToolsError(t("Invalid proxy progress."));
-        break;
-      case "summary":
-        if (![event.selectedProfiles, event.uniqueProxies, event.duplicatesSkipped].every(Number.isFinite)) throw new ProxyToolsError(t("Invalid proxy summary."));
-        break;
-      case "check":
-        if (!event.row || !(CHECK_STATUSES as readonly string[]).includes(event.row.status) || !Array.isArray(event.row.profiles)) throw new ProxyToolsError(t("Invalid proxy check result."));
-        break;
-      case "replacement":
-        if (!event.row || !Number.isInteger(event.row.index) || !["ready", "updated", "unchanged", "missing", "skipped", "failed"].includes(event.row.status)) throw new ProxyToolsError(t("Invalid proxy replacement result."));
-        break;
-      case "done": done = true; break;
-      case "error": throw new ProxyToolsError(t("The proxy operation failed. Completed results remain available."));
-      default: throw new ProxyToolsError(t("The proxy operation returned invalid data."));
-    }
-    onEvent(event);
-  };
-  try {
-    while (true) {
-      if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
-      const chunk = await reader.read();
-      if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
-      if (chunk.done) break;
-      pending += decoder.decode(chunk.value, { stream: true });
-      let end: number;
-      while ((end = pending.indexOf("\n")) !== -1) {
-        accept(pending.slice(0, end));
-        pending = pending.slice(end + 1);
-      }
-    }
-    pending += decoder.decode();
-    if (pending.trim()) accept(pending);
-    if (!done) throw new ProxyToolsError(t("The proxy operation was interrupted. Some rows were not completed."));
-  } finally {
-    signal?.removeEventListener("abort", abort);
-    if (!done) await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
-
 /** The proxy list filters. "problem": the last check found a fault. "auth": the proxy refused the login, as an expired proxy does.
  *  "saved": a saved proxy that no profile uses. */
-export type ProxyFilter = "all" | "working" | "problem" | "auth" | "unchecked" | "missing" | "saved";
 export const PROXY_FILTERS: readonly ProxyFilter[] = ["all", "working", "problem", "auth", "unchecked", "missing", "saved"];
 
 /** One row is one proxy and the profiles that use it. Every profile is in exactly one row, so its lowest profile ID names the row.
@@ -372,7 +274,7 @@ export function filterProxyRows(rows: ProxyCheckView[], filter: ProxyFilter, que
         .some((text) => !!text && text.toLowerCase().includes(needle))))
     .sort((a, b) => a.proxy === b.proxy ? (proxyRowId(a) < proxyRowId(b) ? -1 : 1)
       : a.proxy === null ? 1 : b.proxy === null ? -1
-      : proxyAddress(a.proxy).address.localeCompare(proxyAddress(b.proxy).address, undefined, { numeric: true }) || (a.proxy < b.proxy ? -1 : 1));
+      : NATURAL_COLLATOR.compare(proxyAddress(a.proxy).address, proxyAddress(b.proxy).address) || (a.proxy < b.proxy ? -1 : 1));
 }
 
 /** The profiles behind the chosen rows: what a check or a replacement of those rows covers. */
@@ -415,64 +317,6 @@ export function proxyReplaceInput(method: ProxyReplaceMethod, profileIds: string
   return { scope, mode: method, input };
 }
 
-/** Proxies with a problem among these profiles. A proxy that failed its last check counts once, however many
- *  profiles share it; a proxy the app could not read counts for each profile, as it does in the proxy list. */
-export function proxyProblemCount(profiles: ReadonlyArray<{ id: string; proxyError?: string }>, health: ProxyHealth["profiles"]): number {
-  const failed = new Set<string>();
-  let unreadable = 0;
-  for (const profile of profiles) {
-    if (profile.proxyError) unreadable += 1;
-    else if (health[profile.id]) failed.add(health[profile.id]!.proxy);
-  }
-  return failed.size + unreadable;
-}
-
-/** How often the app checks the proxies by itself, in hours. 0 is off. */
-export const AUTO_CHECK_KEY = "aliasmode.proxies.autoCheckHours";
-export const AUTO_CHECK_CHOICES: readonly number[] = [0, 1, 6, 24];
-export const AUTO_CHECK_DEFAULT = 6;
-const AUTO_CHECK_START_MS = 8000;
-const AUTO_CHECK_TURN_MS = 10 * 60_000;
-
-export function autoCheckHours(raw: string | null): number {
-  const hours = raw === null || raw === "" ? AUTO_CHECK_DEFAULT : Number(raw);
-  return AUTO_CHECK_CHOICES.includes(hours) ? hours : AUTO_CHECK_DEFAULT;
-}
-
-/** A background check is due when it is on and the chosen time has passed since the last one. */
-export function autoCheckDue(hours: number, lastRun: number, now: number): boolean {
-  return hours > 0 && now - lastRun >= hours * 3_600_000;
-}
-
-/**
- * Checks the proxies in the background: soon after the start, then each time the
- * chosen number of hours has passed. The server leaves a proxy alone when its
- * last result is newer than that, so a restart does not check everything again.
- */
-export function useProxyAutoCheck(ready: boolean, account: string, onDone: () => void): void {
-  const done = useRef(onDone);
-  done.current = onDone;
-  useEffect(() => {
-    if (!ready) return;
-    const controller = new AbortController();
-    let last = 0, running = false;
-    const turn = async () => {
-      const hours = autoCheckHours(readPref(AUTO_CHECK_KEY));
-      if (running || !autoCheckDue(hours, last, Date.now())) return;
-      running = true;
-      try {
-        await readProxyProgress(await proxyRequest("check", { scope: proxyScope(true, []), pool: true, olderThanMs: hours * 3_600_000 }, controller.signal), () => {}, (key) => key, controller.signal);
-        last = Date.now();
-        done.current();
-      } catch { /* the next turn tries again */ }
-      finally { running = false; }
-    };
-    const first = window.setTimeout(() => void turn(), AUTO_CHECK_START_MS);
-    const timer = window.setInterval(() => void turn(), AUTO_CHECK_TURN_MS);
-    return () => { controller.abort(); window.clearTimeout(first); window.clearInterval(timer); };
-  }, [ready, account]);
-}
-
 const ICONS = {
   search: <><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></>,
   check: <><path d="M20 12a8 8 0 11-2.34-5.66" /><path d="M20 4v5h-5" /></>,
@@ -512,17 +356,11 @@ function ProxyProfiles({ profiles }: { profiles: ProxyCheckView["profiles"] }) {
   </details>;
 }
 
-export function ProxiesPage({ groups, folders = [], onChanged, active, profilesWithoutProxy = 0, store, replacementOffer, onChecked, refreshKey = 0, request }: {
+export function ProxiesPage({ groups, folders = [], onChanged, active, onChecked, refreshKey = 0, request }: {
   groups: string[];
   folders?: FolderInfo[];
   onChanged: () => Promise<void>;
   active: boolean;
-  /** Profiles with no proxy, or 0 when the count is unknown (Cloud mode). */
-  profilesWithoutProxy?: number;
-  /** The Cloud page with the in-app shop. It gets the proxy list and shows it in its own tab. */
-  store?: (tools: ReactNode) => ReactNode;
-  /** Cloud mode, in Replace proxies: buys this number of proxies in the app and hands their lines to the list. */
-  replacementOffer?: (quantity: number, onProxies: (lines: string[]) => void, onLeave: () => void) => ReactNode;
   /** A check, a replacement or a change of the saved proxies is done: marks elsewhere in the app are out of date. */
   onChecked?: () => void;
   /** Changes when a background check is done, so an open list shows the new results. */
@@ -531,6 +369,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
   request?: { filter: ProxyFilter; key: number };
 }) {
   const { t } = useTranslation();
+  const confirm = useConfirm();
   const [all, setAll] = useState(true);
   const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
   const [task, setTask] = useState<"proxies" | "pool">("proxies");
@@ -708,7 +547,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
     } catch (failure) {
       if (quiet) return false;
       if (controller.current === current && !current.signal.aborted) setListFailed(true);
-      failed(current, "Proxy list", failure);
+      failed(current, t("Proxy list"), failure);
       return false;
     }
     finally { finish(current); }
@@ -722,21 +561,57 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
     setChecking(new Set(rows.filter((row) => row.proxy && row.status !== "invalid")
       .flatMap((row) => row.pool ? [row.key] : row.profiles.map((profile) => profile.id)).filter((mark) => !marks || marks.has(mark))));
     let problems = 0;
+    let pendingProgress: Extract<ProxyProgressEvent, { type: "progress" }> | null = null;
+    const pendingRows: ProxyCheckView[] = [];
+    let flushTimer: number | null = null;
+    const flush = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (controller.current !== current) return;
+      if (pendingProgress) {
+        const nextProgress = pendingProgress;
+        pendingProgress = null;
+        setProgress(nextProgress);
+      }
+      if (pendingRows.length) {
+        const batch = pendingRows.splice(0, pendingRows.length);
+        setRows((previous) => batch.reduce(mergeProxyCheckResult, previous));
+        setChecking((pending) => {
+          const left = new Set(pending);
+          for (const row of batch) {
+            left.delete(row.key);
+            for (const profile of row.profiles) left.delete(profile.id);
+          }
+          return left;
+        });
+      }
+    };
+    const scheduleFlush = () => {
+      if (flushTimer === null) flushTimer = window.setTimeout(flush, STREAM_FLUSH_MS);
+    };
     try {
       await readProxyProgress(await proxyRequest("check", only ? { scope: proxyScope(true, [], only.ids), pool: only.pool } : { scope: proxyScope(true, []), pool: true }, current.signal), (event) => {
         if (controller.current !== current) return;
-        if (event.type === "progress") setProgress(event);
-        if (event.type === "check") {
+        if (event.type === "progress") {
+          pendingProgress = event;
+          scheduleFlush();
+        } else if (event.type === "check") {
           if (proxyRowGroup(event.row) === "problem") problems += 1;
-          setRows((previous) => mergeProxyCheckResult(previous, event.row));
-          setChecking((pending) => { const left = new Set(pending); left.delete(event.row.key); for (const profile of event.row.profiles) left.delete(profile.id); return left; });
+          pendingRows.push(event.row);
+          scheduleFlush();
+        } else if (event.type === "done") {
+          flush();
         }
       }, t, current.signal);
+      flush();
       if (controller.current === current) setNotice(problems
         ? { text: problems === 1 ? t("Check finished. 1 proxy has a problem.") : t("Check finished. {count} proxies have a problem.", { count: problems.toLocaleString() }), problems: true }
         : { text: t("Check finished. Every checked proxy works.") });
-    } catch (failure) { failed(current, "Proxy check", failure); }
+    } catch (failure) { flush(); failed(current, t("Proxy check"), failure); }
     finally {
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
       if (controller.current === current) setChecking(new Set());
       finish(current);
       onChecked?.();
@@ -770,7 +645,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
       onChecked?.();
       if (await runList() && body.keys.length) { setQuery(""); setFolder(null); setFilter("saved"); setPage(0); await runChecks({ ids: [], pool: body.keys }); }
       setNotice({ text });
-    } catch (failure) { failed(current, "Save", failure); }
+    } catch (failure) { failed(current, t("Save"), failure); }
     finally { finish(current); }
   };
 
@@ -785,7 +660,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
       setRows((previous) => previous.filter((row) => !gone.has(row.key)));
       setSelected((ids) => new Set([...ids].filter((id) => !gone.has(id))));
       onChecked?.();
-    } catch (failure) { failed(current, "Delete", failure); }
+    } catch (failure) { failed(current, t("Delete"), failure); }
     finally { finish(current); }
   };
 
@@ -829,7 +704,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
         : await requestProxyPreview(proxyReplaceInput(method, target.ids, input, perProxy, fromSaved), t, current.signal);
       if (controller.current !== current || current.signal.aborted) return;
       setPreview(next); setApplied(false); setReplacementPage(0); setReplacementFailures(false);
-    } catch (failure) { failed(current, "Preview", failure); }
+    } catch (failure) { failed(current, t("Preview"), failure); }
     finally { finish(current); }
   };
 
@@ -837,17 +712,49 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
     if (!preview || !ready) return;
     const current = start("apply");
     if (!current) return;
+    let pendingProgress: Extract<ProxyProgressEvent, { type: "progress" }> | null = null;
+    const pendingReplacements = new Map<number, ProxyReplacementView>();
+    let flushTimer: number | null = null;
+    const flush = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (controller.current !== current) return;
+      if (pendingProgress) {
+        const nextProgress = pendingProgress;
+        pendingProgress = null;
+        setProgress(nextProgress);
+      }
+      if (pendingReplacements.size) {
+        const batch = new Map(pendingReplacements);
+        pendingReplacements.clear();
+        setPreview((previous) => previous && ({
+          ...previous, rows: previous.rows.map((row) => batch.get(row.index) ?? row),
+        }));
+      }
+    };
+    const scheduleFlush = () => {
+      if (flushTimer === null) flushTimer = window.setTimeout(flush, STREAM_FLUSH_MS);
+    };
     try {
       await readProxyProgress(await proxyRequest("apply", { previewId: preview.previewId }, current.signal), (event) => {
         if (controller.current !== current) return;
-        if (event.type === "progress") setProgress(event);
-        if (event.type === "replacement") setPreview((previous) => previous && ({
-          ...previous, rows: previous.rows.map((row) => row.index === event.row.index ? event.row : row),
-        }));
+        if (event.type === "progress") {
+          pendingProgress = event;
+          scheduleFlush();
+        } else if (event.type === "replacement") {
+          pendingReplacements.set(event.row.index, event.row);
+          scheduleFlush();
+        } else if (event.type === "done") {
+          flush();
+        }
       }, t, current.signal);
+      flush();
       if (controller.current === current) setNotice({ text: t("Replacement run finished. Review the results for skipped or failed profiles.") });
-    } catch (failure) { failed(current, "Replacement", failure); }
+    } catch (failure) { flush(); failed(current, t("Replacement"), failure); }
     finally {
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
       if (controller.current === current) {
         setApplied(true);
         onChecked?.();
@@ -921,11 +828,17 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
 
   const handleDeleteSub = async (id: string) => {
     const sub = subscriptions.find((s) => s.id === id);
-    if (!confirm(t('Delete subscription "{name}" ({count} nodes, {affected} affected profiles)?', {
-      name: sub?.name ?? id,
-      count: sub?.nodeCount ?? 0,
-      affected: sub?.affectedProfiles ?? 0,
-    }))) return;
+    const ok = await confirm({
+      title: t("Delete subscription"),
+      message: t('Delete subscription "{name}" ({count} nodes, {affected} affected profiles)?', {
+        name: sub?.name ?? id,
+        count: sub?.nodeCount ?? 0,
+        affected: sub?.affectedProfiles ?? 0,
+      }),
+      confirmLabel: t("Delete"),
+      danger: true,
+    });
+    if (!ok) return;
     setPoolBusy("delete"); setError(null); setNotice(null);
     try {
       await deleteProxySubscription(id);
@@ -965,6 +878,48 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
     let aliveCount = 0;
     let finishedCount = 0;
     let wasCancelled = false;
+    const pendingItems = new Map<string, ProxyPoolCheckResultItemView>();
+    let pendingProgress: { completed: number; total: number } | null = null;
+    let flushTimer: number | null = null;
+    const flushPoolUpdates = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (poolController.current !== current) return;
+      if (pendingProgress) {
+        const nextProgress = pendingProgress;
+        pendingProgress = null;
+        setPoolCheckProgress(nextProgress);
+      }
+      if (pendingItems.size) {
+        const batch = new Map(pendingItems);
+        pendingItems.clear();
+        setPoolNodes((prev) => prev.map((node) => {
+          const item = batch.get(node.id);
+          return item
+            ? {
+                ...node,
+                lastStatus: item.status,
+                lastReason: item.reason,
+                lastIp: item.ip,
+                lastCountry: item.country,
+                lastCity: item.city,
+                lastIsp: item.isp,
+                lastIpType: item.ipType,
+                lastRiskScore: item.riskScore,
+                lastRiskLevel: item.riskLevel,
+                lastRiskFlags: item.riskFlags,
+                lastLatencyMs: item.latencyMs,
+                lastCheckedAt: item.checkedAt,
+              }
+            : node;
+        }));
+      }
+    };
+    const schedulePoolFlush = () => {
+      if (flushTimer === null) flushTimer = window.setTimeout(flushPoolUpdates, STREAM_FLUSH_MS);
+    };
     try {
       await streamCheckProxyPoolNodes(
         {
@@ -975,36 +930,22 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
         (event) => {
           if (poolController.current !== current) return;
           if (event.type === "progress") {
-            setPoolCheckProgress({ completed: event.completed, total: event.total });
+            pendingProgress = { completed: event.completed, total: event.total };
+            schedulePoolFlush();
           } else if (event.type === "result") {
             const item = event.item;
             finishedCount++;
             if (item.status === "working") aliveCount++;
-            setPoolNodes((prev) => prev.map((node) => (
-              node.id === item.id
-                ? {
-                    ...node,
-                    lastStatus: item.status,
-                    lastReason: item.reason,
-                    lastIp: item.ip,
-                    lastCountry: item.country,
-                    lastCity: item.city,
-                    lastIsp: item.isp,
-                    lastIpType: item.ipType,
-                    lastRiskScore: item.riskScore,
-                    lastRiskLevel: item.riskLevel,
-                    lastRiskFlags: item.riskFlags,
-                    lastLatencyMs: item.latencyMs,
-                    lastCheckedAt: item.checkedAt,
-                  }
-                : node
-            )));
+            pendingItems.set(item.id, item);
+            schedulePoolFlush();
           } else if (event.type === "done") {
             wasCancelled = event.cancelled;
+            flushPoolUpdates();
           }
         },
         current.signal,
       );
+      flushPoolUpdates();
       if (poolController.current === current) {
         setNotice({
           text: wasCancelled
@@ -1013,6 +954,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
         });
       }
     } catch (e) {
+      flushPoolUpdates();
       if (poolController.current === current) {
         if (current.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) {
           setNotice({ text: t("Cancelled node check. {completed} completed results were saved.", { completed: finishedCount }) });
@@ -1021,6 +963,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
         }
       }
     } finally {
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
       if (poolController.current === current) {
         poolController.current = null;
         setPoolCheckProgress(null);
@@ -1045,7 +988,13 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
 
   const handleDeleteFailedPoolNodes = async () => {
     if (!failedPoolNodeIds.length) return;
-    if (!confirm(t("Delete {count} failed proxy nodes from the current filter?", { count: failedPoolNodeIds.length }))) return;
+    const ok = await confirm({
+      title: t("Delete failed nodes"),
+      message: t("Delete {count} failed proxy nodes from the current filter?", { count: failedPoolNodeIds.length }),
+      confirmLabel: t("Delete"),
+      danger: true,
+    });
+    if (!ok) return;
     await handleDeletePoolNodes(failedPoolNodeIds);
   };
 
@@ -1108,15 +1057,15 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
     }
   };
 
-  const allVisibleSelected = pagedPoolNodes.items.length > 0 && pagedPoolNodes.items.every((n) => selectedNodeIds.includes(n.id));
-  const allFilteredSelected = filteredPoolNodes.length > 0 && filteredPoolNodes.every((n) => selectedNodeIds.includes(n.id));
+  const selectedNodeSet = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
+  const allVisibleSelected = pagedPoolNodes.items.length > 0 && pagedPoolNodes.items.every((n) => selectedNodeSet.has(n.id));
+  const allFilteredSelected = filteredPoolNodes.length > 0 && filteredPoolNodes.every((n) => selectedNodeSet.has(n.id));
   const failedPoolNodeIds = useMemo(
     () => filteredPoolNodes.filter((n) => n.lastStatus === "failed").map((n) => n.id),
     [filteredPoolNodes],
   );
   const sortedPreProxyNodes = useMemo(() => sortNodesForPicker(poolNodes), [poolNodes]);
 
-  const hasFailedChecks = !busy && rows.some((row) => row.status === "failed" || row.status === "unstable");
   const filterLabels: Record<ProxyFilter, string> = {
     all: t("All"), working: t("Alive"), problem: t("Problems"), auth: t("Authentication failed"), unchecked: t("Not checked"), missing: t("No proxy"), saved: t("Not in use"),
   };
@@ -1291,10 +1240,6 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
                 onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void loadFile(file); }} /></label>
             </div>
           </>}
-          {/* The missing proxies can be bought here: in the app with Cloud, on the provider's page without it. */}
-          {listMethod && (fromSaved ? spare < needed : pasted < needed) && (replacementOffer
-            ? replacementOffer(needed - (fromSaved ? spare : pasted), (lines) => { setSource("paste"); setInput((text) => [text.trim(), ...lines].filter(Boolean).join("\n")); }, closeReplace)
-            : !store && <ProxyProviderOffer placement="proxies-check-failed" replacement quantity={needed - (fromSaved ? spare : pasted)} />)}
         </> : <>
           <div className="tools-stats">
             <div><strong>{ready.toLocaleString()}</strong><span>{t("Ready to apply")}</span></div>
@@ -1593,7 +1538,7 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
               </thead>
               <tbody>
                 {pagedPoolNodes.items.map((node) => {
-                  const checked = selectedNodeIds.includes(node.id);
+                  const checked = selectedNodeSet.has(node.id);
                   const loc = [node.lastCountry, node.lastCity].filter(Boolean).join(" · ");
                   const riskLabel = node.lastRiskLevel ? getRiskLevelLabel(t, node.lastRiskLevel) : "";
                   const ipTypeLabel = getIpTypeLabel(t, node.lastIpType);
@@ -1657,20 +1602,14 @@ export function ProxiesPage({ groups, folders = [], onChanged, active, profilesW
       <p className="tools-footnote">{t("Supports HTTP, SOCKS5, and Mihomo protocols (VLESS, VMess, Trojan, SS, Hysteria 2, TUIC, WireGuard, AnyTLS) as well as chained proxies.")}</p>
   </>;
 
-  const localTabs = !store && <div className="tools-tabs" aria-label={t("Proxy tools")}>
-    <button className={task === "proxies" ? "selected" : ""} aria-pressed={task === "proxies"} onClick={() => setTask("proxies")}>{t("Check proxies")} <small>{t("Find connection problems")}</small></button>
-    <button className={task === "pool" ? "selected" : ""} aria-pressed={task === "pool"} onClick={() => setTask("pool")}>{t("Node pool & subscriptions")} <small>{t("Manage Mihomo nodes & chains")}</small></button>
+  const localTabs = <div className="tools-tabs" role="tablist" aria-label={t("Proxy tools")}>
+    <button type="button" role="tab" className={task === "proxies" ? "selected" : ""} aria-selected={task === "proxies"} aria-pressed={task === "proxies"} onClick={() => setTask("proxies")}>{t("Check proxies")} <small>{t("Find connection problems")}</small></button>
+    <button type="button" role="tab" className={task === "pool" ? "selected" : ""} aria-selected={task === "pool"} aria-pressed={task === "pool"} onClick={() => setTask("pool")}>{t("Node pool & subscriptions")} <small>{t("Manage Mihomo nodes & chains")}</small></button>
   </div>;
 
   return <div className="workspace proxy-page" hidden={!active}>
-    {store ? store(tools) : <>
-      {/* Local mode: one NobleProxy card, worded for what the page shows right now. */}
-      {profilesWithoutProxy > 0
-        ? <ProxyProviderOffer placement="proxies-no-proxy" missing={profilesWithoutProxy} />
-        : <ProxyProviderOffer placement={hasFailedChecks ? "proxies-check-failed" : "proxies-check"} replacement={hasFailedChecks} />}
-      {localTabs}
-      {task === "pool" ? poolView : tools}
-    </>}
+    {localTabs}
+    {task === "pool" ? poolView : tools}
     {dialog}
     {addDialog}
   </div>;
