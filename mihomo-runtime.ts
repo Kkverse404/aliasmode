@@ -23,10 +23,11 @@
 
 import net from "node:net";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
+import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import {
   chmodSync,
   closeSync,
@@ -44,7 +45,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { renameWhenUnlocked, sha256File, windowsSystemTool } from "./browser-install.ts";
+import { renameWhenUnlocked, windowsSystemTool } from "./browser-install.ts";
 import { buildMihomoConfig, flattenProxyChain } from "./mihomo-config.ts";
 import {
   decodeBase64Flexible,
@@ -206,29 +207,86 @@ export function resolveMihomoBinary(
 }
 
 const installingByRoot = new Map<string, Promise<string>>();
-const verifiedManagedHashes = new Map<string, { sha256: string; size: number; mtimeMs: number }>();
+interface VerifiedBinaryStamp {
+  sha256: string;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
+  dev: number;
+}
+const verifiedManagedHashes = new Map<string, VerifiedBinaryStamp>();
 const externalBinaryChecks = new Map<string, { mtimeMs: number; size: number; version: string }>();
 
+function matchesBinaryStamp(cached: VerifiedBinaryStamp | undefined, st: NonNullable<ReturnType<typeof statSync>>, expectedSha256: string): boolean {
+  return Boolean(
+    cached
+    && cached.sha256 === expectedSha256
+    && cached.size === st.size
+    && cached.mtimeMs === st.mtimeMs
+    && cached.ctimeMs === st.ctimeMs
+    && cached.ino === st.ino
+    && cached.dev === st.dev,
+  );
+}
+
+async function fastSha256File(filePath: string): Promise<string> {
+  const bytes = await Bun.file(filePath).bytes();
+  return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+function fastSha256FileSync(filePath: string): string {
+  return new Bun.CryptoHasher("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
 /**
- * Always hash the managed Mihomo executable and compare against the pinned SHA-256.
- * Never skips hashing based on (mtimeMs, size) alone (P1-2 fix).
+ * Verify the managed Mihomo executable against its pinned SHA-256.
+ * Uses native `Bun.CryptoHasher` and caches verified results by full file identity
+ * `(dev, ino, size, mtimeMs, ctimeMs)` so repeated spawns never re-hash 61MB unless
+ * the file changes on disk.
  */
 export async function verifyManagedMihomoBinary(
   executablePath: string,
   spec: MihomoBuildSpec,
-  hashFile: (path: string) => Promise<string> = sha256File,
+  hashFile?: (path: string) => Promise<string>,
 ): Promise<boolean> {
   const st = statSync(executablePath, { throwIfNoEntry: false });
   if (!st || !st.isFile() || st.size !== spec.executableSize) {
     verifiedManagedHashes.delete(executablePath);
     return false;
   }
-  const actual = await hashFile(executablePath);
+  if (!hashFile) {
+    const cached = verifiedManagedHashes.get(executablePath);
+    if (matchesBinaryStamp(cached, st, spec.executableSha256)) {
+      return true;
+    }
+  }
+  const actual = await (hashFile ?? fastSha256File)(executablePath);
   if (actual !== spec.executableSha256) {
     verifiedManagedHashes.delete(executablePath);
     return false;
   }
-  verifiedManagedHashes.set(executablePath, { sha256: actual, size: st.size, mtimeMs: st.mtimeMs });
+  const after = statSync(executablePath, { throwIfNoEntry: false });
+  if (
+    after
+    && after.isFile()
+    && after.size === st.size
+    && after.mtimeMs === st.mtimeMs
+    && after.ctimeMs === st.ctimeMs
+    && after.ino === st.ino
+    && after.dev === st.dev
+  ) {
+    verifiedManagedHashes.set(executablePath, {
+      sha256: actual,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      ino: st.ino,
+      dev: st.dev,
+    });
+  } else {
+    verifiedManagedHashes.delete(executablePath);
+  }
   return true;
 }
 
@@ -290,7 +348,7 @@ export async function verifyExternalMihomoBinary(
 }
 
 function sha256FileSync(filePath: string): string {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+  return fastSha256FileSync(filePath);
 }
 
 export function mihomoKernelStatus(
@@ -310,17 +368,24 @@ export function mihomoKernelStatus(
   let verified = false;
   let version = spec?.version ?? MIHOMO_VERSION;
   if (found?.source === "managed" && spec) {
-    // Fast size gate + synchronous SHA-256 verification on cold start, cached by (size, mtimeMs) (P1-4 fix).
+    // Fast size gate + SHA-256 verification cached by full file identity (dev, ino, size, mtimeMs, ctimeMs).
     const st = statSync(found.path, { throwIfNoEntry: false });
     if (st && st.isFile() && st.size === spec.executableSize) {
       const cached = verifiedManagedHashes.get(found.path);
-      if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && cached.sha256 === spec.executableSha256) {
+      if (matchesBinaryStamp(cached, st, spec.executableSha256)) {
         verified = true;
       } else {
         try {
           const actual = sha256FileSync(found.path);
           if (actual === spec.executableSha256) {
-            verifiedManagedHashes.set(found.path, { sha256: actual, size: st.size, mtimeMs: st.mtimeMs });
+            verifiedManagedHashes.set(found.path, {
+              sha256: actual,
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+              ctimeMs: st.ctimeMs,
+              ino: st.ino,
+              dev: st.dev,
+            });
             verified = true;
           } else {
             verifiedManagedHashes.delete(found.path);
@@ -539,7 +604,8 @@ export async function ensureMihomoBinary(
   arch: string = process.arch,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
-  const hashFile = deps.hashFile ?? sha256File;
+  const customHashFile = deps.hashFile;
+  const hashFile = customHashFile ?? fastSha256File;
   const spec = mihomoBuildSpec(platform, arch);
   const existing = resolveMihomoBinary(
     runtimeRoot,
@@ -549,7 +615,7 @@ export async function ensureMihomoBinary(
   );
   if (existing) {
     if (existing.source === "managed" && spec) {
-      const valid = await verifyManagedMihomoBinary(existing.path, spec, hashFile);
+      const valid = await verifyManagedMihomoBinary(existing.path, spec, customHashFile);
       if (valid) return existing.path;
       // Do NOT unlink corrupted binary outside the install lock — handle recovery atomically inside acquireInstallLock (P1-4 fix).
     } else if (!deps.forceManaged) {
@@ -579,7 +645,7 @@ export async function ensureMihomoBinary(
 
     try {
       if (existsSync(executablePath)) {
-        if (await verifyManagedMihomoBinary(executablePath, spec, hashFile)) {
+        if (await verifyManagedMihomoBinary(executablePath, spec, customHashFile)) {
           return executablePath;
         }
         rmSync(executablePath, { force: true });
@@ -616,7 +682,16 @@ export async function ensureMihomoBinary(
       await renameWhenUnlocked(stagedExe, executablePath);
       if (!deps.extract) {
         const st = statSync(executablePath, { throwIfNoEntry: false });
-        if (st) verifiedManagedHashes.set(executablePath, { sha256: spec.executableSha256, size: st.size, mtimeMs: st.mtimeMs });
+        if (st) {
+          verifiedManagedHashes.set(executablePath, {
+            sha256: spec.executableSha256,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            ctimeMs: st.ctimeMs,
+            ino: st.ino,
+            dev: st.dev,
+          });
+        }
       }
       return executablePath;
     } finally {
@@ -641,7 +716,7 @@ export interface HostTunDetection {
   physicalInterface?: string;
 }
 
-const TUN_CACHE_TTL_MS = 15_000;
+const TUN_CACHE_TTL_MS = 60_000;
 let cachedHostTun: { value: HostTunDetection; expiresAt: number } | null = null;
 let inflightHostTun: Promise<HostTunDetection> | null = null;
 
@@ -766,7 +841,164 @@ async function detectLinuxPhysicalInterface(): Promise<HostTunDetection> {
   }
 }
 
+let windowsIpHlpApi: {
+  GetBestInterface: (destAddr: number, bestIfIndexPtr: ReturnType<typeof ptr>) => number;
+  GetAdaptersAddresses: (
+    family: number,
+    flags: number,
+    reserved: null,
+    addressesPtr: ReturnType<typeof ptr>,
+    sizePtr: ReturnType<typeof ptr>,
+  ) => number;
+} | null | undefined;
+
+function getWindowsIpHlpApi() {
+  if (windowsIpHlpApi !== undefined) return windowsIpHlpApi;
+  if (process.platform !== "win32" || process.arch !== "x64") {
+    windowsIpHlpApi = null;
+    return null;
+  }
+  try {
+    const lib = dlopen("iphlpapi.dll", {
+      GetBestInterface: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+      GetAdaptersAddresses: {
+        args: [FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+        returns: FFIType.u32,
+      },
+    });
+    windowsIpHlpApi = lib.symbols as unknown as NonNullable<typeof windowsIpHlpApi>;
+  } catch {
+    windowsIpHlpApi = null;
+  }
+  return windowsIpHlpApi;
+}
+
+function readUtf16ZFromPtr(addr: number | bigint, maxChars = 512): string {
+  const n = Number(addr);
+  if (!n) return "";
+  const units: number[] = [];
+  for (let i = 0; i < maxChars; i++) {
+    const ch = read.u16(n as any, i * 2);
+    if (ch === 0) break;
+    units.push(ch);
+  }
+  return String.fromCharCode(...units);
+}
+
+/**
+ * Native Windows TUN & physical NIC detection via `iphlpapi.dll` (`GetBestInterface` + `GetAdaptersAddresses`).
+ * Runs in <1 ms instead of spawning PowerShell (which frequently hits the 4 s timeout).
+ * Returns null if FFI is unavailable so callers can safely fall back to PowerShell.
+ */
+function detectWindowsPhysicalInterfaceNative(): HostTunDetection | null {
+  const api = getWindowsIpHlpApi();
+  if (!api) return null;
+  try {
+    const bestIdx = new Uint32Array(1);
+    // 1.1.1.1 in network byte order = 0x01010101
+    const bestRet = api.GetBestInterface(0x01010101, ptr(bestIdx));
+    const probeIfIndex = bestRet === 0 ? bestIdx[0]! : 0;
+
+    // AF_INET = 2; flags = SKIP_ANYCAST(2) | SKIP_MULTICAST(4) | SKIP_DNS_SERVER(8) | INCLUDE_GATEWAYS(0x80)
+    const sizeBuf = new Uint32Array([65_536]);
+    let buf = new Uint8Array(sizeBuf[0]!);
+    let ret = api.GetAdaptersAddresses(2, 0x008e, null, ptr(buf), ptr(sizeBuf));
+    if (ret === 111 /* ERROR_BUFFER_OVERFLOW */ && sizeBuf[0]! > 0 && sizeBuf[0]! <= 4 * 1024 * 1024) {
+      buf = new Uint8Array(sizeBuf[0]!);
+      ret = api.GetAdaptersAddresses(2, 0x008e, null, ptr(buf), ptr(sizeBuf));
+    }
+    if (ret !== 0) return null;
+
+    interface WinAdapter {
+      ifIndex: number;
+      name: string;
+      desc: string;
+      ifType: number;
+      operStatus: number;
+      hasUnicast: boolean;
+      hasGw: boolean;
+    }
+    const adapters: WinAdapter[] = [];
+    let cur: number | bigint = ptr(buf);
+    let guard = 0;
+    while (cur && guard++ < 256) {
+      const ifIndex = read.u32(cur as any, 4);
+      const next = read.ptr(cur as any, 8);
+      const firstUnicast = read.ptr(cur as any, 24);
+      const descPtr = read.ptr(cur as any, 64);
+      const namePtr = read.ptr(cur as any, 72);
+      const ifType = read.u32(cur as any, 100);
+      const operStatus = read.u32(cur as any, 104);
+      const firstGw = read.ptr(cur as any, 208);
+      adapters.push({
+        ifIndex,
+        name: readUtf16ZFromPtr(namePtr).trim(),
+        desc: readUtf16ZFromPtr(descPtr).trim(),
+        ifType,
+        operStatus,
+        hasUnicast: Boolean(firstUnicast),
+        hasGw: Boolean(firstGw),
+      });
+      cur = next;
+    }
+    if (adapters.length === 0) return null;
+
+    const classify = (a: WinAdapter) => {
+      const combined = `${a.name} ${a.desc}`;
+      const isTun = /wintun|clash|mihomo|sing-box|wireguard|tailscale|vpn|tap-windows|meta tunnel/i.test(combined);
+      const isVirtual = a.ifType === 24 /* loopback */
+        || a.ifType === 131 /* tunnel */
+        || /hyper-v|vethernet|vmware|virtualbox|loopback|teredo|isatap|wi-fi direct|virtual adapter|bluetooth|pseudo|miniport/i.test(combined);
+      const isUp = a.operStatus === 1;
+      const isPhysicalType = a.ifType === 6 /* ethernet */ || a.ifType === 71 /* wifi */;
+      return { isTun, isVirtual, isUp, isPhysicalType };
+    };
+
+    let tunActive = false;
+    const probe = probeIfIndex ? adapters.find((a) => a.ifIndex === probeIfIndex) : undefined;
+    if (probe && classify(probe).isTun) {
+      tunActive = true;
+    }
+    for (const a of adapters) {
+      const c = classify(a);
+      if (c.isUp && c.isTun && a.hasGw) {
+        tunActive = true;
+      }
+    }
+
+    let physical: string | undefined;
+    if (probe) {
+      const c = classify(probe);
+      if (probe.name && c.isUp && !c.isTun && !c.isVirtual) {
+        physical = probe.name;
+      }
+    }
+    if (!physical) {
+      const gwCandidates = adapters.filter((a) => {
+        const c = classify(a);
+        return Boolean(a.name) && c.isUp && !c.isTun && !c.isVirtual && a.hasGw;
+      });
+      gwCandidates.sort((a, b) => Number(classify(b).isPhysicalType) - Number(classify(a).isPhysicalType));
+      physical = gwCandidates[0]?.name;
+    }
+    if (!physical && tunActive) {
+      const upCandidates = adapters.filter((a) => {
+        const c = classify(a);
+        return Boolean(a.name) && c.isUp && !c.isTun && !c.isVirtual && a.hasUnicast;
+      });
+      upCandidates.sort((a, b) => Number(classify(b).isPhysicalType) - Number(classify(a).isPhysicalType));
+      physical = upCandidates[0]?.name;
+    }
+
+    return { tunActive, ...(physical ? { physicalInterface: physical } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 async function detectWindowsPhysicalInterface(): Promise<HostTunDetection> {
+  const nativeResult = detectWindowsPhysicalInterfaceNative();
+  if (nativeResult) return nativeResult;
   try {
     const ps = windowsSystemTool("WindowsPowerShell\\v1.0\\powershell.exe");
     const script = [
@@ -1408,14 +1640,27 @@ function killProcessTree(
   const pid = child.pid;
   try { child.kill("SIGTERM"); } catch {}
   if (process.platform === "win32" && pid) {
-    try {
-      const taskkill = windowsSystemTool("taskkill.exe");
-      if (syncExit) {
-        execFileSync(taskkill, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 1_500 });
-      } else {
-        Bun.spawn([taskkill, "/PID", String(pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore" });
+    // Mihomo is a standalone Go binary without subprocesses; `child.kill()` calls TerminateProcess directly
+    // without spawning `taskkill.exe`. Fall back to `taskkill.exe` only on syncExit or if the process survives.
+    if (syncExit) {
+      try {
+        if (child.exitCode === null) {
+          const taskkill = windowsSystemTool("taskkill.exe");
+          execFileSync(taskkill, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 1_500 });
+        }
+      } catch {}
+      return;
+    }
+    const fallbackTimer = setTimeout(() => {
+      if (child.exitCode === null && isProcessAlive(pid)) {
+        try {
+          const taskkill = windowsSystemTool("taskkill.exe");
+          Bun.spawn([taskkill, "/PID", String(pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore" });
+        } catch {}
       }
-    } catch {}
+    }, 600);
+    fallbackTimer.unref?.();
+    void exitPromise?.finally(() => clearTimeout(fallbackTimer));
     return;
   }
   if (syncExit) {
@@ -1597,6 +1842,12 @@ export async function startMihomoRelay(
     let bindError: string | null = null;
     let wasBindError = false;
     let listeningReady = false;
+    let notifySignal: (() => void) | null = null;
+    const signalReadyEvent = () => {
+      const fn = notifySignal;
+      notifySignal = null;
+      fn?.();
+    };
     const listeningPortPattern = new RegExp(`Mixed\\([^)]*\\)\\s+proxy\\s+listening\\s+at:\\s*(?:127\\.0\\.0\\.1|\\[::1\\]|localhost):${port}\\b`, "i");
     const collectStream = async (stream: ReadableStream<Uint8Array> | null) => {
       if (!stream) return;
@@ -1608,9 +1859,11 @@ export async function startMihomoRelay(
         if (!listeningReady && !wasBindError && /start\s+mixed\([^)]*\)\s+server\s+error|address already in use|bind:\s+/i.test(rawLine)) {
           wasBindError = true;
           bindError = sanitizeMihomoLogLine(rawLine, secrets);
+          signalReadyEvent();
         }
         if (!listeningReady && listeningPortPattern.test(rawLine)) {
           listeningReady = true;
+          signalReadyEvent();
         }
         // Suppress routine `level=info` lines (including traffic logs) while always forwarding warnings/errors/fatal.
         if (/\blevel=info\b/i.test(rawLine) && !wasBindError) return;
@@ -1650,6 +1903,7 @@ export async function startMihomoRelay(
     const exitPromise = child.exited.then((code) => {
       exited = true;
       exitCode = code;
+      signalReadyEvent();
       return code;
     });
 
@@ -1674,9 +1928,26 @@ export async function startMihomoRelay(
     installExitHooks();
     activeRelays.add(handle);
 
+    const waitNextTick = (ms: number) =>
+      new Promise<void>((resolveWait) => {
+        if (listeningReady || wasBindError || exited) {
+          resolveWait();
+          return;
+        }
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (notifySignal === finish) notifySignal = null;
+          resolveWait();
+        };
+        notifySignal = finish;
+        const timer = setTimeout(finish, ms);
+      });
+
     const deadline = Date.now() + (opts.startupTimeoutMs ?? 8_000);
     try {
-      await Promise.race([Bun.sleep(25), exitPromise]);
       while (Date.now() < deadline) {
         if (wasBindError) {
           throw new Error(`Mihomo failed to bind 127.0.0.1:${port}: ${bindError ?? "address already in use"}`);
@@ -1692,7 +1963,7 @@ export async function startMihomoRelay(
           try { unlinkSync(configPath); } catch {}
           return { port, close };
         }
-        await Promise.race([Bun.sleep(25), exitPromise]);
+        await Promise.race([waitNextTick(15), exitPromise]);
       }
       const detail = stderrLines.join(" | ").trim().slice(0, 400);
       throw new Error(`Mihomo did not listen on 127.0.0.1:${port} in time${detail ? `: ${detail}` : ""}`);
@@ -1706,4 +1977,450 @@ export async function startMihomoRelay(
     }
   }
   throw lastError instanceof Error ? lastError : new Error("Mihomo relay failed to start");
+}
+
+// ---------------------------------------------------------------------------
+// Pooled single-instance multi-listener Mihomo batch relay (100x faster checks)
+// ---------------------------------------------------------------------------
+
+export interface MihomoBatchEntry {
+  id: string;
+  proxy: ProxySpec;
+}
+
+export interface MihomoBatchRelayOptions extends Omit<MihomoRelayOptions, "port"> {
+  /** Maximum concurrent entry-host DNS/DoH pre-resolutions (default 16). */
+  preResolveConcurrency?: number;
+}
+
+export interface MihomoBatchRelay {
+  /** Loopback mixed (HTTP+SOCKS5) port dedicated to each mounted entry id. */
+  ports: ReadonlyMap<string, number>;
+  /** Entries that failed validation or host pre-resolution before Mihomo spawned. */
+  errors: ReadonlyMap<string, string>;
+  /** Sanitized warning/error logs observed for a mounted entry (or shared fatal logs). */
+  getLogs(entryId: string): readonly string[];
+  /** Terminate the single shared Mihomo instance and release all reserved ports & temp dirs. */
+  close(syncExit?: boolean): void;
+}
+
+export interface MihomoBatchConfigBuildResult {
+  config: Record<string, unknown>;
+  mounted: Array<{ id: string; port: number; outboundName: string }>;
+  errors: Map<string, string>;
+}
+
+/**
+ * Build a single Mihomo multi-listener configuration mounting many independent proxies / chains
+ * behind isolated `127.0.0.1:<port>` mixed listeners (`listeners[].proxy -> n<i>-out`).
+ */
+export function buildMihomoBatchConfig(
+  entries: ReadonlyArray<{ id: string; proxy: ProxySpec; port: number }>,
+  options: {
+    predefinedHosts?: Record<string, string[]>;
+    interfaceName?: string;
+    allowLoopbackTargets?: boolean;
+  } = {},
+): MihomoBatchConfigBuildResult {
+  const bypassDisabled = process.env.ALIASMODE_MIHOMO_AUTO_DETECT_INTERFACE === "0"
+    || process.env.ALIASMODE_SINGBOX_AUTO_DETECT_INTERFACE === "0";
+  const interfaceName = !bypassDisabled && options.interfaceName?.trim()
+    ? options.interfaceName.trim()
+    : undefined;
+
+  const hosts: Record<string, string | string[]> = {};
+  if (options.predefinedHosts) {
+    for (const [host, ips] of Object.entries(options.predefinedHosts)) {
+      const cleanHost = host.trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+      const validIps = ips.filter(Boolean);
+      if (cleanHost && validIps.length) {
+        hosts[cleanHost] = validIps.length === 1 ? validIps[0]! : validIps;
+      }
+    }
+  }
+
+  const listeners: Array<Record<string, unknown>> = [];
+  const proxies: Array<Record<string, unknown>> = [];
+  const mounted: Array<{ id: string; port: number; outboundName: string }> = [];
+  const errors = new Map<string, string>();
+  let baseDns: Record<string, unknown> | undefined;
+  let baseRules: string[] | undefined;
+
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i]!;
+    try {
+      const single = buildMihomoConfig(item.proxy, item.port, {
+        allowLoopbackTargets: options.allowLoopbackTargets,
+      });
+      if (!baseDns) baseDns = single.dns;
+      if (!baseRules) {
+        baseRules = single.rules.map((rule) => (rule === "MATCH,proxy" ? "MATCH,REJECT" : rule));
+      }
+      const hops = flattenProxyChain(item.proxy);
+      const outermostIsLoopback = hops.length > 0 && isLoopbackServerHost(hops[0]!.host);
+      const renamedHops: Array<Record<string, unknown>> = [];
+      for (let h = 0; h < single.proxies.length; h++) {
+        const rawHop = { ...single.proxies[h]! };
+        const isFinal = h === single.proxies.length - 1;
+        const name = isFinal ? `n${i}-out` : `n${i}-h${h}`;
+        rawHop.name = name;
+        if (h > 0) {
+          rawHop["dialer-proxy"] = `n${i}-h${h - 1}`;
+        } else {
+          delete rawHop["dialer-proxy"];
+          if (interfaceName && !outermostIsLoopback) {
+            rawHop["interface-name"] = interfaceName;
+          }
+        }
+        renamedHops.push(rawHop);
+      }
+      const outboundName = `n${i}-out`;
+      proxies.push(...renamedHops);
+      listeners.push({
+        name: `in-${i}`,
+        type: "mixed",
+        port: item.port,
+        listen: "127.0.0.1",
+        proxy: outboundName,
+      });
+      mounted.push({ id: item.id, port: item.port, outboundName });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      errors.set(item.id, msg || "invalid proxy configuration");
+    }
+  }
+
+  const config: Record<string, unknown> = {
+    "bind-address": "127.0.0.1",
+    "allow-lan": false,
+    mode: "rule",
+    "log-level": "warning",
+    "find-process-mode": "off",
+    ipv6: true,
+    profile: {
+      "store-selected": false,
+      "store-fake-ip": false,
+    },
+    ...(Object.keys(hosts).length ? { hosts } : {}),
+    ...(baseDns ? { dns: baseDns } : {}),
+    listeners,
+    proxies,
+    rules: baseRules ?? ["MATCH,REJECT"],
+  };
+  return { config, mounted, errors };
+}
+
+/**
+ * Start a SINGLE managed Mihomo instance serving an entire batch of proxy entries
+ * on dedicated loopback `127.0.0.1:<port>` listeners. Eliminates per-node Mihomo
+ * process spawning, repeated binary hashing, and `taskkill` overhead (~100x faster).
+ */
+export async function startMihomoBatchRelay(
+  entries: readonly MihomoBatchEntry[],
+  opts: MihomoBatchRelayOptions = {},
+): Promise<MihomoBatchRelay> {
+  const emptyRelay = (errors = new Map<string, string>()): MihomoBatchRelay => ({
+    ports: new Map(),
+    errors,
+    getLogs: () => [],
+    close: () => {},
+  });
+  if (entries.length === 0) return emptyRelay();
+
+  const log = opts.log ?? (() => {});
+  if (!staleSweepRan) {
+    staleSweepRan = true;
+    sweepStaleMihomoRuns();
+  }
+
+  const runtimeRoot = opts.runtimeRoot ?? defaultMihomoRuntimeRoot();
+  let binaryPath: string;
+  if (opts.binaryPath) {
+    await verifyExternalMihomoBinary(opts.binaryPath);
+    binaryPath = opts.binaryPath;
+  } else {
+    const resolved = resolveMihomoBinary(runtimeRoot);
+    if (resolved && resolved.source !== "managed") {
+      await verifyExternalMihomoBinary(resolved.path);
+      binaryPath = resolved.path;
+    } else if (opts.allowInstall === false) {
+      const spec = mihomoBuildSpec();
+      if (!resolved || !spec || !(await verifyManagedMihomoBinary(resolved.path, spec))) {
+        throw new Error("Mihomo kernel is not installed");
+      }
+      binaryPath = resolved.path;
+    } else {
+      binaryPath = await ensureMihomoBinary(runtimeRoot);
+    }
+  }
+
+  // Detect host TUN once and pre-resolve all unique outermost entry hosts in parallel.
+  const allLoopback = entries.every((e) => {
+    try {
+      const hops = flattenProxyChain(e.proxy);
+      return hops.length > 0 && isLoopbackServerHost(hops[0]!.host);
+    } catch {
+      return false;
+    }
+  });
+
+  const preResolveErrors = new Map<string, string>();
+  const predefinedHosts: Record<string, string[]> = {};
+  const validEntries: MihomoBatchEntry[] = [];
+
+  const [tunDetect] = await Promise.all([
+    opts.interfaceName || allLoopback
+      ? Promise.resolve<HostTunDetection>({ tunActive: false, physicalInterface: opts.interfaceName })
+      : detectHostTunBypass(),
+    (async () => {
+      const concurrency = Math.max(1, Math.min(opts.preResolveConcurrency ?? 16, entries.length));
+      let cursor = 0;
+      const results = new Array<{ entry: MihomoBatchEntry; hosts?: Record<string, string[]>; error?: string }>(entries.length);
+      await Promise.all(Array.from({ length: concurrency }, async () => {
+        while (cursor < entries.length) {
+          const idx = cursor++;
+          const entry = entries[idx]!;
+          try {
+            const resolvedHosts = await preResolveEntryHost(entry.proxy, {
+              allowLoopbackTargets: opts.allowLoopbackTargets,
+            });
+            results[idx] = { entry, hosts: resolvedHosts };
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            results[idx] = { entry, error: msg || "dns resolve failed" };
+          }
+        }
+      }));
+      for (const r of results) {
+        if (!r) continue;
+        if (r.error) {
+          preResolveErrors.set(r.entry.id, r.error);
+        } else {
+          validEntries.push(r.entry);
+          if (r.hosts) {
+            for (const [h, ips] of Object.entries(r.hosts)) {
+              if (!predefinedHosts[h] && ips.length) predefinedHosts[h] = ips;
+            }
+          }
+        }
+      }
+    })(),
+  ]);
+
+  if (validEntries.length === 0) {
+    return emptyRelay(preResolveErrors);
+  }
+
+  const allocatedPorts: number[] = [];
+  const releaseAllocatedPorts = (portsToRelease: readonly number[]) => {
+    for (const p of portsToRelease) reservedLoopbackPorts.delete(p);
+  };
+
+  try {
+    // Allocate loopback ports concurrently in bounded batches.
+    const portConcurrency = Math.min(16, validEntries.length);
+    let pCursor = 0;
+    const portsByIdx = new Array<number>(validEntries.length);
+    await Promise.all(Array.from({ length: portConcurrency }, async () => {
+      while (pCursor < validEntries.length) {
+        const idx = pCursor++;
+        const port = await allocateLoopbackPort();
+        portsByIdx[idx] = port;
+        allocatedPorts.push(port);
+      }
+    }));
+
+    const entriesWithPorts = validEntries.map((entry, idx) => ({
+      id: entry.id,
+      proxy: entry.proxy,
+      port: portsByIdx[idx]!,
+    }));
+
+    const built = buildMihomoBatchConfig(entriesWithPorts, {
+      predefinedHosts,
+      interfaceName: opts.interfaceName ?? (tunDetect.tunActive ? tunDetect.physicalInterface : undefined),
+      allowLoopbackTargets: opts.allowLoopbackTargets,
+    });
+
+    for (const [id, err] of built.errors) {
+      preResolveErrors.set(id, err);
+    }
+    const mountedPortSet = new Set(built.mounted.map((m) => m.port));
+    for (const p of allocatedPorts) {
+      if (!mountedPortSet.has(p)) reservedLoopbackPorts.delete(p);
+    }
+
+    if (built.mounted.length === 0) {
+      return emptyRelay(preResolveErrors);
+    }
+
+    // Collect deduplicated secrets for log scrubbing across all mounted entries.
+    const secretSet = new Set<string>();
+    const mountedIdSet = new Set(built.mounted.map((m) => m.id));
+    for (const entry of validEntries) {
+      if (!mountedIdSet.has(entry.id)) continue;
+      for (const s of collectProxySecrets(entry.proxy)) secretSet.add(s);
+    }
+    const secrets = [...secretSet].sort((a, b) => b.length - a.length);
+
+    const runsBase = mihomoRunsBaseDir();
+    mkdirSync(runsBase, { recursive: true });
+    if (process.platform !== "win32") {
+      try { chmodSync(runsBase, 0o700); } catch {}
+    }
+
+    let tempDir = "";
+    let configPath = "";
+    let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> | undefined;
+    const mountedPorts = built.mounted.map((m) => m.port);
+    try {
+      tempDir = join(runsBase, `run-${process.pid}-${randomBytes(6).toString("hex")}`);
+      mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        try { chmodSync(tempDir, 0o700); } catch {}
+      }
+      writeFileSync(join(tempDir, "owner.pid"), `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
+      configPath = join(tempDir, "config.json");
+      writeFileSync(configPath, JSON.stringify(built.config), { encoding: "utf8", mode: 0o600 });
+
+      child = Bun.spawn([binaryPath, "-d", tempDir, "-f", configPath], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: buildMihomoSubprocessEnv(),
+      });
+      if (child.pid) {
+        writeFileSync(join(tempDir, "mihomo.pid"), `${child.pid}\n`, { encoding: "utf8", mode: 0o600 });
+      }
+    } catch (spawnErr) {
+      if (child) killProcessTree(child, true);
+      releaseAllocatedPorts(mountedPorts);
+      if (tempDir) {
+        try { rmSync(tempDir, { recursive: true, force: true }); } catch {}
+      }
+      throw spawnErr;
+    }
+
+    const sharedLogs: string[] = [];
+    const logsByOutbound = new Map<string, string[]>();
+    const outboundToEntryId = new Map(built.mounted.map((m) => [m.outboundName, m.id]));
+    const entryIdToOutbound = new Map(built.mounted.map((m) => [m.id, m.outboundName]));
+
+    const collectStream = async (stream: ReadableStream<Uint8Array> | null) => {
+      if (!stream) return;
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      const emitLine = (rawLine: string) => {
+        if (/\blevel=info\b/i.test(rawLine)) return;
+        const clean = sanitizeMihomoLogLine(rawLine, secrets);
+        if (!clean) return;
+        const match = clean.match(/\b(n\d+-out)\b/);
+        if (match && outboundToEntryId.has(match[1]!)) {
+          const key = match[1]!;
+          let bucket = logsByOutbound.get(key);
+          if (!bucket) {
+            bucket = [];
+            logsByOutbound.set(key, bucket);
+          }
+          bucket.push(clean);
+          if (bucket.length > 12) bucket.shift();
+        } else {
+          sharedLogs.push(clean);
+          if (sharedLogs.length > 30) sharedLogs.shift();
+        }
+        log(`mihomo-batch: ${clean}`);
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          pending += decoder.decode(value, { stream: true });
+          let nl = pending.indexOf("\n");
+          while (nl >= 0) {
+            emitLine(pending.slice(0, nl));
+            pending = pending.slice(nl + 1);
+            nl = pending.indexOf("\n");
+          }
+          if (pending.length > 8_192) {
+            emitLine(pending);
+            pending = "";
+          }
+        }
+        pending += decoder.decode();
+        if (pending.trim()) emitLine(pending);
+      } catch {} finally {
+        reader.releaseLock();
+      }
+    };
+    const stderrDone = collectStream(child.stderr);
+    const stdoutDone = collectStream(child.stdout);
+
+    let exited = false;
+    let exitCode: number | null = null;
+    const exitPromise = child.exited.then((code) => {
+      exited = true;
+      exitCode = code;
+      return code;
+    });
+
+    let closed = false;
+    const close = (syncExit = false) => {
+      if (closed) return;
+      closed = true;
+      if (configPath) {
+        try { unlinkSync(configPath); } catch {}
+      }
+      activeRelays.delete(handle);
+      releaseAllocatedPorts(mountedPorts);
+      killProcessTree(child!, syncExit, exitPromise);
+      if (syncExit) {
+        try { rmSync(tempDir, { recursive: true, force: true }); } catch {}
+        return;
+      }
+      void cleanupTempDirAfterExit(tempDir, exitPromise);
+    };
+    const handle: ActiveRelayHandle = { tempDir, close };
+    installExitHooks();
+    activeRelays.add(handle);
+
+    const firstPort = built.mounted[0]!.port;
+    const lastPort = built.mounted[built.mounted.length - 1]!.port;
+    const deadline = Date.now() + (opts.startupTimeoutMs ?? 10_000);
+    try {
+      while (Date.now() < deadline) {
+        if (exited) {
+          await Promise.race([Promise.all([stderrDone, stdoutDone]), Bun.sleep(150)]);
+          const detail = sharedLogs.join(" | ").trim().slice(0, 400);
+          throw new Error(`Mihomo batch exited prematurely (code ${exitCode})${detail ? `: ${detail}` : ""}`);
+        }
+        const firstOk = await probeMihomoLoopbackPort(firstPort, 200);
+        const lastOk = firstOk && (lastPort === firstPort || await probeMihomoLoopbackPort(lastPort, 200));
+        if (firstOk && lastOk && !exited && child.exitCode === null) {
+          try { unlinkSync(configPath); } catch {}
+          const portsMap = new Map<string, number>();
+          for (const m of built.mounted) portsMap.set(m.id, m.port);
+          return {
+            ports: portsMap,
+            errors: preResolveErrors,
+            getLogs(entryId: string) {
+              const outName = entryIdToOutbound.get(entryId);
+              const entryLogs = outName ? logsByOutbound.get(outName) : undefined;
+              return entryLogs?.length ? entryLogs : sharedLogs;
+            },
+            close,
+          };
+        }
+        await Promise.race([Bun.sleep(10), exitPromise]);
+      }
+      const detail = sharedLogs.join(" | ").trim().slice(0, 400);
+      throw new Error(`Mihomo batch did not listen on loopback ports in time${detail ? `: ${detail}` : ""}`);
+    } catch (error) {
+      close();
+      throw error;
+    }
+  } catch (error) {
+    releaseAllocatedPorts(allocatedPorts);
+    throw error;
+  }
 }

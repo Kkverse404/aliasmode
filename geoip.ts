@@ -1,7 +1,8 @@
 /** Best-effort import- and launch-time timezone enrichment and shared SOCKS5 tunneling. */
 
 import { connect as netConnect, type Socket } from "node:net";
-import { resolveRuntimeProxy } from "./local-network.ts";
+import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.ts";
+import { startMihomoBatchRelay, type MihomoBatchRelay } from "./mihomo-runtime.ts";
 import { isMihomoProxy, proxyIdentityKey, proxyUrl } from "./proxy.ts";
 import { startProxyRelayForSpec, type ProxyRelay } from "./proxy-relay.ts";
 import type { ProxySpec } from "./types.ts";
@@ -139,7 +140,7 @@ export type ExitLocation = {
 export async function lookupExitLocation(
   proxy: ProxySpec | null,
   fetchFn?: FetchLike,
-  opts: { allowMihomoInstall?: boolean } = {},
+  opts: { allowMihomoInstall?: boolean; relayPort?: number } = {},
 ): Promise<ExitLocation | null> {
   const hasCustomFetch = typeof fetchFn === "function";
   const effectiveFetch: FetchLike = fetchFn ?? ((url, init) => fetch(url, init));
@@ -147,28 +148,32 @@ export async function lookupExitLocation(
   let proxyOption: string | undefined;
   try {
     if (proxy) {
-      const resolved = resolveRuntimeProxy(proxy) ?? proxy;
-      const isPlainHttpLike = !isMihomoProxy(resolved)
-        && !resolved.preProxy
-        && resolved.mode !== "local-clash"
-        && (resolved.type === "http" || resolved.type === "https")
-        && Boolean(resolved.host && resolved.port);
-      if (hasCustomFetch && isPlainHttpLike && resolved.type === "https") {
-        proxyOption = proxyUrl({ ...resolved, uri: undefined });
+      if (opts.relayPort && opts.relayPort > 0) {
+        proxyOption = `http://127.0.0.1:${opts.relayPort}`;
       } else {
-        try {
-          relay = await startProxyRelayForSpec(proxy, { allowInstall: opts.allowMihomoInstall });
-          proxyOption = `http://127.0.0.1:${relay.port}`;
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (
-            opts.allowMihomoInstall === false
-            && /Mihomo kernel is not installed/i.test(message)
-            && isPlainHttpLike
-          ) {
-            proxyOption = proxyUrl({ ...resolved, uri: undefined });
-          } else {
-            throw error;
+        const resolved = resolveRuntimeProxy(proxy) ?? proxy;
+        const isPlainHttpLike = !isMihomoProxy(resolved)
+          && !resolved.preProxy
+          && resolved.mode !== "local-clash"
+          && (resolved.type === "http" || resolved.type === "https")
+          && Boolean(resolved.host && resolved.port);
+        if (hasCustomFetch && isPlainHttpLike && resolved.type === "https") {
+          proxyOption = proxyUrl({ ...resolved, uri: undefined });
+        } else {
+          try {
+            relay = await startProxyRelayForSpec(proxy, { allowInstall: opts.allowMihomoInstall });
+            proxyOption = `http://127.0.0.1:${relay.port}`;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (
+              opts.allowMihomoInstall === false
+              && /Mihomo kernel is not installed/i.test(message)
+              && isPlainHttpLike
+            ) {
+              proxyOption = proxyUrl({ ...resolved, uri: undefined });
+            } else {
+              throw error;
+            }
           }
         }
       }
@@ -274,7 +279,7 @@ const exits = new Map<string, { at: number; location: Promise<ExitLocation | nul
  */
 export async function lookupProxyExitLocation(
   proxy: ProxySpec,
-  opts: { fetchFn?: FetchLike; waitMs?: number; now?: () => number } = {},
+  opts: { fetchFn?: FetchLike; waitMs?: number; now?: () => number; relayPort?: number } = {},
 ): Promise<ExitLocation | null> {
   const resolvedProxy = resolveRuntimeProxy(proxy) ?? proxy;
   const now = opts.now ?? Date.now;
@@ -282,7 +287,10 @@ export async function lookupProxyExitLocation(
   let entry = exits.get(key);
   if (!entry || now() - entry.at >= EXIT_REUSE_MS) {
     for (const [old, value] of exits) if (now() - value.at >= EXIT_REUSE_MS) exits.delete(old);
-    const created = { at: now(), location: lookupExitLocation(resolvedProxy, opts.fetchFn) };
+    const created = {
+      at: now(),
+      location: lookupExitLocation(resolvedProxy, opts.fetchFn, opts.relayPort ? { relayPort: opts.relayPort } : undefined),
+    };
     exits.set(key, created);
     entry = created;
   }
@@ -306,26 +314,111 @@ export async function lookupExitTimezone(proxy: ProxySpec | null, fetchFn?: Fetc
  * gateway/rotating proxies get the timezone they actually exit in. Mutates and
  * returns the same array. Profiles without a proxy (or unresolved) keep
  * whatever timezone they already had. A gateway's location is not its exit.
+ *
+ * Deduplicates lookups by `proxyIdentityKey`, reuses the 60 s exit cache when
+ * using the default network fetch, and pools multi-proxy Mihomo lookups behind
+ * a single shared Mihomo instance.
  */
 export async function attachTimezones<T extends { proxy: ProxySpec | null; timezone: string; locale?: string }>(
   profiles: T[],
-  fetchFn: FetchLike = (url, init) => fetch(url, init),
+  fetchFn?: FetchLike,
   refreshLocale = false,
 ): Promise<{ profiles: T[]; resolved: number }> {
   const withProxy = profiles.filter((p) => p.proxy?.host);
   if (withProxy.length === 0) return { profiles, resolved: 0 };
-  let resolved = 0;
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(16, withProxy.length) }, async () => {
-    while (next < withProxy.length) {
-      const p = withProxy[next++]!;
-      const location = await lookupExitLocation(p.proxy!, fetchFn, { allowMihomoInstall: false });
-      if (location) {
-        p.timezone = location.timezone;
-        if (refreshLocale || !p.locale) p.locale = localeForCountry(location.country) ?? localeForTimezone(location.timezone);
-        resolved++;
+
+  const hasCustomFetch = typeof fetchFn === "function";
+  const effectiveFetch: FetchLike = fetchFn ?? ((url, init) => fetch(url, init));
+
+  // Deduplicate profiles by resolved proxy identity key so N profiles sharing M proxies
+  // only perform M lookups instead of N.
+  const groups = new Map<string, { proxy: ProxySpec; resolvedProxy: ProxySpec; members: T[] }>();
+  for (const p of withProxy) {
+    const resolvedProxy = resolveRuntimeProxy(p.proxy!) ?? p.proxy!;
+    const key = proxyIdentityKey(resolvedProxy);
+    let bucket = groups.get(key);
+    if (!bucket) {
+      bucket = { proxy: p.proxy!, resolvedProxy, members: [] };
+      groups.set(key, bucket);
+    }
+    bucket.members.push(p);
+  }
+
+  const uniqueKeys = [...groups.keys()];
+  const locations = new Map<string, ExitLocation | null>();
+  const pendingKeys: string[] = [];
+
+  if (!hasCustomFetch) {
+    const now = Date.now();
+    for (const key of uniqueKeys) {
+      const cached = exits.get(key);
+      if (cached && now - cached.at < EXIT_REUSE_MS) {
+        locations.set(key, await cached.location);
+      } else {
+        pendingKeys.push(key);
       }
     }
-  }));
+  } else {
+    pendingKeys.push(...uniqueKeys);
+  }
+
+  if (pendingKeys.length > 0) {
+    let batchRelay: MihomoBatchRelay | null = null;
+    if (!hasCustomFetch && pendingKeys.length >= 2) {
+      const mihomoEntries = pendingKeys.flatMap((key) => {
+        const g = groups.get(key)!;
+        const needsMihomo = isMihomoProxy(g.resolvedProxy)
+          || g.resolvedProxy.type === "https"
+          || (g.resolvedProxy.mode !== "local-clash" && shouldRouteNodesViaMihomo(g.resolvedProxy));
+        return needsMihomo ? [{ id: key, proxy: g.resolvedProxy }] : [];
+      });
+      if (mihomoEntries.length >= 2) {
+        try {
+          batchRelay = await startMihomoBatchRelay(mihomoEntries, { allowInstall: false });
+        } catch {
+          batchRelay = null;
+        }
+      }
+    }
+
+    try {
+      let next = 0;
+      const concurrency = Math.min(16, pendingKeys.length);
+      await Promise.all(Array.from({ length: concurrency }, async () => {
+        while (next < pendingKeys.length) {
+          const key = pendingKeys[next++]!;
+          const g = groups.get(key)!;
+          let location: ExitLocation | null;
+          if (batchRelay?.errors.has(key)) {
+            location = null;
+          } else {
+            const relayPort = batchRelay?.ports.get(key);
+            location = await lookupExitLocation(g.proxy, effectiveFetch, {
+              allowMihomoInstall: false,
+              ...(relayPort ? { relayPort } : {}),
+            });
+          }
+          locations.set(key, location);
+          if (!hasCustomFetch) {
+            exits.set(key, { at: Date.now(), location: Promise.resolve(location) });
+          }
+        }
+      }));
+    } finally {
+      batchRelay?.close();
+    }
+  }
+
+  let resolved = 0;
+  for (const [key, g] of groups) {
+    const location = locations.get(key);
+    if (!location) continue;
+    const derivedLocale = localeForCountry(location.country) ?? localeForTimezone(location.timezone);
+    for (const p of g.members) {
+      p.timezone = location.timezone;
+      if (refreshLocale || !p.locale) p.locale = derivedLocale;
+      resolved++;
+    }
+  }
   return { profiles, resolved };
 }

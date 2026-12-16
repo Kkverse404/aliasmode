@@ -37,6 +37,7 @@ import {
 import { checkProxy } from "./proxy-check.ts";
 import { applyProfileEdits } from "./cloud-profile-editor.ts";
 import {
+  buildMihomoBatchConfig,
   buildMihomoSubprocessEnv,
   cleanupTempDirAfterExit,
   collectProxySecrets,
@@ -48,6 +49,7 @@ import {
   resolveMihomoBinary,
   resolvePublicIpsViaDoh,
   sanitizeMihomoLogLine,
+  startMihomoBatchRelay,
   startMihomoRelay,
   sweepStaleMihomoRuns,
   verifyManagedMihomoBinary,
@@ -3997,4 +3999,155 @@ proxies:
       targetSrv.close();
     }
   });
+
+  test("buildMihomoBatchConfig mounts isolated multi-listener outbounds, chains, interface-name rules, and isolates invalid entries", () => {
+    const vless = parseProxySpec("vless", SAMPLES.vlessReality)!;
+    const chained = normalizeProxySpec({
+      type: "socks5",
+      host: "203.0.113.10",
+      port: "1080",
+      user: "u",
+      pass: "p",
+      preProxy: { type: "http", host: "127.0.0.1", port: "7897", user: "", pass: "" },
+    })!;
+    const built = buildMihomoBatchConfig(
+      [
+        { id: "k-vless", proxy: vless, port: 24101 },
+        { id: "k-chain", proxy: chained, port: 24102 },
+        { id: "k-bad", proxy: { type: "vless", host: "bad.example.com", port: "0", user: "", pass: "" }, port: 24103 },
+      ],
+      { interfaceName: "WLAN", predefinedHosts: { "node.example.com": ["198.51.100.25"] } },
+    );
+    expect(built.mounted.map((m) => m.id)).toEqual(["k-vless", "k-chain"]);
+    expect(built.errors.has("k-bad")).toBe(true);
+    const listeners = built.config.listeners as Array<Record<string, unknown>>;
+    const proxies = built.config.proxies as Array<Record<string, unknown>>;
+    expect(listeners).toHaveLength(2);
+    expect(listeners[0]).toMatchObject({ type: "mixed", port: 24101, listen: "127.0.0.1", proxy: "n0-out" });
+    expect(listeners[1]).toMatchObject({ type: "mixed", port: 24102, listen: "127.0.0.1", proxy: "n1-out" });
+    // Non-loopback outermost hop gets per-outbound interface-name; loopback outermost hop does NOT
+    const vlessProxy = proxies.find((p) => p.name === "n0-out")!;
+    expect(vlessProxy["interface-name"]).toBe("WLAN");
+    const chainHop0 = proxies.find((p) => p.name === "n1-h0")!;
+    const chainOut = proxies.find((p) => p.name === "n1-out")!;
+    expect(chainHop0["interface-name"]).toBeUndefined();
+    expect(chainOut["dialer-proxy"]).toBe("n1-h0");
+    expect(built.config.hosts).toEqual({ "node.example.com": "198.51.100.25" });
+  });
+
+  test("verifyManagedMihomoBinary caches verified SHA-256 by file identity and invalidates on tamper", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aliasmode-hash-cache-"));
+    try {
+      const bin = join(dir, "mihomo");
+      const content = Buffer.from("mihomo-binary-payload-v1.19.34");
+      writeFileSync(bin, content);
+      const spec = {
+        ...mihomoBuildSpec("linux", "x64")!,
+        executableSha256: createHash("sha256").update(content).digest("hex"),
+        executableSize: content.byteLength,
+      };
+      expect(await verifyManagedMihomoBinary(bin, spec)).toBe(true);
+      expect(await verifyManagedMihomoBinary(bin, spec)).toBe(true); // cache hit
+      await Bun.sleep(15);
+      const tampered = Buffer.from("mihomo-binary-payload-v1.19.35"); // exact same byte length
+      writeFileSync(bin, tampered);
+      expect(await verifyManagedMihomoBinary(bin, spec)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!detectedBinary || !existsSync(detectedBinary))(
+    "startMihomoBatchRelay routes multiple distinct proxies & 2-hop chains concurrently through ONE Mihomo process",
+    async () => {
+      const seen: string[] = [];
+      const startConnect = (tag: string) =>
+        new Promise<{ port: number; close(): void }>((resolve) => {
+          const srv = net.createServer((client) => {
+            client.on("error", () => client.destroy());
+            let buf = Buffer.alloc(0);
+            const onData = (chunk: Buffer) => {
+              buf = Buffer.concat([buf, chunk]);
+              const end = buf.indexOf("\r\n\r\n");
+              if (end < 0) return;
+              client.off("data", onData);
+              const firstLine = buf.subarray(0, end).toString("utf8").split("\r\n")[0] ?? "";
+              const rest = buf.subarray(end + 4);
+              const m = firstLine.match(/^CONNECT\s+([^:\s]+):(\d+)\s+HTTP\/1\.[01]$/i);
+              if (m) {
+                seen.push(`${tag}->${m[1]}:${m[2]}`);
+                const up = net.connect(Number(m[2]), m[1]!, () => {
+                  client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+                  if (rest.length) up.write(rest);
+                  client.pipe(up);
+                  up.pipe(client);
+                });
+                up.on("error", () => client.destroy());
+                return;
+              }
+              const reqM = firstLine.match(/^[A-Z]+\s+http:\/\/([^:/\s]+):(\d+)(\/[^\s]*)\s+HTTP\/1\.[01]$/i);
+              if (!reqM) { client.destroy(); return; }
+              seen.push(`${tag}->${reqM[1]}:${reqM[2]}`);
+              const up = net.connect(Number(reqM[2]), reqM[1]!, () => {
+                up.write(buf.toString("utf8").replace(`http://${reqM[1]}:${reqM[2]}`, ""));
+                client.pipe(up);
+                up.pipe(client);
+              });
+              up.on("error", () => client.destroy());
+            };
+            client.on("data", onData);
+          });
+          srv.listen(0, "127.0.0.1", () => resolve({ port: (srv.address() as AddressInfo).port, close: () => srv.close() }));
+        });
+
+      const originA = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ id: "A" }) });
+      const originB = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ id: "B" }) });
+      const [proxyA, proxyTransit, proxyLanding] = await Promise.all([
+        startConnect("pA"),
+        startConnect("transit"),
+        startConnect("landing"),
+      ]);
+
+      const batch = await startMihomoBatchRelay(
+        [
+          { id: "direct-a", proxy: { type: "http", host: "127.0.0.1", port: String(proxyA.port), user: "", pass: "" } },
+          {
+            id: "chain-b",
+            proxy: normalizeProxySpec({
+              type: "http",
+              host: "127.0.0.1",
+              port: String(proxyLanding.port),
+              user: "",
+              pass: "",
+              preProxy: { type: "http", host: "127.0.0.1", port: String(proxyTransit.port), user: "", pass: "" },
+            })!,
+          },
+        ],
+        { binaryPath: detectedBinary!, allowLoopbackTargets: true },
+      );
+      try {
+        expect(batch.ports.size).toBe(2);
+        const portA = batch.ports.get("direct-a")!;
+        const portB = batch.ports.get("chain-b")!;
+        expect(portA).not.toBe(portB);
+        const [resA, resB] = await Promise.all([
+          fetch(`http://127.0.0.1:${originA.port}/ok`, { proxy: `http://127.0.0.1:${portA}` } as RequestInit),
+          fetch(`http://127.0.0.1:${originB.port}/ok`, { proxy: `http://127.0.0.1:${portB}` } as RequestInit),
+        ]);
+        expect(await resA.json()).toEqual({ id: "A" });
+        expect(await resB.json()).toEqual({ id: "B" });
+        expect(seen).toContain(`pA->127.0.0.1:${originA.port}`);
+        expect(seen).toContain(`transit->127.0.0.1:${proxyLanding.port}`);
+        expect(seen).toContain(`landing->127.0.0.1:${originB.port}`);
+      } finally {
+        batch.close();
+        proxyA.close();
+        proxyTransit.close();
+        proxyLanding.close();
+        originA.stop(true);
+        originB.stop(true);
+      }
+    },
+    20_000,
+  );
 });

@@ -3,9 +3,15 @@
  * node checking, and one-click batch profile assignment (including chain proxies).
  */
 
-import { createHash } from "node:crypto";
 import { fetchDirectEgress } from "./egress.ts";
-import { checkProxy, type ProxyCheckOptions, type ProxyCheckResult } from "./proxy-check.ts";
+import {
+  checkProxy,
+  classifyProxyErrorReason,
+  createDeduplicatedRiskLookup,
+  openPooledMihomoBatch,
+  type ProxyCheckOptions,
+  type ProxyCheckResult,
+} from "./proxy-check.ts";
 import { startProxyRelay, type ProxyRelay } from "./proxy-relay.ts";
 import { attachTimezones, type FetchLike } from "./geoip.ts";
 import { syncFirefoxTimezone } from "./firefox-config.ts";
@@ -15,9 +21,9 @@ import { buildLocalClashProxySpec, readLocalNetworkSettings } from "./local-netw
 import { fetchProxySubscription, parseSubscriptionContent, sanitizeSubscriptionError } from "./proxy-subscription.ts";
 import { defaultMihomoRuntimeRoot, ensureMihomoBinary, mihomoKernelStatus } from "./mihomo-runtime.ts";
 import type { Launcher } from "./launcher.ts";
-import type { ProfileStore } from "./store.ts";
+import type { ProfileStore, ProxyNodeCheckUpdate } from "./store.ts";
 import type { UiRuntimeOptions } from "./ui.ts";
-import type { ProxyPoolNode, ProxySpec, ProxySubscription } from "./types.ts";
+import type { Profile, ProxyPoolNode, ProxySpec, ProxySubscription } from "./types.ts";
 import type { ProxyHealth, ProxyScope, SavedProxyCheck, SavedProxyView } from "./proxy-tools-types.ts";
 
 export interface ProxySubscriptionView {
@@ -90,28 +96,38 @@ export function proxySubscriptionView(sub: ProxySubscription, affectedProfiles?:
 }
 
 function countAffectedProfilesBySub(store: ProfileStore, allNodes: ProxyPoolNode[]): Map<string, number> {
-  const keysBySub = new Map<string, Set<string>>();
+  const subsByKey = new Map<string, string[]>();
   for (const node of allNodes) {
     if (!node.subscriptionId) continue;
-    let set = keysBySub.get(node.subscriptionId);
-    if (!set) {
-      set = new Set();
-      keysBySub.set(node.subscriptionId, set);
+    const key = proxyIdentityKey(node.proxy);
+    let subs = subsByKey.get(key);
+    if (!subs) {
+      subs = [node.subscriptionId];
+      subsByKey.set(key, subs);
+    } else if (!subs.includes(node.subscriptionId)) {
+      subs.push(node.subscriptionId);
     }
-    set.add(proxyIdentityKey(node.proxy));
   }
   const counts = new Map<string, number>();
-  if (!keysBySub.size) return counts;
-  for (const profile of store.listProfiles()) {
-    if (!profile.proxy) continue;
-    const pKey = proxyIdentityKey(profile.proxy);
-    const { preProxy: _pre, ...primaryOnly } = profile.proxy;
-    const primaryKey = profile.proxy.preProxy ? proxyIdentityKey(primaryOnly) : null;
-    const preKey = profile.proxy.preProxy ? proxyIdentityKey(profile.proxy.preProxy) : null;
-    for (const [subId, keys] of keysBySub) {
-      if (keys.has(pKey) || (primaryKey && keys.has(primaryKey)) || (preKey && keys.has(preKey))) {
-        counts.set(subId, (counts.get(subId) ?? 0) + 1);
+  if (!subsByKey.size) return counts;
+  for (const row of store.listActiveProfileProxyKeys()) {
+    const directSubs = subsByKey.get(row.proxyIdentityKey);
+    const primarySubs = row.proxyPrimaryKey ? subsByKey.get(row.proxyPrimaryKey) : undefined;
+    const preSubs = row.proxyPreKey ? subsByKey.get(row.proxyPreKey) : undefined;
+    if (!primarySubs && !preSubs) {
+      if (directSubs) {
+        for (const subId of directSubs) {
+          counts.set(subId, (counts.get(subId) ?? 0) + 1);
+        }
       }
+      continue;
+    }
+    const matched = new Set<string>();
+    if (directSubs) for (const subId of directSubs) matched.add(subId);
+    if (primarySubs) for (const subId of primarySubs) matched.add(subId);
+    if (preSubs) for (const subId of preSubs) matched.add(subId);
+    for (const subId of matched) {
+      counts.set(subId, (counts.get(subId) ?? 0) + 1);
     }
   }
   return counts;
@@ -423,6 +439,7 @@ export async function handleProxyPoolRequest(
       const now = Date.now();
       let imported = 0;
       let duplicates = 0;
+      const toInsert: ProxyPoolNode[] = [];
       const created: ProxyPoolNodeView[] = [];
       for (let i = 0; i < parsed.nodes.length; i++) {
         const entry = parsed.nodes[i]!;
@@ -445,10 +462,11 @@ export async function handleProxyPoolRequest(
           lastCheckedAt: 0,
           createdAt: now + i,
         };
-        store.upsertProxyNode(node);
+        toInsert.push(node);
         created.push(proxyPoolNodeView(node));
         imported++;
       }
+      store.upsertProxyNodesBatch(toInsert);
       return noStoreJson({
         ok: true,
         imported,
@@ -527,104 +545,183 @@ export async function handleProxyPoolRequest(
           : null;
 
         const results: ProxyPoolCheckResultItem[] = [];
-        let cursor = 0;
         let completed = 0;
         const total = targets.length;
+        const CONCURRENCY = 24;
+        const POOL_CHUNK_SIZE = 64;
+        const sharedRiskLookup = !injectedCheck && includeRisk ? createDeduplicatedRiskLookup() : undefined;
 
-        const worker = async () => {
-          while (!isCancelled() && cursor < total) {
-            const node = targets[cursor++]!;
-            const effectiveProxy = effectiveById.get(node.id)!;
-            const checkedAt = Date.now();
-            let item: ProxyPoolCheckResultItem;
+        // Buffer DB check updates and flush in batches (every 20 items or 200 ms) so
+        // 500-node checks write in ~10 transactions instead of 500 individual fsyncs.
+        const pendingDbUpdates: ProxyNodeCheckUpdate[] = [];
+        const flushDbUpdates = () => {
+          if (pendingDbUpdates.length === 0) return;
+          const batch = pendingDbUpdates.splice(0, pendingDbUpdates.length);
+          store.updateProxyNodeChecksBatch(batch);
+        };
+        const flushTimer = setInterval(flushDbUpdates, 200);
+        flushTimer.unref?.();
 
-            const startedAt = Date.now();
-            try {
-              const skipDirect = shouldSkipDirectCompare(effectiveProxy);
-              const checkOpts: ProxyCheckOptions = {
-                attempts: 1,
-                reuseRelay: true,
-                measureLatency: true,
-                includeRisk,
-                direct: skipDirect ? null : sharedDirect,
-                skipDirect,
-                timeoutMs: 8_000,
-              };
-              const res = injectedCheck
-                ? await injectedCheck(effectiveProxy, checkOpts)
-                : await checkProxy(effectiveProxy, checkOpts);
-              const ok = res.status === "working" || res.status === "unstable";
-              const latencyMs = ok
-                ? (typeof res.latencyMs === "number" && Number.isFinite(res.latencyMs)
-                  ? Math.max(1, Math.round(res.latencyMs))
-                  : Math.max(1, Date.now() - startedAt))
-                : null;
-              const ip = res.ip ?? "";
-              const country = res.country ?? "";
-              const reason = res.status === "working" ? "" : (res.reason ?? "");
-              // If risk lookup was disabled and exit IP is unchanged, preserve existing risk metadata.
-              const preserveRisk = !includeRisk && ok && !!ip && ip === node.lastIp && node.lastRiskScore != null;
-              const city = res.city ?? (preserveRisk ? (node.lastCity ?? "") : "");
-              const isp = res.isp ?? (preserveRisk ? (node.lastIsp ?? "") : "");
-              const ipType = ((res.ipType ?? (preserveRisk ? (node.lastIpType ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastIpType"]>;
-              const riskScore = typeof res.riskScore === "number" && Number.isFinite(res.riskScore)
-                ? Math.max(0, Math.min(100, Math.round(res.riskScore)))
-                : (preserveRisk ? (node.lastRiskScore ?? null) : null);
-              const riskLevel = ((res.riskLevel ?? (preserveRisk ? (node.lastRiskLevel ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastRiskLevel"]>;
-              const riskFlags = Array.isArray(res.riskFlags)
-                ? res.riskFlags
-                : (preserveRisk ? (node.lastRiskFlags ?? []) : []);
-              const doneAt = Date.now();
-              store.updateProxyNodeCheck(node.id, res.status, ip, country, latencyMs, doneAt, {
-                reason,
-                city,
-                isp,
-                ipType,
-                riskScore,
-                riskLevel,
-                riskFlags,
-              });
-              item = {
-                id: node.id,
-                status: res.status,
-                reason,
-                ip,
-                country,
-                city,
-                isp,
-                ipType,
-                riskScore,
-                riskLevel,
-                riskFlags,
-                latencyMs,
-                checkedAt: doneAt,
-              };
-            } catch {
-              const doneAt = Date.now();
-              store.updateProxyNodeCheck(node.id, "failed", "", "", null, doneAt, { reason: "connection_failed" });
-              item = {
-                id: node.id,
-                status: "failed",
-                reason: "connection_failed",
-                ip: "",
-                country: "",
-                city: "",
-                isp: "",
-                ipType: "",
-                riskScore: null,
-                riskLevel: "",
-                riskFlags: [],
-                latencyMs: null,
-                checkedAt: doneAt,
-              };
-            }
-            results.push(item);
-            completed++;
-            onItem(item, completed, total);
-          }
+        const queueDbUpdate = (update: ProxyNodeCheckUpdate) => {
+          pendingDbUpdates.push(update);
+          if (pendingDbUpdates.length >= 20) flushDbUpdates();
         };
 
-        await Promise.all(Array.from({ length: Math.min(6, total) }, worker));
+        try {
+          const chunks: ProxyPoolNode[][] = [];
+          const chunkStep = injectedCheck ? total : POOL_CHUNK_SIZE;
+          for (let start = 0; start < total; start += chunkStep) {
+            chunks.push(targets.slice(start, start + chunkStep));
+          }
+
+          for (const chunk of chunks) {
+            if (isCancelled()) break;
+            const pooledBatch = !injectedCheck
+              ? await openPooledMihomoBatch(
+                  chunk.map((n) => ({ id: n.id, proxy: effectiveById.get(n.id)! })),
+                  { runtimeRoot },
+                )
+              : null;
+
+            let cursor = 0;
+            const worker = async () => {
+              while (!isCancelled() && cursor < chunk.length) {
+                const node = chunk[cursor++]!;
+                const effectiveProxy = effectiveById.get(node.id)!;
+                let item: ProxyPoolCheckResultItem;
+
+                const startedAt = Date.now();
+                try {
+                  const preError = pooledBatch?.errors.get(node.id);
+                  let res: ProxyCheckResult;
+                  if (preError) {
+                    res = {
+                      status: "failed",
+                      attempts: 1,
+                      successes: 0,
+                      reason: classifyProxyErrorReason(preError),
+                    };
+                  } else {
+                    const skipDirect = shouldSkipDirectCompare(effectiveProxy);
+                    const externalRelayPort = pooledBatch?.ports.get(node.id);
+                    const checkOpts: ProxyCheckOptions = {
+                      attempts: 1,
+                      reuseRelay: true,
+                      measureLatency: true,
+                      includeRisk,
+                      direct: skipDirect ? null : sharedDirect,
+                      skipDirect,
+                      timeoutMs: 8_000,
+                      ...(!injectedCheck ? { parallelProbe: true } : {}),
+                      ...(sharedRiskLookup ? { riskLookup: sharedRiskLookup } : {}),
+                      ...(externalRelayPort
+                        ? {
+                            externalRelayPort,
+                            externalRelayLogs: () => pooledBatch!.getLogs(node.id),
+                          }
+                        : {}),
+                    };
+                    res = injectedCheck
+                      ? await injectedCheck(effectiveProxy, checkOpts)
+                      : await checkProxy(effectiveProxy, checkOpts);
+                  }
+                  const ok = res.status === "working" || res.status === "unstable";
+                  const latencyMs = ok
+                    ? (typeof res.latencyMs === "number" && Number.isFinite(res.latencyMs)
+                      ? Math.max(1, Math.round(res.latencyMs))
+                      : Math.max(1, Date.now() - startedAt))
+                    : null;
+                  const ip = res.ip ?? "";
+                  const country = res.country ?? "";
+                  const reason = res.status === "working" ? "" : (res.reason ?? "");
+                  // If risk lookup was disabled and exit IP is unchanged, preserve existing risk metadata.
+                  const preserveRisk = !includeRisk && ok && !!ip && ip === node.lastIp && node.lastRiskScore != null;
+                  const city = res.city ?? (preserveRisk ? (node.lastCity ?? "") : "");
+                  const isp = res.isp ?? (preserveRisk ? (node.lastIsp ?? "") : "");
+                  const ipType = ((res.ipType ?? (preserveRisk ? (node.lastIpType ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastIpType"]>;
+                  const riskScore = typeof res.riskScore === "number" && Number.isFinite(res.riskScore)
+                    ? Math.max(0, Math.min(100, Math.round(res.riskScore)))
+                    : (preserveRisk ? (node.lastRiskScore ?? null) : null);
+                  const riskLevel = ((res.riskLevel ?? (preserveRisk ? (node.lastRiskLevel ?? "") : "")) || "") as NonNullable<ProxyPoolNode["lastRiskLevel"]>;
+                  const riskFlags = Array.isArray(res.riskFlags)
+                    ? res.riskFlags
+                    : (preserveRisk ? (node.lastRiskFlags ?? []) : []);
+                  const doneAt = Date.now();
+                  queueDbUpdate({
+                    id: node.id,
+                    status: res.status,
+                    ip,
+                    country,
+                    latencyMs,
+                    checkedAt: doneAt,
+                    meta: {
+                      reason,
+                      city,
+                      isp,
+                      ipType,
+                      riskScore,
+                      riskLevel,
+                      riskFlags,
+                    },
+                  });
+                  item = {
+                    id: node.id,
+                    status: res.status,
+                    reason,
+                    ip,
+                    country,
+                    city,
+                    isp,
+                    ipType,
+                    riskScore,
+                    riskLevel,
+                    riskFlags,
+                    latencyMs,
+                    checkedAt: doneAt,
+                  };
+                } catch {
+                  const doneAt = Date.now();
+                  queueDbUpdate({
+                    id: node.id,
+                    status: "failed",
+                    ip: "",
+                    country: "",
+                    latencyMs: null,
+                    checkedAt: doneAt,
+                    meta: { reason: "connection_failed" },
+                  });
+                  item = {
+                    id: node.id,
+                    status: "failed",
+                    reason: "connection_failed",
+                    ip: "",
+                    country: "",
+                    city: "",
+                    isp: "",
+                    ipType: "",
+                    riskScore: null,
+                    riskLevel: "",
+                    riskFlags: [],
+                    latencyMs: null,
+                    checkedAt: doneAt,
+                  };
+                }
+                results.push(item);
+                completed++;
+                onItem(item, completed, total);
+              }
+            };
+
+            try {
+              await Promise.all(Array.from({ length: Math.min(CONCURRENCY, chunk.length) }, worker));
+            } finally {
+              pooledBatch?.close();
+            }
+          }
+        } finally {
+          clearInterval(flushTimer);
+          flushDbUpdates();
+        }
         return { results, completed, cancelled: isCancelled() && completed < total };
       };
 
@@ -710,6 +807,7 @@ export async function handleProxyPoolRequest(
       }
 
       const profiles = store.listProfiles();
+      const profileById = new Map(profiles.map((p) => [p.id, p]));
       await Promise.all(profiles.map((p) => launcher.cacheCleanupSettled(p.id)));
       const inventory: ProxyInventoryProfile[] = profiles.map((p) => ({
         id: p.id,
@@ -727,6 +825,16 @@ export async function handleProxyPoolRequest(
       let skipped = 0;
       let failed = 0;
       const results: Array<{ profileId: string; name: string; status: "updated" | "skipped" | "failed"; proxy?: string; reason?: string }> = [];
+
+      interface PlannedAssign {
+        resultIndex: number;
+        target: ProxyInventoryProfile;
+        stored: Profile;
+        nextProxy: ProxySpec;
+        geoInput?: { proxy: ProxySpec | null; timezone: string; locale?: string };
+      }
+      const planned: PlannedAssign[] = [];
+      const geoBatch: Array<{ proxy: ProxySpec | null; timezone: string; locale?: string }> = [];
 
       for (let i = 0; i < selected.length; i++) {
         const target = selected[i]!;
@@ -756,26 +864,19 @@ export async function handleProxyPoolRequest(
           const nextProxy = preProxySpec
             ? normalizeProxySpec({ ...landingNode.proxy, preProxy: preProxySpec })!
             : landingNode.proxy;
-          const stored = store.getProfile(target.id);
+          const stored = profileById.get(target.id);
           if (!stored) {
             skipped++;
             results.push({ profileId: target.id, name: target.name, status: "skipped", reason: "profile_missing" });
             continue;
           }
-          const changed = { ...stored, proxy: nextProxy, timezone: stored.timezoneManual ? stored.timezone : "" };
-          if (!stored.timezoneManual) {
-            await attachTimezones([changed], deps.timezoneFetch ?? options.timezoneFetch, true).catch(() => {});
-          }
-          stored.proxy = nextProxy;
-          delete stored.proxyError;
-          if (!stored.timezoneManual && changed.timezone) {
-            stored.timezone = changed.timezone;
-            if (changed.locale) stored.locale = changed.locale;
-            syncFirefoxTimezone(stored);
-          }
-          store.upsertProfile(stored);
-          assigned++;
+          const resultIndex = results.length;
           results.push({ profileId: target.id, name: target.name, status: "updated", proxy: proxyDisplaySummary(nextProxy) });
+          const geoInput = !stored.timezoneManual
+            ? { proxy: nextProxy, timezone: "", locale: stored.locale }
+            : undefined;
+          if (geoInput) geoBatch.push(geoInput);
+          planned.push({ resultIndex, target, stored, nextProxy, geoInput });
         } catch (error) {
           failed++;
           results.push({
@@ -785,6 +886,36 @@ export async function handleProxyPoolRequest(
             reason: sanitizeSubscriptionError(error),
           });
         }
+      }
+
+      if (geoBatch.length > 0) {
+        await attachTimezones(geoBatch, deps.timezoneFetch ?? options.timezoneFetch, true).catch(() => {});
+      }
+
+      const toSave: Profile[] = [];
+      for (const item of planned) {
+        try {
+          const updated: Profile = { ...item.stored, proxy: item.nextProxy };
+          delete updated.proxyError;
+          if (!updated.timezoneManual && item.geoInput?.timezone) {
+            updated.timezone = item.geoInput.timezone;
+            if (item.geoInput.locale) updated.locale = item.geoInput.locale;
+            syncFirefoxTimezone(updated);
+          }
+          toSave.push(updated);
+        } catch (error) {
+          failed++;
+          results[item.resultIndex] = {
+            profileId: item.target.id,
+            name: item.target.name,
+            status: "failed",
+            reason: sanitizeSubscriptionError(error),
+          };
+        }
+      }
+      if (toSave.length > 0) {
+        store.upsertProfiles(toSave);
+        assigned += toSave.length;
       }
 
       return noStoreJson({ ok: true, assigned, skipped, failed, skippedFailedNodes, results });
@@ -801,7 +932,7 @@ export async function handleProxyPoolRequest(
 
 /** A stable name for one proxy that shows neither its address nor its login. */
 export function proxyId(proxy: ProxySpec): string {
-  return createHash("sha256").update(proxyIdentityKey(proxy)).digest("hex").slice(0, 32);
+  return new Bun.CryptoHasher("sha256").update(proxyIdentityKey(proxy)).digest("hex").slice(0, 32);
 }
 
 export const poolKey = (id: string) => `pool:${id}`;
@@ -845,15 +976,14 @@ export function savedProxyViews(store: ProfileStore): SavedProxyView[] {
 
 /** The profiles whose proxy failed its last check, from saved results only: no network use. */
 export function proxyHealth(store: ProfileStore, cloud: boolean): ProxyHealth {
-  const saved = store.listProxyChecks();
   const profiles: ProxyHealth["profiles"] = {};
-  const note = (profileId: string, id: string | undefined) => {
-    const check = id ? saved.get(id) : undefined;
-    if (!id || !check || check.status === "working") return;
-    profiles[profileId] = { status: check.status, ...(check.reason ? { reason: check.reason } : {}), proxy: id.slice(0, 12), checkedAt: check.checkedAt };
-  };
-  // Cloud: the proxies as Cloud listed them last. Local: the profiles on this computer, which are always current.
-  if (cloud) for (const [profileId, id] of store.listProxyCheckProfiles()) note(profileId, id);
-  else for (const [profileId, profile] of store.listRosterFields()) note(profileId, profile.proxy && !profile.proxyError ? proxyId(profile.proxy) : undefined);
+  for (const row of store.listProxyHealthRows(cloud)) {
+    profiles[row.profileId] = {
+      status: row.status,
+      ...(row.reason ? { reason: row.reason } : {}),
+      proxy: row.proxy,
+      checkedAt: row.checkedAt,
+    };
+  }
   return { ok: true, profiles, saved: store.countPoolProxies() };
 }

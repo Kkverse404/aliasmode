@@ -1058,6 +1058,7 @@ export class Launcher {
   private ensureSearchProviderFn?: SearchProviderEnsurer;
   private captureFingerprintFn: (ws: string) => Promise<FingerprintSample | null>;
   private lookupExitLocationFn?: (proxy: ProxySpec) => Promise<ExitLocation | null>;
+  private usesDefaultExitLookup: boolean;
   private readSessionFn: typeof readSessionInSubprocess;
   private readChromiumSessionCookiesFn: typeof readChromiumSessionCookies;
   private applySessionFn: typeof applySessionToEndpoint;
@@ -1185,6 +1186,7 @@ export class Launcher {
     this.setCookiesFn = opts.setCookies ?? defaultSetCookies;
     this.ensureSearchProviderFn = opts.ensureSearchProvider;
     this.captureFingerprintFn = opts.captureFingerprint ?? ((ws) => captureFingerprint(ws));
+    this.usesDefaultExitLookup = !opts.lookupExitLocation && !this.unsafeDisableIdentityGates;
     this.lookupExitLocationFn = opts.lookupExitLocation ?? (this.unsafeDisableIdentityGates ? undefined : (proxy) => lookupProxyExitLocation(proxy));
     this.readSessionFn = opts.readSession ?? readSessionInSubprocess;
     this.readChromiumSessionCookiesFn = opts.readChromiumSessionCookies ?? readChromiumSessionCookies;
@@ -2371,144 +2373,173 @@ export class Launcher {
     const earlyBinary = profile.engine === "firefox" ? undefined : this.verifyConfiguredBinary(false, binaryKind(profile));
     earlyBinary?.catch(() => {});
     const proxy = profile.proxy;
-    const lookupExit = () => proxy && this.lookupExitLocationFn ? this.lookupExitLocationFn(proxy).catch(() => null) : Promise.resolve(null);
-    let exit = await lookupExit();
-    const needsExitIp = !!proxy && (profile.engine === "firefox" || this.chromiumWebRtcIp(profile));
-    const needsExitTimezone = !!proxy && !!this.lookupExitLocationFn && !profile.timezoneManual && (!profile.timezone || profile.timezone === this.hostTimezone);
-    // Without the exit IP, WebRTC behind the proxy finds no address at all, which a real browser
-    // never shows, and a timezone that is still this computer's would show next to the proxy's IP.
-    // A slow lookup gets more time through the proxy; a failed one is asked again after a minute.
-    if ((needsExitIp && !exit?.ip) || (needsExitTimezone && !exit?.timezone)) exit = await lookupExit();
-    if (exit?.timezone && exit.timezone !== profile.timezone && !profile.timezoneManual) {
-      const unchanged = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy exit lookup");
-      const updated = { ...unchanged, timezone: exit.timezone, locale: localeAfterProxyExit(unchanged, exit) };
-      syncFirefoxTimezone(updated);
-      this.store.upsertProfile(updated);
-      profile = this.store.getProfile(profileId)!;
-      profileSnapshot = JSON.stringify(profile);
-      this.log(`profile ${profileId} timezone set to ${exit.timezone}${profile.locale !== unchanged.locale ? ` and language to ${profile.locale}` : ""} from its proxy exit`);
-    }
-    // Still no answer: the browser opens, and the user is told.
-    if (needsExitTimezone && !exit?.timezone) this.startWarnings.set(profileId, PROXY_TIMEZONE_WARNING);
-    if (profile.engine === "firefox") {
-      return this.startFreshFirefox(profile, startupUrls, opts, pendingSession, exit);
-    }
-    const webRtcIp = this.chromiumWebRtcIp(profile) ? this.webRtcExitIp(profile, exit) : undefined;
-    const geolocation = profile.chromiumRuntime && chromiumHasExitSwitches(this.hostPlatform) ? this.exitGeolocation(profile, exit) : undefined;
-    // Without the fonts of its OS, the browser shows this computer's fonts in place of them.
-    const fontPack = this.fontPack(profile);
-    let fontconfigFile = fontPack
-      ? chromiumFontconfigFile(await this.installFontPack(fontPack), process.env.FONTCONFIG_FILE || undefined)
-      : undefined;
-
-    // A fresh generation is never spawned until the configured executable has
-    // been canonicalized and matched byte-for-byte against the deployment pin.
-    let verifiedBinary: { path: string; sha256: string };
+    // Start the profile's loopback proxy relay ONCE before exit lookup so both the GeoIP lookup
+    // and the launched browser share the same Mihomo/TCP relay instead of starting & killing twice.
+    let prestartedRelay: { relay: ProxyRelay; proxyKey: string } | undefined;
     try {
-      verifiedBinary = await (earlyBinary ?? this.verifyConfiguredBinary(false, binaryKind(profile)));
-    } catch (error) {
-      if (error instanceof BrowserLaunchError) throw error;
-      throw new BrowserLaunchError("binary_verification");
-    }
-    const launchBinaryPath = verifiedBinary.path;
-    const softwareHost = await this.softwareHost(profile, "chromium", launchBinaryPath);
-    if (softwareHost && this.hostPlatform === "linux") fontconfigFile = this.textBucketFontconfig(profile);
-
-    const userDataDir = this.userDataDir(profileId);
-    const existingUserDataDir = existsSync(userDataDir);
-    let personaDigest = this.launchPersonaDigest(profile, verifiedBinary.sha256, headless);
-    let persona = launchPersona(profile);
-    mkdirSync(userDataDir, { recursive: true });
-
-    // A directory that did not exist before this launch cannot have a foreign
-    // process holding it. Existing profile directories still require the exact
-    // scan before any repair or cleanup touches their files.
-    if (existingUserDataDir) await this.reapForeignProfileDirHolders(profileId, userDataDir);
-
-    // Windows Chromium deletes every cookie it cannot decrypt and writes a new key. A Local
-    // profile has no other copy of them, so keep a copy and stop. Cloud opens and a pending session
-    // bundle restore their own copy.
-    if (this.hostPlatform === "win32" && opts.restoreLocalSession !== false && !pendingSession
-      && existsSync(join(userDataDir, "Default", "Network", "Cookies")) && !await this.nativeSessionReadable(profileId)) {
-      const backup = backupUnreadableCookies(userDataDir);
-      this.log(`start ${profileId} stopped: this Windows account cannot read its cookie key; copy saved in ${backup}`);
-      throw new BrowserLaunchError("preflight", "cookie_key_unreadable");
-    }
-
-    const nativeRestoreRequested = !pendingSession && opts.restoreLastSession !== false;
-    let searchBootstrapRevision: number | undefined;
-
-    // Repair a corrupt Preferences before launch. A previous unclean exit (force-kill
-    // mid-write, or two Chromes racing the same persistent dir when a browser leaked)
-    // can leave Default/Preferences unparseable — Chromium then pops a modal "Your
-    // preferences can not be read" dialog that BLOCKS the page, so automation login hangs
-    // and the rotated session never saves. Resetting only the corrupt prefs lets Chromium
-    // regenerate defaults; the login session is untouched (cookies live in
-    // Default/Network/Cookies, the cookie-encryption key in the root Local State).
-    await this.cacheClears.get(profileId);
-    await this.repairCorruptPrefs(profileId);
-
-    // …and clear the OTHER leftovers an unclean exit leaves behind, which repairCorruptPrefs
-    // doesn't cover: a stale Singleton lock (the next Chrome stalls trying to hand off to the
-    // dead singleton — the same SingletonLock hazard killByPid guards against) and a "Crashed"
-    // exit marker (valid JSON, so repairCorruptPrefs keeps it, but it surfaces a session-restore
-    // prompt over the automated page). Without this, a profile whose browser was force-killed on
-    // a hung reconnect comes up WEDGED every launch, so every reconnect on it hangs — which then
-    // force-kills it again: a self-perpetuating loop. Only runs on the fresh-launch path, where
-    // aliasmode has already established no live browser holds this profile, so these ARE leftovers.
-    // resetStorage gates the crash-corruption storage reset for THIS launch (default true for direct
-    // callers; remote mode passes false when the bundle it's about to inject can't restore the login —
-    // e.g. a first-migration Telegram open with no hub session — so we never wipe the only local auth).
-    await this.clearStaleProfileState(profileId, opts.resetStorage ?? true);
-
-    // Only existence is inspected. Chromium owns the opaque session bytes. Check
-    // after stale-state cleanup because remote recovery can delete those files.
-    const nativeSessionAvailable = nativeRestoreRequested && this.hasNativeSessionArtifacts(userDataDir);
-    const restoreLastSession = nativeSessionAvailable;
-
-    if (profile.proxy) await this.persistWebRtcPolicyPreference(profileId);
-    await this.persistImagesPreference(profileId, !!profile.blockMedia);
-
-    // Identity bookmark (#2): `<name> · #<serial>` on a visible bookmark bar, pointing at the card.
-    if (SESSION_LAUNCH) {
-      await writeIdentityBookmark(
-        userDataDir,
-        `${profile.name || "profile"} · #${profileDisplayNo(profile.customNo, this.store.getSerial(profileId)) ?? "?"}`,
-        profileCardUrl(profileId),
-      );
-    }
-
-    const port = allocatePort({
-      ...this.portRange,
-      inUse: this.liveReserved,
-      ...(this.portProbeFn ? { probe: this.portProbeFn } : {}),
-    });
-    this.liveReserved.add(port);
-
-    let proc: SpawnedProcess | undefined;
-    let spawnAttempted = false;
-    let relayPort: number | undefined;
-    let launchStartedAt = Date.now();
-    try {
-      // Bring up the loopback HTTP/auth-or-SOCKS bridge before launch. Started
-      // here (inside the try) so a later failure rolls it back too.
-      if (needsProxyRelay(profile)) {
-        const p = profile.proxy!;
-        let relay: ProxyRelay;
+      if (this.usesDefaultExitLookup && proxy && needsProxyRelay(profile)) {
         try {
-          relay = await startProxyRelayForSpec(p, { log: (m) => this.log(m) });
+          const relay = await startProxyRelayForSpec(proxy, { log: (m) => this.log(m) });
+          prestartedRelay = { relay, proxyKey: proxyIdentityKey(proxy) };
         } catch {
-          throw new BrowserLaunchError("relay_setup");
+          // Leave prestartedRelay undefined so relay_setup reports the exact launch error below.
         }
-        // Defensive cleanup for a stale in-memory relay whose launch row was
-        // removed before this fresh start. Never overwrite the only reference to
-        // a listening server/socket set.
-        this.closeRelay(profileId);
-        this.relays.set(profileId, relay);
-        relayPort = relay.port;
-        this.log(`proxy relay ready for ${profileId}`);
-        profile = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy relay startup");
       }
+      const lookupExit = () => {
+        if (!proxy || !this.lookupExitLocationFn) return Promise.resolve(null);
+        if (this.usesDefaultExitLookup && prestartedRelay) {
+          return lookupProxyExitLocation(proxy, { relayPort: prestartedRelay.relay.port }).catch(() => null);
+        }
+        return this.lookupExitLocationFn(proxy).catch(() => null);
+      };
+      let exit = await lookupExit();
+      const needsExitIp = !!proxy && (profile.engine === "firefox" || this.chromiumWebRtcIp(profile));
+      const needsExitTimezone = !!proxy && !!this.lookupExitLocationFn && !profile.timezoneManual && (!profile.timezone || profile.timezone === this.hostTimezone);
+      // Without the exit IP, WebRTC behind the proxy finds no address at all, which a real browser
+      // never shows, and a timezone that is still this computer's would show next to the proxy's IP.
+      // A slow lookup gets more time through the proxy; a failed one is asked again after a minute.
+      if ((needsExitIp && !exit?.ip) || (needsExitTimezone && !exit?.timezone)) exit = await lookupExit();
+      if (exit?.timezone && exit.timezone !== profile.timezone && !profile.timezoneManual) {
+        const unchanged = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy exit lookup");
+        const updated = { ...unchanged, timezone: exit.timezone, locale: localeAfterProxyExit(unchanged, exit) };
+        syncFirefoxTimezone(updated);
+        this.store.upsertProfile(updated);
+        profile = this.store.getProfile(profileId)!;
+        profileSnapshot = JSON.stringify(profile);
+        this.log(`profile ${profileId} timezone set to ${exit.timezone}${profile.locale !== unchanged.locale ? ` and language to ${profile.locale}` : ""} from its proxy exit`);
+      }
+      // Still no answer: the browser opens, and the user is told.
+      if (needsExitTimezone && !exit?.timezone) this.startWarnings.set(profileId, PROXY_TIMEZONE_WARNING);
+      if (profile.engine === "firefox") {
+        const handedRelay = prestartedRelay;
+        prestartedRelay = undefined;
+        return await this.startFreshFirefox(profile, startupUrls, opts, pendingSession, exit, handedRelay);
+      }
+      const webRtcIp = this.chromiumWebRtcIp(profile) ? this.webRtcExitIp(profile, exit) : undefined;
+      const geolocation = profile.chromiumRuntime && chromiumHasExitSwitches(this.hostPlatform) ? this.exitGeolocation(profile, exit) : undefined;
+      // Without the fonts of its OS, the browser shows this computer's fonts in place of them.
+      const fontPack = this.fontPack(profile);
+      let fontconfigFile = fontPack
+        ? chromiumFontconfigFile(await this.installFontPack(fontPack), process.env.FONTCONFIG_FILE || undefined)
+        : undefined;
+
+      // A fresh generation is never spawned until the configured executable has
+      // been canonicalized and matched byte-for-byte against the deployment pin.
+      let verifiedBinary: { path: string; sha256: string };
+      try {
+        verifiedBinary = await (earlyBinary ?? this.verifyConfiguredBinary(false, binaryKind(profile)));
+      } catch (error) {
+        if (error instanceof BrowserLaunchError) throw error;
+        throw new BrowserLaunchError("binary_verification");
+      }
+      const launchBinaryPath = verifiedBinary.path;
+      const softwareHost = await this.softwareHost(profile, "chromium", launchBinaryPath);
+      if (softwareHost && this.hostPlatform === "linux") fontconfigFile = this.textBucketFontconfig(profile);
+
+      const userDataDir = this.userDataDir(profileId);
+      const existingUserDataDir = existsSync(userDataDir);
+      let personaDigest = this.launchPersonaDigest(profile, verifiedBinary.sha256, headless);
+      let persona = launchPersona(profile);
+      mkdirSync(userDataDir, { recursive: true });
+
+      // A directory that did not exist before this launch cannot have a foreign
+      // process holding it. Existing profile directories still require the exact
+      // scan before any repair or cleanup touches their files.
+      if (existingUserDataDir) await this.reapForeignProfileDirHolders(profileId, userDataDir);
+
+      // Windows Chromium deletes every cookie it cannot decrypt and writes a new key. A Local
+      // profile has no other copy of them, so keep a copy and stop. Cloud opens and a pending session
+      // bundle restore their own copy.
+      if (this.hostPlatform === "win32" && opts.restoreLocalSession !== false && !pendingSession
+        && existsSync(join(userDataDir, "Default", "Network", "Cookies")) && !await this.nativeSessionReadable(profileId)) {
+        const backup = backupUnreadableCookies(userDataDir);
+        this.log(`start ${profileId} stopped: this Windows account cannot read its cookie key; copy saved in ${backup}`);
+        throw new BrowserLaunchError("preflight", "cookie_key_unreadable");
+      }
+
+      const nativeRestoreRequested = !pendingSession && opts.restoreLastSession !== false;
+      let searchBootstrapRevision: number | undefined;
+
+      // Repair a corrupt Preferences before launch. A previous unclean exit (force-kill
+      // mid-write, or two Chromes racing the same persistent dir when a browser leaked)
+      // can leave Default/Preferences unparseable — Chromium then pops a modal "Your
+      // preferences can not be read" dialog that BLOCKS the page, so automation login hangs
+      // and the rotated session never saves. Resetting only the corrupt prefs lets Chromium
+      // regenerate defaults; the login session is untouched (cookies live in
+      // Default/Network/Cookies, the cookie-encryption key in the root Local State).
+      await this.cacheClears.get(profileId);
+      await this.repairCorruptPrefs(profileId);
+
+      // …and clear the OTHER leftovers an unclean exit leaves behind, which repairCorruptPrefs
+      // doesn't cover: a stale Singleton lock (the next Chrome stalls trying to hand off to the
+      // dead singleton — the same SingletonLock hazard killByPid guards against) and a "Crashed"
+      // exit marker (valid JSON, so repairCorruptPrefs keeps it, but it surfaces a session-restore
+      // prompt over the automated page). Without this, a profile whose browser was force-killed on
+      // a hung reconnect comes up WEDGED every launch, so every reconnect on it hangs — which then
+      // force-kills it again: a self-perpetuating loop. Only runs on the fresh-launch path, where
+      // aliasmode has already established no live browser holds this profile, so these ARE leftovers.
+      // resetStorage gates the crash-corruption storage reset for THIS launch (default true for direct
+      // callers; remote mode passes false when the bundle it's about to inject can't restore the login —
+      // e.g. a first-migration Telegram open with no hub session — so we never wipe the only local auth).
+      await this.clearStaleProfileState(profileId, opts.resetStorage ?? true);
+
+      // Only existence is inspected. Chromium owns the opaque session bytes. Check
+      // after stale-state cleanup because remote recovery can delete those files.
+      const nativeSessionAvailable = nativeRestoreRequested && this.hasNativeSessionArtifacts(userDataDir);
+      const restoreLastSession = nativeSessionAvailable;
+
+      if (profile.proxy) await this.persistWebRtcPolicyPreference(profileId);
+      await this.persistImagesPreference(profileId, !!profile.blockMedia);
+
+      // Identity bookmark (#2): `<name> · #<serial>` on a visible bookmark bar, pointing at the card.
+      if (SESSION_LAUNCH) {
+        await writeIdentityBookmark(
+          userDataDir,
+          `${profile.name || "profile"} · #${profileDisplayNo(profile.customNo, this.store.getSerial(profileId)) ?? "?"}`,
+          profileCardUrl(profileId),
+        );
+      }
+
+      const port = allocatePort({
+        ...this.portRange,
+        inUse: this.liveReserved,
+        ...(this.portProbeFn ? { probe: this.portProbeFn } : {}),
+      });
+      this.liveReserved.add(port);
+
+      let proc: SpawnedProcess | undefined;
+      let spawnAttempted = false;
+      let relayPort: number | undefined;
+      let launchStartedAt = Date.now();
+      try {
+        // Bring up the loopback HTTP/auth-or-SOCKS bridge before launch. Started
+        // here (inside the try) so a later failure rolls it back too.
+        if (needsProxyRelay(profile)) {
+          const p = profile.proxy!;
+          let relay: ProxyRelay;
+          if (prestartedRelay && prestartedRelay.proxyKey === proxyIdentityKey(p)) {
+            relay = prestartedRelay.relay;
+            prestartedRelay = undefined;
+          } else {
+            if (prestartedRelay) {
+              prestartedRelay.relay.close();
+              prestartedRelay = undefined;
+            }
+            try {
+              relay = await startProxyRelayForSpec(p, { log: (m) => this.log(m) });
+            } catch {
+              throw new BrowserLaunchError("relay_setup");
+            }
+          }
+          // Defensive cleanup for a stale in-memory relay whose launch row was
+          // removed before this fresh start. Never overwrite the only reference to
+          // a listening server/socket set.
+          this.closeRelay(profileId);
+          this.relays.set(profileId, relay);
+          relayPort = relay.port;
+          this.log(`proxy relay ready for ${profileId}`);
+          profile = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy relay startup");
+        }
       const args = this.buildArgs(
         profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession, webRtcIp, opts.keepAliveWithoutWindows, geolocation,
         softwareHost,
@@ -2878,6 +2909,9 @@ export class Launcher {
       }
       throw err;
     }
+    } finally {
+      prestartedRelay?.relay.close();
+    }
   }
 
   private async startFreshFirefox(
@@ -2886,7 +2920,10 @@ export class Launcher {
     opts: LaunchStartOptions,
     pendingSession: string | null,
     exit: ExitLocation | null,
+    prestartedRelay?: { relay: ProxyRelay; proxyKey: string },
   ): Promise<LaunchStartResult> {
+    let unusedPrestartedRelay = prestartedRelay;
+    try {
     const profileId = profile.id;
     const headless = opts.headless ?? this.headless;
     let snapshot = JSON.stringify(profile);
@@ -2951,10 +2988,19 @@ export class Launcher {
       if (needsProxyRelay(profile)) {
         const proxy = profile.proxy!;
         let relay: ProxyRelay;
-        try {
-          relay = await startProxyRelayForSpec(proxy, { log: (m) => this.log(m) });
-        } catch {
-          throw new BrowserLaunchError("relay_setup");
+        if (unusedPrestartedRelay && unusedPrestartedRelay.proxyKey === proxyIdentityKey(proxy)) {
+          relay = unusedPrestartedRelay.relay;
+          unusedPrestartedRelay = undefined;
+        } else {
+          if (unusedPrestartedRelay) {
+            unusedPrestartedRelay.relay.close();
+            unusedPrestartedRelay = undefined;
+          }
+          try {
+            relay = await startProxyRelayForSpec(proxy, { log: (m) => this.log(m) });
+          } catch {
+            throw new BrowserLaunchError("relay_setup");
+          }
         }
         this.closeRelay(profileId);
         this.relays.set(profileId, relay);
@@ -3084,6 +3130,9 @@ export class Launcher {
         forgetFirefoxOwner(owner);
       }
       throw error;
+    }
+    } finally {
+      unusedPrestartedRelay?.relay.close();
     }
   }
 
@@ -5067,6 +5116,7 @@ export class Launcher {
       (reason) => { if (reason) spawn.failure = reason; },
       () => {},
     );
+    let pollDelayMs = 15;
     while (Date.now() < deadline) {
       try {
         const res = await this.fetchFn(url);
@@ -5084,7 +5134,8 @@ export class Launcher {
       if (spawn.failure) {
         throw new BrowserLaunchError("process_spawn");
       }
-      await sleep(250);
+      await sleep(pollDelayMs);
+      pollDelayMs = pollDelayMs < 30 ? 30 : 50;
     }
     throw new BrowserLaunchError("cdp_readiness");
   }

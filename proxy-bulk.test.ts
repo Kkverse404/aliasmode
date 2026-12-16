@@ -26,7 +26,7 @@ test("folder selection covers the full inventory and retry IDs intersect its sco
   expect(selectProxyProfiles(profiles, { groups: [] })).toEqual([]);
 });
 
-test("8,000 profiles across nine folders check each unique proxy once with four workers", async () => {
+test("8,000 profiles across nine folders check each unique proxy once with sixteen workers", async () => {
   const profiles = Array.from({ length: 8000 }, (_, index) => profile(`p${index}`, `folder${index % 9}`, {
     proxy: { ...proxy, user: `user${index % 80}` },
   }));
@@ -43,7 +43,7 @@ test("8,000 profiles across nine folders check each unique proxy once with four 
   });
   expect(calls).toBe(80);
   expect(directCalls).toBe(1);
-  expect(peak).toBe(4);
+  expect(peak).toBe(16);
   expect(events).toContainEqual({ type: "summary", selectedProfiles: 8000, uniqueProxies: 80, duplicatesSkipped: 7920 });
   const results = events.filter((e) => e.type === "check");
   expect(results).toHaveLength(80);

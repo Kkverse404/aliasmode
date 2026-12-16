@@ -1,6 +1,5 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { mkdirSync } from "node:fs";
 
 export type AppMode = "unconfigured" | "local" | "cloud";
 
@@ -73,6 +72,24 @@ export function legacyHubUrl(
   return config.mode === "unconfigured" ? env.HUB_URL : undefined;
 }
 
+interface CachedAppConfig {
+  config: AppConfig;
+  exists: boolean;
+  mtimeMs: number;
+  size: number;
+  checkedAt: number;
+}
+
+const APP_CONFIG_STAT_DEBOUNCE_MS = 250;
+const appConfigCache = new Map<string, CachedAppConfig>();
+
+function cloneAppConfig(config: AppConfig): AppConfig {
+  return {
+    ...config,
+    ...(config.installedPlugins ? { installedPlugins: [...config.installedPlugins] } : {}),
+  };
+}
+
 export class AppConfigStore {
   readonly path: string;
 
@@ -81,8 +98,35 @@ export class AppConfigStore {
   }
 
   read(): AppConfig {
-    if (!existsSync(this.path)) return { ...DEFAULT_CONFIG };
-    return parseAppConfig(JSON.parse(readFileSync(this.path, "utf8")));
+    const now = Date.now();
+    const cached = appConfigCache.get(this.path);
+    if (cached && now - cached.checkedAt < APP_CONFIG_STAT_DEBOUNCE_MS) {
+      return cloneAppConfig(cached.config);
+    }
+    const st = statSync(this.path, { throwIfNoEntry: false });
+    if (!st) {
+      appConfigCache.set(this.path, {
+        config: { ...DEFAULT_CONFIG },
+        exists: false,
+        mtimeMs: 0,
+        size: 0,
+        checkedAt: now,
+      });
+      return { ...DEFAULT_CONFIG };
+    }
+    if (cached && cached.exists && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      cached.checkedAt = now;
+      return cloneAppConfig(cached.config);
+    }
+    const parsed = parseAppConfig(JSON.parse(readFileSync(this.path, "utf8")));
+    appConfigCache.set(this.path, {
+      config: parsed,
+      exists: true,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      checkedAt: now,
+    });
+    return cloneAppConfig(parsed);
   }
 
   write(config: AppConfig): AppConfig {
@@ -91,7 +135,15 @@ export class AppConfigStore {
     const temporary = `${this.path}.tmp`;
     writeFileSync(temporary, `${JSON.stringify(normalized, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     renameSync(temporary, this.path);
-    return normalized;
+    const st = statSync(this.path, { throwIfNoEntry: false });
+    appConfigCache.set(this.path, {
+      config: normalized,
+      exists: Boolean(st),
+      mtimeMs: st?.mtimeMs ?? 0,
+      size: st?.size ?? 0,
+      checkedAt: Date.now(),
+    });
+    return cloneAppConfig(normalized);
   }
 
   setMode(mode: Exclude<AppMode, "unconfigured">, cloudUrl?: string): AppConfig {

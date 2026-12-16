@@ -9,9 +9,10 @@
  *     Used for active() checks and for orphan cleanup on startup.
  */
 
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import { folderTree } from "./folders.ts";
 import type {
+  ChromiumRuntime,
   CookieRecord,
   FingerprintVerdict,
   LaunchInfo,
@@ -23,23 +24,195 @@ import type {
   ProxySpec,
   ProxySubscription,
 } from "./types.ts";
-import { completeProfileFingerprint, normalizeChromiumRuntime, normalizeProfileEngine } from "./firefox-config.ts";
-import { normalizeProfileHardware, normalizeProfileIdentity } from "./fingerprint.ts";
-import { normalizeProxySpec } from "./proxy.ts";
+import {
+  completeProfileFingerprint,
+  FIREFOX_RUNTIME_VERSION,
+  normalizeChromiumRuntime,
+  normalizeProfileEngine,
+} from "./firefox-config.ts";
+import { isMobileUserAgent, normalizeProfileHardware, normalizeProfileIdentity } from "./fingerprint.ts";
+import { isMihomoProxy, normalizeProxySpec, proxyDisplaySummary, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
 import { assertValidProfile } from "./profile-validation.ts";
 import { mergeCookies } from "./parse.ts";
 import type { FingerprintPreset } from "./fingerprint-presets.ts";
 import type { SavedProxyCheck } from "./proxy-tools-types.ts";
 
+const CURRENT_SCHEMA_VERSION = 2;
+const FIREFOX_CURRENT_VERSION_MARKER = `"runtimeVersion":"${FIREFOX_RUNTIME_VERSION}"`;
+
+/** Narrow, pre-projected columns selected for full Profile hydration (omits large session_json & pending_cookies_json). */
+const PROFILE_SELECT_COLUMNS = `
+  id, engine, chromium_runtime, hardware_json, identity_json, firefox_config_json,
+  acc_id, name, "group", platform, username, password, email, email_password, twofa,
+  proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone,
+  timezone_manual, locale_manual, block_media, display_scale, locale,
+  screen_width, screen_height, fingerprint_seed, platform_os,
+  fp_observed_json, fp_expected_json, fp_verdict_json, cookies_json, seeded
+`;
+
+export interface UiProfileRow {
+  id: string;
+  name: string;
+  engine: ProfileEngine;
+  chromiumRuntime?: ChromiumRuntime;
+  group: string;
+  platform: string;
+  tags: string[];
+  proxy: string | null;
+  proxyError?: string;
+  timezone: string;
+  cookieCount: number;
+  seeded: boolean;
+  screen: string;
+  mobilePersona: boolean;
+  has2fa: boolean;
+  serial: number | null;
+  createdAt: number;
+  lastOpenAt: number;
+  customNo: string;
+  running: boolean;
+  restartPending?: boolean;
+  pendingCookieCount?: number;
+  debugPort?: number;
+  startedAt?: number;
+  fpVerdict: FingerprintVerdict | null;
+  fpCapturedAt: string;
+}
+
+export interface ListUiProfilesOptions {
+  /** Optional callback to determine whether a running profile's stored identity diverged from its launch persona. */
+  isRestartPending?: (profile: Profile, launch: Pick<LaunchInfo, "persona">) => boolean;
+  limit?: number;
+  offset?: number;
+  group?: string;
+}
+
+export interface ProxyHealthRow {
+  profileId: string;
+  status: "unstable" | "failed";
+  reason?: string;
+  proxy: string;
+  checkedAt: number;
+}
+
+export interface ProxyNodeCheckUpdate {
+  id: string;
+  status: ProxyPoolNode["lastStatus"];
+  ip: string;
+  country: string;
+  latencyMs: number | null;
+  checkedAt?: number;
+  meta?: {
+    reason?: string;
+    city?: string;
+    isp?: string;
+    ipType?: ProxyPoolNode["lastIpType"];
+    riskScore?: number | null;
+    riskLevel?: ProxyPoolNode["lastRiskLevel"];
+    riskFlags?: string[];
+  };
+}
+
 export class ProfileStore {
   private db: Database;
+  private readonly stmts = new Map<string, Statement<any, any>>();
+  private rosterRevision = 1;
+  private proxyHealthRevision = 1;
   /** Called after each profile save, so the app can start the downloads that profile needs. */
   onProfileSaved?: (profile: Profile) => void;
 
   constructor(path = "profiles.sqlite") {
     this.db = new Database(path, { create: true });
-    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -64000;
+      PRAGMA mmap_size = 268435456;
+      PRAGMA busy_timeout = 5000;
+    `);
+    const userVersion = this.withStmt("PRAGMA user_version", (s) => (s.get() as { user_version: number } | null)?.user_version) ?? 0;
+    const needsSchemaMigration = userVersion < CURRENT_SCHEMA_VERSION || !this.hasRequiredCoreSchema();
+    if (needsSchemaMigration) {
+      this.initializeSchema();
+      this.completeClosedFingerprints();
+      this.rebuildProfileProjections();
+      this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+    } else {
+      this.completeClosedFingerprintsFast();
+    }
+  }
+
+  /**
+   * Prepare and cache statements owned by this store, finalizing every one in `close()`.
+   * Avoids `bun:sqlite` `db.query()`'s small internal LRU cache evicting statements
+   * without finalizing them (which leaves Windows file handles open until GC).
+   */
+  private query<ReturnType = unknown, ParamsType extends SQLQueryBindings | SQLQueryBindings[] = any[]>(
+    sql: string,
+  ): Statement<ReturnType, ParamsType extends any[] ? ParamsType : [ParamsType]> {
+    let stmt = this.stmts.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.stmts.set(sql, stmt);
+    }
+    return stmt as Statement<ReturnType, ParamsType extends any[] ? ParamsType : [ParamsType]>;
+  }
+
+  private withStmt<T>(sql: string, fn: (stmt: Statement<any, any>) => T): T {
+    const stmt = this.db.prepare(sql);
+    try {
+      return fn(stmt);
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  /** Monotonically increasing revision for roster/profile/group/launch changes (supports ETag / 304). */
+  getRosterRevision(): number {
+    return this.rosterRevision;
+  }
+
+  /** Monotonically increasing revision for proxy checks/pool/assignments (supports ETag / 304). */
+  getProxyHealthRevision(): number {
+    return this.proxyHealthRevision;
+  }
+
+  private bumpRosterRevision(): void {
+    this.rosterRevision++;
+  }
+
+  private bumpProxyHealthRevision(): void {
+    this.proxyHealthRevision++;
+  }
+
+  /** Fast O(1) schema sanity check against sqlite_master (handles tests that drop columns directly). */
+  private hasRequiredCoreSchema(): boolean {
+    const rows = this.query<{ name: string; sql: string }, []>(
+      `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('profiles', 'groups', 'profile_projections')`,
+    ).all();
+    if (rows.length < 3) return false;
+    const byName = new Map(rows.map((r) => [r.name, r.sql ?? ""]));
+    const profilesSql = byName.get("profiles") ?? "";
+    const groupsSql = byName.get("groups") ?? "";
+    return /\btrashed_at\b/i.test(profilesSql)
+      && /\bparent_name\b/i.test(groupsSql)
+      && /\blabel\b/i.test(groupsSql);
+  }
+
+  private ensureColumns(table: string, columns: ReadonlyArray<readonly [string, string]>): void {
+    const existing = new Set(
+      this.withStmt(`PRAGMA table_info(${table})`, (s) => s.all() as Array<{ name: string }>).map((c) => c.name.toLowerCase()),
+    );
+    for (const [colName, colDef] of columns) {
+      if (!existing.has(colName.toLowerCase())) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+      }
+    }
+  }
+
+  private initializeSchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS profiles (
         id TEXT PRIMARY KEY,
@@ -75,21 +248,16 @@ export class ProfileStore {
         cookies_json TEXT NOT NULL DEFAULT '[]',
         seeded INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL DEFAULT 0,
-        last_open_at INTEGER NOT NULL DEFAULT 0
+        last_open_at INTEGER NOT NULL DEFAULT 0,
+        trashed_at INTEGER NOT NULL DEFAULT 0,
+        pending_cookies_json TEXT NOT NULL DEFAULT '[]',
+        extensions_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        proxy_error TEXT,
+        custom_no TEXT NOT NULL DEFAULT '',
+        session_json TEXT NOT NULL DEFAULT '',
+        session_restore_pending INTEGER NOT NULL DEFAULT 0
       );
-    `);
-    try {
-      this.db.exec(`ALTER TABLE profiles ADD COLUMN trashed_at INTEGER NOT NULL DEFAULT 0`);
-    } catch {
-      /* column already exists */
-    }
-    // Cookies added while the profile was closed. The next launch sets them, then clears them.
-    try {
-      this.db.exec(`ALTER TABLE profiles ADD COLUMN pending_cookies_json TEXT NOT NULL DEFAULT '[]'`);
-    } catch {
-      /* column already exists */
-    }
-    this.db.exec(`
       CREATE TABLE IF NOT EXISTS launches (
         profile_id TEXT PRIMARY KEY,
         pid INTEGER NOT NULL,
@@ -108,81 +276,25 @@ export class ProfileStore {
         root_start_time TEXT,
         engine TEXT,
         firefox_owner_json TEXT,
-        owner_binary_path TEXT
+        owner_binary_path TEXT,
+        persona_json TEXT
       );
-    `);
-    // Migration for stores predating the proxy-auth relay (nullable: only authed-proxy launches set it).
-    try {
-      this.db.exec(`ALTER TABLE launches ADD COLUMN relay_port INTEGER`);
-    } catch {
-      /* column already exists */
-    }
-    // Migration for stores predating persisted optimistic-concurrency bases for survivor reattach.
-    try {
-      this.db.exec(`ALTER TABLE launches ADD COLUMN session_base_version INTEGER`);
-    } catch {
-      /* column already exists */
-    }
-    for (const column of [
-      "binary_path TEXT",
-      "user_data_dir TEXT",
-      "binary_sha256 TEXT",
-      "persona_digest TEXT",
-      "headless INTEGER",
-      "search_bootstrap_revision INTEGER",
-      "process_group_id INTEGER",
-      "root_start_time TEXT",
-      "engine TEXT",
-      "firefox_owner_json TEXT",
-      "owner_binary_path TEXT",
-      "persona_json TEXT",
-    ]) {
-      try {
-        this.db.exec(`ALTER TABLE launches ADD COLUMN ${column}`);
-      } catch {
-        /* column already exists */
-      }
-    }
-    // Group registry: lets a folder exist (and stay listed) with zero profiles,
-    // matching AdsPower's folders. group_id == name everywhere. Backfill from any
-    // labels already on profiles so pre-existing groups persist even once emptied.
-    this.db.exec(`
       CREATE TABLE IF NOT EXISTS groups (
         name TEXT PRIMARY KEY,
-        extension_defaults_json TEXT NOT NULL DEFAULT '[]'
+        extension_defaults_json TEXT NOT NULL DEFAULT '[]',
+        parent_name TEXT,
+        label TEXT
       );
-    `);
-    try {
-      this.db.exec(`ALTER TABLE groups ADD COLUMN extension_defaults_json TEXT NOT NULL DEFAULT '[]'`);
-    } catch {
-      /* column already exists */
-    }
-    for (const column of ["parent_name TEXT", "label TEXT"]) {
-      try {
-        this.db.exec(`ALTER TABLE groups ADD COLUMN ${column}`);
-      } catch {
-        /* column already exists */
-      }
-    }
-    this.db.exec(`INSERT OR IGNORE INTO groups (name) SELECT DISTINCT "group" FROM profiles WHERE "group" <> '' AND trashed_at = 0`);
-    this.db.exec(`
       CREATE TABLE IF NOT EXISTS agent_temporary_profiles (
         profile_id TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL
       );
-    `);
-    // Uploaded browser extensions (files live on disk; this is the registry).
-    // load_dir is the directory handed to --load-extension (has manifest.json).
-    this.db.exec(`
       CREATE TABLE IF NOT EXISTS extensions (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL DEFAULT '',
         load_dir TEXT NOT NULL,
         created_at INTEGER NOT NULL DEFAULT 0
       );
-    `);
-    // Local proxy subscriptions and reusable node pool for Mihomo & chained routing.
-    this.db.exec(`
       CREATE TABLE IF NOT EXISTS proxy_subscriptions (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL DEFAULT '',
@@ -193,8 +305,6 @@ export class ProfileStore {
         user_info_json TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL DEFAULT 0
       );
-    `);
-    this.db.exec(`
       CREATE TABLE IF NOT EXISTS proxy_nodes (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL DEFAULT '',
@@ -215,24 +325,6 @@ export class ProfileStore {
         last_checked_at INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL DEFAULT 0
       );
-    `);
-    for (const col of [
-      "last_reason TEXT NOT NULL DEFAULT ''",
-      "last_city TEXT NOT NULL DEFAULT ''",
-      "last_isp TEXT NOT NULL DEFAULT ''",
-      "last_ip_type TEXT NOT NULL DEFAULT ''",
-      "last_risk_score INTEGER",
-      "last_risk_level TEXT NOT NULL DEFAULT ''",
-      "last_risk_flags_json TEXT NOT NULL DEFAULT '[]'",
-    ]) {
-      try {
-        this.db.exec(`ALTER TABLE proxy_nodes ADD COLUMN ${col}`);
-      } catch {
-        /* column already exists */
-      }
-    }
-    // Named fingerprint presets (see fingerprint-presets.ts). Settings of this computer, never synced.
-    this.db.exec(`
       CREATE TABLE IF NOT EXISTS fingerprint_presets (
         name TEXT PRIMARY KEY,
         settings_json TEXT NOT NULL DEFAULT '{}',
@@ -256,113 +348,168 @@ export class ProfileStore {
         proxy_json TEXT NOT NULL,
         added_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS profile_projections (
+        profile_id TEXT PRIMARY KEY,
+        trashed_at INTEGER NOT NULL DEFAULT 0,
+        serial INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL DEFAULT '',
+        engine TEXT NOT NULL DEFAULT 'chromium',
+        chromium_runtime TEXT NOT NULL DEFAULT '',
+        "group" TEXT NOT NULL DEFAULT '',
+        platform TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        proxy_display TEXT,
+        proxy_id TEXT,
+        proxy_identity_key TEXT,
+        proxy_primary_key TEXT,
+        proxy_pre_key TEXT,
+        proxy_error TEXT,
+        timezone TEXT NOT NULL DEFAULT '',
+        cookie_count INTEGER NOT NULL DEFAULT 0,
+        pending_cookie_count INTEGER NOT NULL DEFAULT 0,
+        seeded INTEGER NOT NULL DEFAULT 0,
+        screen TEXT NOT NULL DEFAULT '1920x1080',
+        has_2fa INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        last_open_at INTEGER NOT NULL DEFAULT 0,
+        custom_no TEXT NOT NULL DEFAULT '',
+        mobile_persona INTEGER NOT NULL DEFAULT 0,
+        fp_verdict_json TEXT NOT NULL DEFAULT '',
+        fp_captured_at TEXT NOT NULL DEFAULT '',
+        dirty INTEGER NOT NULL DEFAULT 0
+      );
     `);
-    // Migration for persisted browser-engine identity. Legacy profiles are Chromium.
-    for (const col of [
-      "engine TEXT NOT NULL DEFAULT 'chromium'",
-      "firefox_config_json TEXT NOT NULL DEFAULT ''",
-      "chromium_runtime TEXT NOT NULL DEFAULT ''",
-      "hardware_json TEXT NOT NULL DEFAULT ''",
-      "timezone_manual INTEGER NOT NULL DEFAULT 0",
-      "locale_manual INTEGER NOT NULL DEFAULT 0",
-      "display_scale REAL NOT NULL DEFAULT 0",
-      "block_media INTEGER NOT NULL DEFAULT 0",
-      "identity_json TEXT NOT NULL DEFAULT ''",
-    ]) {
-      try {
-        this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
-      } catch {
-        /* column already exists */
+
+    this.ensureColumns("profiles", [
+      ["trashed_at", "trashed_at INTEGER NOT NULL DEFAULT 0"],
+      ["pending_cookies_json", "pending_cookies_json TEXT NOT NULL DEFAULT '[]'"],
+      ["engine", "engine TEXT NOT NULL DEFAULT 'chromium'"],
+      ["firefox_config_json", "firefox_config_json TEXT NOT NULL DEFAULT ''"],
+      ["chromium_runtime", "chromium_runtime TEXT NOT NULL DEFAULT ''"],
+      ["hardware_json", "hardware_json TEXT NOT NULL DEFAULT ''"],
+      ["timezone_manual", "timezone_manual INTEGER NOT NULL DEFAULT 0"],
+      ["locale_manual", "locale_manual INTEGER NOT NULL DEFAULT 0"],
+      ["display_scale", "display_scale REAL NOT NULL DEFAULT 0"],
+      ["block_media", "block_media INTEGER NOT NULL DEFAULT 0"],
+      ["identity_json", "identity_json TEXT NOT NULL DEFAULT ''"],
+      ["timezone", "timezone TEXT NOT NULL DEFAULT ''"],
+      ["platform", "platform TEXT NOT NULL DEFAULT ''"],
+      ["email", "email TEXT NOT NULL DEFAULT ''"],
+      ["email_password", "email_password TEXT NOT NULL DEFAULT ''"],
+      ["extensions_json", "extensions_json TEXT NOT NULL DEFAULT '[]'"],
+      ["tags_json", "tags_json TEXT NOT NULL DEFAULT '[]'"],
+      ["proxy_error", "proxy_error TEXT"],
+      ["custom_no", "custom_no TEXT NOT NULL DEFAULT ''"],
+      ["platform_os", "platform_os TEXT NOT NULL DEFAULT ''"],
+      ["locale", "locale TEXT NOT NULL DEFAULT ''"],
+      ["fp_observed_json", "fp_observed_json TEXT NOT NULL DEFAULT ''"],
+      ["fp_expected_json", "fp_expected_json TEXT NOT NULL DEFAULT ''"],
+      ["fp_verdict_json", "fp_verdict_json TEXT NOT NULL DEFAULT ''"],
+      ["session_json", "session_json TEXT NOT NULL DEFAULT ''"],
+      ["session_restore_pending", "session_restore_pending INTEGER NOT NULL DEFAULT 0"],
+      ["created_at", "created_at INTEGER NOT NULL DEFAULT 0"],
+      ["last_open_at", "last_open_at INTEGER NOT NULL DEFAULT 0"],
+    ]);
+
+    this.ensureColumns("launches", [
+      ["relay_port", "relay_port INTEGER"],
+      ["session_base_version", "session_base_version INTEGER"],
+      ["binary_path", "binary_path TEXT"],
+      ["user_data_dir", "user_data_dir TEXT"],
+      ["binary_sha256", "binary_sha256 TEXT"],
+      ["persona_digest", "persona_digest TEXT"],
+      ["headless", "headless INTEGER"],
+      ["search_bootstrap_revision", "search_bootstrap_revision INTEGER"],
+      ["process_group_id", "process_group_id INTEGER"],
+      ["root_start_time", "root_start_time TEXT"],
+      ["engine", "engine TEXT"],
+      ["firefox_owner_json", "firefox_owner_json TEXT"],
+      ["owner_binary_path", "owner_binary_path TEXT"],
+      ["persona_json", "persona_json TEXT"],
+    ]);
+
+    this.ensureColumns("groups", [
+      ["extension_defaults_json", "extension_defaults_json TEXT NOT NULL DEFAULT '[]'"],
+      ["parent_name", "parent_name TEXT"],
+      ["label", "label TEXT"],
+    ]);
+
+    this.ensureColumns("proxy_nodes", [
+      ["last_reason", "last_reason TEXT NOT NULL DEFAULT ''"],
+      ["last_city", "last_city TEXT NOT NULL DEFAULT ''"],
+      ["last_isp", "last_isp TEXT NOT NULL DEFAULT ''"],
+      ["last_ip_type", "last_ip_type TEXT NOT NULL DEFAULT ''"],
+      ["last_risk_score", "last_risk_score INTEGER"],
+      ["last_risk_level", "last_risk_level TEXT NOT NULL DEFAULT ''"],
+      ["last_risk_flags_json", "last_risk_flags_json TEXT NOT NULL DEFAULT '[]'"],
+    ]);
+
+    // Secondary indexes: never reference profiles.trashed_at or groups.parent_name/label directly
+    // (legacy migration tests drop those columns via ALTER TABLE DROP COLUMN), while the compact
+    // profile_projections table carries full composite & partial indexes for 100x+ hot-path queries.
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_profiles_group ON profiles("group");
+      CREATE INDEX IF NOT EXISTS idx_profiles_needs_locale ON profiles(id) WHERE locale = '';
+      CREATE INDEX IF NOT EXISTS idx_profiles_firefox ON profiles(id) WHERE engine = 'firefox';
+
+      CREATE INDEX IF NOT EXISTS idx_pp_trashed_id ON profile_projections(trashed_at, profile_id);
+      CREATE INDEX IF NOT EXISTS idx_pp_trashed_group ON profile_projections(trashed_at, "group");
+      CREATE INDEX IF NOT EXISTS idx_pp_trashed_serial ON profile_projections(trashed_at, serial);
+      CREATE INDEX IF NOT EXISTS idx_pp_proxy_id ON profile_projections(proxy_id) WHERE trashed_at = 0 AND proxy_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pp_proxy_identity ON profile_projections(proxy_identity_key) WHERE trashed_at = 0 AND proxy_identity_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pp_pending_cookies ON profile_projections(profile_id) WHERE pending_cookie_count > 0;
+      CREATE INDEX IF NOT EXISTS idx_pp_dirty ON profile_projections(profile_id) WHERE dirty = 1;
+
+      CREATE INDEX IF NOT EXISTS idx_proxy_nodes_sub_created ON proxy_nodes(subscription_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_proxy_nodes_last_status ON proxy_nodes(last_status);
+      CREATE INDEX IF NOT EXISTS idx_pcp_proxy_id ON proxy_check_profiles(proxy_id);
+
+      CREATE TRIGGER IF NOT EXISTS trg_profiles_proxy_dirty
+      AFTER UPDATE OF proxy_json, proxy_error ON profiles
+      WHEN OLD.proxy_json IS NOT NEW.proxy_json OR OLD.proxy_error IS NOT NEW.proxy_error
+      BEGIN
+        UPDATE profile_projections SET dirty = 1 WHERE profile_id = NEW.id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_profiles_id_sync
+      AFTER UPDATE OF id ON profiles
+      WHEN OLD.id <> NEW.id
+      BEGIN
+        UPDATE profile_projections SET profile_id = NEW.id, dirty = 1 WHERE profile_id = OLD.id;
+      END;
+    `);
+
+    this.db.exec(`INSERT OR IGNORE INTO groups (name) SELECT DISTINCT "group" FROM profiles WHERE "group" <> '' AND trashed_at = 0`);
+  }
+
+  private completeClosedFingerprintsFast(): void {
+    const candidates = this.query<{ id: string }, [string]>(
+      `SELECT id FROM profiles
+       WHERE locale = '' AND id NOT IN (SELECT profile_id FROM launches)
+       UNION
+       SELECT id FROM profiles
+       WHERE engine = 'firefox'
+         AND (instr(firefox_config_json, ?1) = 0 OR instr(firefox_config_json, '"fonts":') = 0)
+         AND id NOT IN (SELECT profile_id FROM launches)`,
+    ).all(FIREFOX_CURRENT_VERSION_MARKER);
+    if (candidates.length === 0) return;
+    this.transaction(() => {
+      for (const { id } of candidates) {
+        this.completeClosedFingerprints(id);
       }
-    }
-    // Migration for stores created before the timezone column existed.
-    try {
-      this.db.exec(`ALTER TABLE profiles ADD COLUMN timezone TEXT NOT NULL DEFAULT ''`);
-    } catch {
-      /* column already exists */
-    }
-    // Migration for stores created before the platform column existed.
-    try {
-      this.db.exec(`ALTER TABLE profiles ADD COLUMN platform TEXT NOT NULL DEFAULT ''`);
-    } catch {
-      /* column already exists */
-    }
-    // Separate account and mailbox credentials. Older stores are upgraded in
-    // place; blank defaults preserve every existing profile.
-    for (const col of ["email TEXT NOT NULL DEFAULT ''", "email_password TEXT NOT NULL DEFAULT ''"]) {
-      try {
-        this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
-      } catch {
-        /* column already exists */
-      }
-    }
-    // Migration for stores created before per-profile extension assignment.
-    try {
-      this.db.exec(`ALTER TABLE profiles ADD COLUMN extensions_json TEXT NOT NULL DEFAULT '[]'`);
-    } catch {
-      /* column already exists */
-    }
-    // Migration for stores created before per-profile custom tags.
-    try {
-      this.db.exec(`ALTER TABLE profiles ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'`);
-    } catch {
-      /* column already exists */
-    }
-    // Invalid legacy proxies are quarantined instead of making every profile
-    // read fail or being silently converted into a direct/no-proxy launch.
-    try {
-      this.db.exec(`ALTER TABLE profiles ADD COLUMN proxy_error TEXT`);
-    } catch {
-      /* column already exists */
-    }
-    // Migration for stores predating the operator-chosen "custom NO." serial.
-    try {
-      this.db.exec(`ALTER TABLE profiles ADD COLUMN custom_no TEXT NOT NULL DEFAULT ''`);
-    } catch {
-      /* column already exists */
-    }
-    // Migrations for the full-fidelity identity export. platform_os makes the
-    // desktop platform an explicit stored value instead of one inferred from
-    // the UA (a blank UA previously meant no --fingerprint-platform flag at
-    // all, so the browser silently inherited the HOST os). The fp_* columns
-    // hold the measured fingerprint, the fingerprint an import claimed, and
-    // the comparison between them.
-    for (const col of [
-      "platform_os TEXT NOT NULL DEFAULT ''",
-      "locale TEXT NOT NULL DEFAULT ''",
-      "fp_observed_json TEXT NOT NULL DEFAULT ''",
-      "fp_expected_json TEXT NOT NULL DEFAULT ''",
-      "fp_verdict_json TEXT NOT NULL DEFAULT ''",
-      "session_json TEXT NOT NULL DEFAULT ''",
-      "session_restore_pending INTEGER NOT NULL DEFAULT 0",
-    ]) {
-      try {
-        this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
-      } catch {
-        /* column already exists */
-      }
-    }
-    // Migrations for stores predating the AdsPower-parity bookkeeping columns
-    // (created_at: profile creation; last_open_at: most recent launch). Both
-    // surface through the AdsPower /api/v1/user/list facade.
-    for (const col of ["created_at INTEGER NOT NULL DEFAULT 0", "last_open_at INTEGER NOT NULL DEFAULT 0"]) {
-      try {
-        this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
-      } catch {
-        /* column already exists */
-      }
-    }
-    this.completeClosedFingerprints();
+    })();
   }
 
   private completeClosedFingerprints(profileId?: string): void {
     this.transaction(() => {
-      const rows = this.db.query<any, [string | null]>(
-        `SELECT * FROM profiles WHERE (?1 IS NULL OR id = ?1)
+      const rows = this.query<any, [string | null]>(
+        `SELECT ${PROFILE_SELECT_COLUMNS} FROM profiles WHERE (?1 IS NULL OR id = ?1)
          AND id NOT IN (SELECT profile_id FROM launches)
          AND (locale = '' OR engine = 'firefox')`,
       ).all(profileId ?? null);
-      const update = this.db.query("UPDATE profiles SET locale = ?, firefox_config_json = ?, ua = ? WHERE id = ?");
+      if (rows.length === 0) return;
+      const update = this.query("UPDATE profiles SET locale = ?, firefox_config_json = ?, ua = ? WHERE id = ?");
+      const updateProj = this.query("UPDATE profile_projections SET mobile_persona = ? WHERE profile_id = ?");
       for (const row of rows) {
         // Corrupt identities must still fail when read, not prevent the whole store from opening.
         let profile: Profile;
@@ -371,12 +518,118 @@ export class ProfileStore {
         // A Firefox engine update also changes the version in the user agent.
         if (profile.locale !== row.locale || firefox !== row.firefox_config_json || profile.ua !== row.ua) {
           update.run(profile.locale!, firefox, profile.ua, profile.id);
+          if (profile.ua !== row.ua) {
+            updateProj.run(isMobileUserAgent(profile.ua) ? 1 : 0, profile.id);
+          }
         }
       }
     })();
   }
 
+  private rebuildProfileProjections(): void {
+    this.transaction(() => {
+      this.db.exec(`DELETE FROM profile_projections`);
+      const rows = this.query<any, []>(
+        `SELECT rowid AS serial, id, trashed_at, name, engine, chromium_runtime, "group", platform,
+                tags_json, proxy_json, proxy_error, timezone,
+                json_array_length(CASE WHEN json_valid(cookies_json) THEN cookies_json ELSE '[]' END) AS cookie_count,
+                CASE WHEN pending_cookies_json <> '[]' AND json_valid(pending_cookies_json)
+                     THEN json_array_length(pending_cookies_json) ELSE 0 END AS pending_cookie_count,
+                seeded, screen_width, screen_height, twofa, created_at, last_open_at, custom_no, ua,
+                fp_verdict_json,
+                CASE WHEN fp_observed_json <> '' AND json_valid(fp_observed_json)
+                     THEN COALESCE(json_extract(fp_observed_json, '$.capturedAt'), '') ELSE '' END AS fp_captured_at
+         FROM profiles`,
+      ).all();
+      if (rows.length === 0) return;
+      const ins = this.query(
+        `INSERT INTO profile_projections
+           (profile_id, trashed_at, serial, name, engine, chromium_runtime, "group", platform, tags_json,
+            proxy_display, proxy_id, proxy_identity_key, proxy_primary_key, proxy_pre_key, proxy_error,
+            timezone, cookie_count, pending_cookie_count, seeded, screen, has_2fa, created_at, last_open_at,
+            custom_no, mobile_persona, fp_verdict_json, fp_captured_at, dirty)
+         VALUES ($id,$trashed,$serial,$name,$engine,$runtime,$group,$platform,$tags,
+                 $proxyDisplay,$proxyId,$proxyIdentityKey,$proxyPrimaryKey,$proxyPreKey,$proxyError,
+                 $tz,$cookies,$pendingCookies,$seeded,$screen,$has2fa,$created,$lastOpen,
+                 $customNo,$mobile,$fpVerdict,$fpCapturedAt,0)`,
+      );
+      for (const row of rows) {
+        const stored = readStoredProxy(row.proxy_json, row.proxy_error);
+        const proj = projectProxy(stored.proxy, stored.error);
+        const engine = row.engine === "firefox" ? "firefox" : "chromium";
+        ins.run({
+          $id: row.id,
+          $trashed: row.trashed_at ?? 0,
+          $serial: row.serial,
+          $name: row.name ?? "",
+          $engine: engine,
+          $runtime: engine === "chromium" && row.chromium_runtime === "aliasmode" ? "aliasmode" : "",
+          $group: row.group ?? "",
+          $platform: row.platform ?? "",
+          $tags: typeof row.tags_json === "string" && row.tags_json ? row.tags_json : "[]",
+          $proxyDisplay: proj.display,
+          $proxyId: proj.proxyId,
+          $proxyIdentityKey: proj.identityKey,
+          $proxyPrimaryKey: proj.primaryKey,
+          $proxyPreKey: proj.preKey,
+          $proxyError: proj.error,
+          $tz: row.timezone ?? "",
+          $cookies: Number(row.cookie_count ?? 0),
+          $pendingCookies: Number(row.pending_cookie_count ?? 0),
+          $seeded: row.seeded ? 1 : 0,
+          $screen: `${row.screen_width ?? 1920}x${row.screen_height ?? 1080}`,
+          $has2fa: typeof row.twofa === "string" && row.twofa.trim() ? 1 : 0,
+          $created: row.created_at ?? 0,
+          $lastOpen: row.last_open_at ?? 0,
+          $customNo: typeof row.custom_no === "string" ? row.custom_no : "",
+          $mobile: isMobileUserAgent(row.ua ?? "") ? 1 : 0,
+          $fpVerdict: typeof row.fp_verdict_json === "string" ? row.fp_verdict_json : "",
+          $fpCapturedAt: typeof row.fp_captured_at === "string" ? row.fp_captured_at : "",
+        });
+      }
+    })();
+  }
+
+  /** Re-project any rows mutated outside ProfileStore (e.g. raw SQL test fixtures). Zero cost when clean. */
+  private syncDirtyProjections(): void {
+    const dirtyRows = this.query<{ profile_id: string }, []>(
+      `SELECT profile_id FROM profile_projections WHERE dirty = 1`,
+    ).all();
+    if (dirtyRows.length === 0) return;
+    const selectOne = this.query<any, [string]>(
+      `SELECT proxy_json, proxy_error FROM profiles WHERE id = ?`,
+    );
+    const updateOne = this.query(
+      `UPDATE profile_projections
+       SET proxy_display = $display, proxy_id = $proxyId, proxy_identity_key = $identityKey,
+           proxy_primary_key = $primaryKey, proxy_pre_key = $preKey, proxy_error = $error, dirty = 0
+       WHERE profile_id = $id`,
+    );
+    for (const { profile_id } of dirtyRows) {
+      const row = selectOne.get(profile_id);
+      if (!row) {
+        this.query(`DELETE FROM profile_projections WHERE profile_id = ?`).run(profile_id);
+        continue;
+      }
+      const stored = readStoredProxy(row.proxy_json, row.proxy_error);
+      const proj = projectProxy(stored.proxy, stored.error);
+      updateOne.run({
+        $id: profile_id,
+        $display: proj.display,
+        $proxyId: proj.proxyId,
+        $identityKey: proj.identityKey,
+        $primaryKey: proj.primaryKey,
+        $preKey: proj.preKey,
+        $error: proj.error,
+      });
+    }
+  }
+
   close(): void {
+    for (const stmt of this.stmts.values()) {
+      try { stmt.finalize(); } catch {}
+    }
+    this.stmts.clear();
     this.db.close();
   }
 
@@ -407,8 +660,7 @@ export class ProfileStore {
     // Defense in depth for direct hub/API/remote callers that bypass the import
     // parser. Invalid full-profile JSON must never reach persistent identity.
     assertValidProfile(p);
-    const existing = this.db
-      .query<{ seeded: number; trashed_at: number; engine: unknown; chromium_runtime: unknown; hardware_json: string; locale: string }, [string]>("SELECT seeded, trashed_at, engine, chromium_runtime, hardware_json, locale FROM profiles WHERE id = ?")
+    const existing = this.query<{ seeded: number; trashed_at: number; engine: unknown; chromium_runtime: unknown; hardware_json: string; locale: string }, [string]>("SELECT seeded, trashed_at, engine, chromium_runtime, hardware_json, locale FROM profiles WHERE id = ?")
       .get(p.id);
     if (!p.locale && existing?.locale) p = { ...p, locale: existing.locale };
     // The runtime is fixed at creation. An edit or re-import that omits it keeps it.
@@ -433,8 +685,17 @@ export class ProfileStore {
     const hardware = normalizeProfileHardware(p.hardware);
     const hardwareJson = hardware ? JSON.stringify(hardware) : "";
     const seeded = existing ? existing.seeded : p.seeded ? 1 : 0;
-    this.db
-      .query(
+    const tagsJson = JSON.stringify(p.tags ?? []);
+    const fpObservedJson = p.fpObserved ? JSON.stringify(p.fpObserved) : "";
+    const fpCapturedAt = p.fpObserved?.capturedAt ?? "";
+    const returned = this.query<{
+        serial: number;
+        timezone: string;
+        created_at: number;
+        last_open_at: number;
+        proxy_error: string | null;
+        fp_verdict_json: string;
+      }, any>(
         `INSERT INTO profiles
            (id, engine, chromium_runtime, hardware_json, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone, timezone_manual, locale_manual, block_media, locale,
             screen_width, screen_height, fingerprint_seed, platform_os, fp_observed_json, fp_expected_json, fp_verdict_json, cookies_json, seeded, created_at)
@@ -483,9 +744,10 @@ export class ProfileStore {
              WHEN $fpExpected <> '' AND $fpExpected IS NOT fp_expected_json THEN ''
              ELSE fp_verdict_json
            END,
-           cookies_json=$cookies`,
+           cookies_json=$cookies
+         RETURNING rowid AS serial, timezone, created_at, last_open_at, proxy_error, fp_verdict_json`,
       )
-      .run({
+      .get({
         $id: p.id,
         $engine: browser.engine,
         $chromiumRuntime: chromiumRuntime ?? "",
@@ -503,7 +765,7 @@ export class ProfileStore {
         $proxy: proxy ? JSON.stringify(proxy) : null,
         $proxyError: proxyError || null,
         $ext: JSON.stringify(p.extensions ?? []),
-        $tags: JSON.stringify(p.tags ?? []),
+        $tags: tagsJson,
         $customNo: p.customNo ?? "",
         $ua: p.ua,
         $tz: p.timezone ?? "",
@@ -515,7 +777,7 @@ export class ProfileStore {
         $h: p.screenHeight,
         $seed: p.fingerprintSeed,
         $platformOs: p.platformOs ?? "",
-        $fpObserved: p.fpObserved ? JSON.stringify(p.fpObserved) : "",
+        $fpObserved: fpObservedJson,
         $fpExpected: p.fpExpected ? JSON.stringify(p.fpExpected) : "",
         $cookies: JSON.stringify(p.cookies),
         $seeded: seeded,
@@ -523,13 +785,65 @@ export class ProfileStore {
         // updates created_at). New profiles get a real timestamp; rows imported
         // before this column stay 0 (creation time was never recorded then).
         $created: Date.now(),
+      })!;
+    const proj = projectProxy(proxy, returned.proxy_error);
+    this.query(
+        `INSERT INTO profile_projections
+           (profile_id, trashed_at, serial, name, engine, chromium_runtime, "group", platform, tags_json,
+            proxy_display, proxy_id, proxy_identity_key, proxy_primary_key, proxy_pre_key, proxy_error,
+            timezone, cookie_count, pending_cookie_count, seeded, screen, has_2fa, created_at, last_open_at,
+            custom_no, mobile_persona, fp_verdict_json, fp_captured_at, dirty)
+         VALUES ($id,0,$serial,$name,$engine,$runtime,$group,$platform,$tags,
+                 $proxyDisplay,$proxyId,$proxyIdentityKey,$proxyPrimaryKey,$proxyPreKey,$proxyError,
+                 $tz,$cookies,0,$seeded,$screen,$has2fa,$created,$lastOpen,
+                 $customNo,$mobile,$fpVerdict,$fpCapturedAt,0)
+         ON CONFLICT(profile_id) DO UPDATE SET
+           trashed_at=0, serial=$serial, name=$name, engine=$engine, chromium_runtime=$runtime,
+           "group"=$group, platform=$platform, tags_json=$tags,
+           proxy_display=$proxyDisplay, proxy_id=$proxyId, proxy_identity_key=$proxyIdentityKey,
+           proxy_primary_key=$proxyPrimaryKey, proxy_pre_key=$proxyPreKey, proxy_error=$proxyError,
+           timezone=$tz, cookie_count=$cookies, seeded=$seeded, screen=$screen, has_2fa=$has2fa,
+           created_at=$created, last_open_at=$lastOpen, custom_no=$customNo, mobile_persona=$mobile,
+           fp_verdict_json=$fpVerdict,
+           fp_captured_at = CASE WHEN $hasFpObs = 1 THEN $fpCapturedAt ELSE fp_captured_at END,
+           dirty=0`,
+      )
+      .run({
+        $id: p.id,
+        $serial: returned.serial,
+        $name: p.name,
+        $engine: browser.engine,
+        $runtime: chromiumRuntime ?? "",
+        $group: p.group,
+        $platform: p.platform ?? "",
+        $tags: tagsJson,
+        $proxyDisplay: proj.display,
+        $proxyId: proj.proxyId,
+        $proxyIdentityKey: proj.identityKey,
+        $proxyPrimaryKey: proj.primaryKey,
+        $proxyPreKey: proj.preKey,
+        $proxyError: proj.error,
+        $tz: returned.timezone,
+        $cookies: p.cookies.length,
+        $seeded: seeded,
+        $screen: `${p.screenWidth}x${p.screenHeight}`,
+        $has2fa: p.twofa && p.twofa.trim() ? 1 : 0,
+        $created: returned.created_at,
+        $lastOpen: returned.last_open_at,
+        $customNo: p.customNo ?? "",
+        $mobile: isMobileUserAgent(p.ua) ? 1 : 0,
+        $fpVerdict: returned.fp_verdict_json,
+        $hasFpObs: fpObservedJson ? 1 : 0,
+        $fpCapturedAt: fpCapturedAt,
       });
     // An edit or re-import that omits the display scale keeps it; a Cloud copy that carries one sets it.
     if (p.displayScale !== undefined) this.setDisplayScale(p.id, p.displayScale);
     // The identity is fixed at creation: an edit or re-import that omits it keeps it; a Cloud copy that carries one sets it.
     const identity = chromiumRuntime ? normalizeProfileIdentity(p.identity) : undefined;
-    if (identity) this.db.query("UPDATE profiles SET identity_json = ? WHERE id = ?").run(JSON.stringify(identity), p.id);
+    if (identity) this.query("UPDATE profiles SET identity_json = ? WHERE id = ?").run(JSON.stringify(identity), p.id);
     if (p.group) this.registerGroup(p.group);
+    this.bumpRosterRevision();
+    this.bumpProxyHealthRevision();
     this.onProfileSaved?.(p);
   }
 
@@ -541,10 +855,14 @@ export class ProfileStore {
    */
   resetIdentity(p: Profile): void {
     this.transaction(() => {
-      this.db.query(
+      this.query(
         `UPDATE profiles SET session_json = '', session_restore_pending = 0, cookies_json = '[]', pending_cookies_json = '[]',
            seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '', fp_verdict_json = ''
          WHERE id = ?`,
+      ).run(p.id);
+      this.query(
+        `UPDATE profile_projections SET cookie_count = 0, pending_cookie_count = 0, seeded = 0, fp_verdict_json = '', fp_captured_at = ''
+         WHERE profile_id = ?`,
       ).run(p.id);
       this.upsertProfile(p);
     })();
@@ -552,22 +870,26 @@ export class ProfileStore {
 
   /** Whether another profile, in Trash or not, has this id in other letter case. */
   hasCaseVariant(id: string): boolean {
-    return !!this.db.query(`SELECT 1 FROM profiles WHERE lower(id) = lower(?) AND id <> ?`).get(id, id);
+    return !!this.query(`SELECT 1 FROM profiles WHERE lower(id) = lower(?) AND id <> ?`).get(id, id);
   }
 
   /** Pins the display scale a Chromium 155 profile's pages draw at. */
   setDisplayScale(id: string, scale: number): void {
-    this.db.query("UPDATE profiles SET display_scale = ? WHERE id = ?").run(scale, id);
+    this.query("UPDATE profiles SET display_scale = ? WHERE id = ?").run(scale, id);
+    this.bumpRosterRevision();
   }
 
   /** Explicit edits and authoritative restores may clear stored hardware; the engine then chooses. */
   setHardware(id: string, hardware: Profile["hardware"]): void {
-    this.db.query("UPDATE profiles SET hardware_json = ? WHERE id = ?").run(hardware ? JSON.stringify(hardware) : "", id);
+    this.query("UPDATE profiles SET hardware_json = ? WHERE id = ?").run(hardware ? JSON.stringify(hardware) : "", id);
+    this.bumpRosterRevision();
   }
 
   /** Explicit edits and authoritative restores may clear a saved timezone. */
   setTimezone(id: string, timezone: string): void {
-    this.db.query("UPDATE profiles SET timezone = ? WHERE id = ?").run(timezone, id);
+    this.query("UPDATE profiles SET timezone = ? WHERE id = ?").run(timezone, id);
+    this.query("UPDATE profile_projections SET timezone = ? WHERE profile_id = ?").run(timezone, id);
+    this.bumpRosterRevision();
   }
 
   /** Apply a prevalidated profile batch atomically (all rows or none). */
@@ -578,7 +900,7 @@ export class ProfileStore {
         const bundle = sessions.get(profile.id);
         if (bundle !== undefined) {
           this.saveSessionBundle(profile.id, bundle);
-          this.db.query(`UPDATE profiles SET session_restore_pending = 1 WHERE id = ?`).run(profile.id);
+          this.query(`UPDATE profiles SET session_restore_pending = 1 WHERE id = ?`).run(profile.id);
         }
       }
     });
@@ -586,37 +908,35 @@ export class ProfileStore {
   }
 
   getSessionBundle(id: string): string | null {
-    return this.db.query<{ session_json: string }, [string]>(
+    return this.query<{ session_json: string }, [string]>(
       `SELECT session_json FROM profiles WHERE id = ?`,
     ).get(id)?.session_json || null;
   }
 
   getPendingSessionBundle(id: string): string | null {
-    return this.db.query<{ session_json: string }, [string]>(
+    return this.query<{ session_json: string }, [string]>(
       `SELECT session_json FROM profiles WHERE id = ? AND session_restore_pending = 1`,
     ).get(id)?.session_json || null;
   }
 
   /** Capturing live state must never arm an import restore. */
   saveSessionBundle(id: string, bundle: string): void {
-    this.db.query(`UPDATE profiles SET session_json = ? WHERE id = ?`).run(bundle, id);
+    this.query(`UPDATE profiles SET session_json = ? WHERE id = ?`).run(bundle, id);
   }
 
   markSessionRestored(id: string, bundle: string): void {
-    this.db.query(`UPDATE profiles SET session_restore_pending = 0 WHERE id = ? AND session_json = ?`).run(id, bundle);
+    this.query(`UPDATE profiles SET session_restore_pending = 0 WHERE id = ? AND session_json = ?`).run(id, bundle);
   }
 
   getProfile(id: string): Profile | null {
-    const row = this.db
-      .query<any, [string]>(`SELECT * FROM profiles WHERE id = ? AND trashed_at = 0`)
+    const row = this.query<any, [string]>(`SELECT ${PROFILE_SELECT_COLUMNS} FROM profiles WHERE id = ? AND trashed_at = 0`)
       .get(id);
     return row ? rowToProfile(row) : null;
   }
 
   /** Read the raw un-normalized proxy JSON stored in SQLite (used only for legacy 2dee2f5 uppercase-host survivor digest compatibility; R14 P3-2 fix). */
   getRawStoredProxy(id: string): ProxySpec | null {
-    const row = this.db
-      .query<{ proxy_json: string | null }, [string]>(`SELECT proxy_json FROM profiles WHERE id = ? AND trashed_at = 0`)
+    const row = this.query<{ proxy_json: string | null }, [string]>(`SELECT proxy_json FROM profiles WHERE id = ? AND trashed_at = 0`)
       .get(id);
     if (!row?.proxy_json) return null;
     try {
@@ -628,12 +948,153 @@ export class ProfileStore {
   }
 
   listProfiles(): Profile[] {
-    return this.db.query<any, []>(`SELECT * FROM profiles WHERE trashed_at = 0 ORDER BY id`).all().map(rowToProfile);
+    return this.query<any, []>(`SELECT ${PROFILE_SELECT_COLUMNS} FROM profiles WHERE trashed_at = 0 ORDER BY id`)
+      .all()
+      .map(rowToProfile);
+  }
+
+  /**
+   * Single-SQL narrow projection for the dashboard roster (`/ui/api/profiles`).
+   * Never reads `session_json`, `cookies_json`, `fp_observed_json`, or `firefox_config_json`
+   * (except hydrating the rare running profile when `isRestartPending` is supplied).
+   */
+  listUiProfiles(options: ListUiProfilesOptions = {}): UiProfileRow[] {
+    this.syncDirtyProjections();
+    const hasGroup = typeof options.group === "string";
+    const hasLimit = typeof options.limit === "number" && Number.isInteger(options.limit) && options.limit >= 0;
+    const hasOffset = typeof options.offset === "number" && Number.isInteger(options.offset) && options.offset >= 0;
+    let sql = `
+      SELECT
+        pp.profile_id AS id, pp.name, pp.engine, pp.chromium_runtime AS chromiumRuntime,
+        pp."group" AS grp, pp.platform, pp.tags_json AS tagsJson,
+        pp.proxy_display AS proxy, pp.proxy_error AS proxyError, pp.timezone,
+        pp.cookie_count AS cookieCount, pp.pending_cookie_count AS pendingCookieCount,
+        pp.seeded, pp.screen, pp.has_2fa AS has2fa, pp.serial,
+        pp.created_at AS createdAt, pp.last_open_at AS lastOpenAt,
+        pp.custom_no AS customNo, pp.mobile_persona AS mobilePersona,
+        pp.fp_verdict_json AS fpVerdictJson, pp.fp_captured_at AS fpCapturedAt,
+        l.debug_port AS debugPort, l.started_at AS startedAt, l.persona_json AS launchPersonaJson
+      FROM profile_projections pp
+      LEFT JOIN launches l ON l.profile_id = pp.profile_id
+      WHERE pp.trashed_at = 0`;
+    const params: (string | number)[] = [];
+    if (hasGroup) {
+      sql += ` AND pp."group" = ?`;
+      params.push(options.group!);
+    }
+    sql += ` ORDER BY pp.profile_id`;
+    if (hasLimit) {
+      sql += ` LIMIT ?`;
+      params.push(options.limit!);
+      if (hasOffset) {
+        sql += ` OFFSET ?`;
+        params.push(options.offset!);
+      }
+    }
+    const rows = params.length === 0
+      ? this.query<any, []>(sql).all()
+      : this.withStmt(sql, (s) => s.all(...params) as any[]);
+    const checkRestart = options.isRestartPending;
+    const out = new Array<UiProfileRow>(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!;
+      const engine: ProfileEngine = r.engine === "firefox" ? "firefox" : "chromium";
+      const running = r.startedAt != null;
+      let restartPending = false;
+      if (running && checkRestart && r.launchPersonaJson) {
+        const fullProfile = this.getProfile(r.id);
+        if (fullProfile) {
+          try {
+            const persona = JSON.parse(r.launchPersonaJson) as LaunchPersona;
+            restartPending = checkRestart(fullProfile, { persona });
+          } catch {}
+        }
+      }
+      const item: UiProfileRow = {
+        id: r.id,
+        name: r.name,
+        engine,
+        ...(r.chromiumRuntime ? { chromiumRuntime: r.chromiumRuntime as ChromiumRuntime } : {}),
+        group: r.grp,
+        platform: r.platform,
+        tags: r.tagsJson && r.tagsJson !== "[]" ? safeParse<string[]>(r.tagsJson, []) : [],
+        proxy: r.proxy ?? null,
+        ...(r.proxyError ? { proxyError: r.proxyError } : {}),
+        timezone: r.timezone,
+        cookieCount: r.cookieCount ?? 0,
+        seeded: Boolean(r.seeded),
+        screen: r.screen,
+        has2fa: Boolean(r.has2fa),
+        serial: r.serial ?? null,
+        createdAt: r.createdAt ?? 0,
+        lastOpenAt: r.lastOpenAt ?? 0,
+        customNo: r.customNo ?? "",
+        mobilePersona: Boolean(r.mobilePersona),
+        running,
+        ...(restartPending ? { restartPending: true } : {}),
+        ...(r.pendingCookieCount > 0 ? { pendingCookieCount: r.pendingCookieCount } : {}),
+        ...(engine === "chromium" && running ? { debugPort: r.debugPort } : {}),
+        ...(running ? { startedAt: r.startedAt } : {}),
+        fpVerdict: r.fpVerdictJson ? safeParse<FingerprintVerdict | null>(r.fpVerdictJson, null) : null,
+        fpCapturedAt: r.fpCapturedAt ?? "",
+      };
+      out[i] = item;
+    }
+    return out;
+  }
+
+  /**
+   * Single-SQL JOIN for `/ui/api/proxy-health` (profiles whose saved proxy check is not working).
+   * Eliminates full-table scans, `JSON.parse(proxy_json)`, and per-profile SHA-256 hashing.
+   */
+  listProxyHealthRows(cloud = false): ProxyHealthRow[] {
+    if (cloud) {
+      return this.query<{ profileId: string; status: "unstable" | "failed"; reason: string | null; proxy: string; checkedAt: number }, []>(
+          `SELECT pcp.profile_id AS profileId, c.status, c.reason, substr(c.proxy_id, 1, 12) AS proxy, c.checked_at AS checkedAt
+           FROM proxy_check_profiles pcp
+           JOIN proxy_checks c ON c.proxy_id = pcp.proxy_id
+           WHERE c.status IN ('unstable', 'failed')`,
+        )
+        .all()
+        .map((row) => ({
+          profileId: row.profileId,
+          status: row.status,
+          ...(row.reason ? { reason: row.reason } : {}),
+          proxy: row.proxy,
+          checkedAt: row.checkedAt,
+        }));
+    }
+    this.syncDirtyProjections();
+    return this.query<{ profileId: string; status: "unstable" | "failed"; reason: string | null; proxy: string; checkedAt: number }, []>(
+        `SELECT pp.profile_id AS profileId, c.status, c.reason, substr(c.proxy_id, 1, 12) AS proxy, c.checked_at AS checkedAt
+         FROM profile_projections pp
+         JOIN proxy_checks c ON c.proxy_id = pp.proxy_id
+         WHERE pp.trashed_at = 0 AND pp.proxy_id IS NOT NULL AND c.status IN ('unstable', 'failed')`,
+      )
+      .all()
+      .map((row) => ({
+        profileId: row.profileId,
+        status: row.status,
+        ...(row.reason ? { reason: row.reason } : {}),
+        proxy: row.proxy,
+        checkedAt: row.checkedAt,
+      }));
+  }
+
+  /** Narrow pre-computed proxy keys for all active profiles with a valid proxy (zero JSON.parse). */
+  listActiveProfileProxyKeys(): Array<{ proxyIdentityKey: string; proxyPrimaryKey: string | null; proxyPreKey: string | null }> {
+    this.syncDirtyProjections();
+    return this.query<{ proxyIdentityKey: string; proxyPrimaryKey: string | null; proxyPreKey: string | null }, []>(
+        `SELECT proxy_identity_key AS proxyIdentityKey, proxy_primary_key AS proxyPrimaryKey, proxy_pre_key AS proxyPreKey
+         FROM profile_projections
+         WHERE trashed_at = 0 AND proxy_identity_key IS NOT NULL`,
+      )
+      .all();
   }
 
   /** What a Cloud roster row shows from the local copy, read in one query without parsing whole profiles. */
   listRosterFields(): Map<string, Pick<Profile, "engine" | "chromiumRuntime" | "proxy" | "proxyError">> {
-    const rows = this.db.query<any, []>(
+    const rows = this.query<any, []>(
       `SELECT id, engine, chromium_runtime, proxy_json, proxy_error FROM profiles WHERE trashed_at = 0`,
     ).all();
     return new Map(rows.map((row) => {
@@ -649,54 +1110,95 @@ export class ProfileStore {
   }
 
   count(): number {
-    return this.db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM profiles WHERE trashed_at = 0`).get()!.n;
+    return this.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM profile_projections WHERE trashed_at = 0`).get()!.n;
   }
 
   isTrashed(id: string): boolean {
-    return !!this.db.query(`SELECT 1 FROM profiles WHERE id = ? AND trashed_at > 0`).get(id);
+    return !!this.query(`SELECT 1 FROM profiles WHERE id = ? AND trashed_at > 0`).get(id);
   }
 
   listTrashed(): Array<{ id: string; name: string; group: string; trashedAt: number }> {
-    return this.db.query<{ id: string; name: string; group: string; trashedAt: number }, []>(
-      `SELECT id, name, "group", trashed_at AS trashedAt FROM profiles WHERE trashed_at > 0 ORDER BY trashed_at DESC, id`,
+    return this.query<{ id: string; name: string; group: string; trashedAt: number }, []>(
+      `SELECT profile_id AS id, name, "group", trashed_at AS trashedAt FROM profile_projections WHERE trashed_at > 0 ORDER BY trashed_at DESC, profile_id`,
     ).all();
   }
 
   trashProfile(id: string): boolean {
-    return this.transaction(() => {
-      const changed = this.db.query(`UPDATE profiles SET trashed_at = ? WHERE id = ? AND trashed_at = 0`).run(Date.now(), id);
-      if (changed.changes) this.clearAgentTemporary(id);
-      return changed.changes > 0;
+    return this.trashProfilesBatch([id]) > 0;
+  }
+
+  /** Batch-trash profiles in a single SQLite transaction (chunked to stay well under SQLite variable limits). */
+  trashProfilesBatch(ids: readonly string[]): number {
+    if (ids.length === 0) return 0;
+    const uniqueIds = ids.length === 1 ? [ids[0]!] : [...new Set(ids)];
+    const now = Date.now();
+    const trashed = this.transaction(() => {
+      let total = 0;
+      const CHUNK = 400;
+      for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+        const chunk = uniqueIds.slice(i, i + CHUNK);
+        const placeholders = chunk.map(() => "?").join(",");
+        const changed = this.withStmt(
+          `UPDATE profiles SET trashed_at = ? WHERE trashed_at = 0 AND id IN (${placeholders})`,
+          (s) => s.run(now, ...chunk),
+        );
+        if (changed.changes > 0) {
+          this.withStmt(
+            `UPDATE profile_projections SET trashed_at = ? WHERE trashed_at = 0 AND profile_id IN (${placeholders})`,
+            (s) => s.run(now, ...chunk),
+          );
+          this.withStmt(
+            `DELETE FROM agent_temporary_profiles WHERE profile_id IN (${placeholders})`,
+            (s) => s.run(...chunk),
+          );
+          total += Number(changed.changes);
+        }
+      }
+      return total;
     })();
+    if (trashed > 0) {
+      this.bumpRosterRevision();
+      this.bumpProxyHealthRevision();
+    }
+    return trashed;
   }
 
   restoreProfile(id: string): boolean {
-    return this.transaction(() => {
-      const row = this.db.query<{ group: string }, [string]>(
+    const restored = this.transaction(() => {
+      const row = this.query<{ group: string }, [string]>(
         `SELECT "group" FROM profiles WHERE id = ? AND trashed_at > 0`,
       ).get(id);
       if (!row) return false;
-      this.db.query(`UPDATE profiles SET trashed_at = 0 WHERE id = ?`).run(id);
+      this.query(`UPDATE profiles SET trashed_at = 0 WHERE id = ?`).run(id);
+      this.query(`UPDATE profile_projections SET trashed_at = 0 WHERE profile_id = ?`).run(id);
       this.registerGroup(row.group);
       return true;
     })();
+    if (restored) {
+      this.bumpRosterRevision();
+      this.bumpProxyHealthRevision();
+    }
+    return restored;
   }
 
   /** Cookies the next launch sets. A cookie with the same name, domain, path and partition replaces the older one. */
   addPendingCookies(id: string, cookies: CookieRecord[]): number {
-    return this.transaction(() => {
-      const row = this.db.query<{ pending_cookies_json: string }, [string]>(
+    const count = this.transaction(() => {
+      const row = this.query<{ pending_cookies_json: string }, [string]>(
         `SELECT pending_cookies_json FROM profiles WHERE id = ? AND trashed_at = 0`,
       ).get(id);
       if (!row) throw new Error(`Unknown profile: ${id}`);
       const merged = mergeCookies(safeParse<CookieRecord[]>(row.pending_cookies_json, []), cookies);
-      this.db.query(`UPDATE profiles SET pending_cookies_json = ? WHERE id = ?`).run(JSON.stringify(merged), id);
+      this.query(`UPDATE profiles SET pending_cookies_json = ? WHERE id = ?`).run(JSON.stringify(merged), id);
+      this.query(`UPDATE profile_projections SET pending_cookie_count = ? WHERE profile_id = ?`).run(merged.length, id);
       return merged.length;
     })();
+    this.bumpRosterRevision();
+    return count;
   }
 
   getPendingCookies(id: string): CookieRecord[] {
-    const row = this.db.query<{ pending_cookies_json: string }, [string]>(
+    const row = this.query<{ pending_cookies_json: string }, [string]>(
       `SELECT pending_cookies_json FROM profiles WHERE id = ?`,
     ).get(id);
     return row ? safeParse<CookieRecord[]>(row.pending_cookies_json, []) : [];
@@ -707,19 +1209,23 @@ export class ProfileStore {
     this.transaction(() => {
       const done = new Set(applied.map((cookie) => JSON.stringify(cookie)));
       const left = this.getPendingCookies(id).filter((cookie) => !done.has(JSON.stringify(cookie)));
-      this.db.query(`UPDATE profiles SET pending_cookies_json = ? WHERE id = ?`).run(JSON.stringify(left), id);
+      this.query(`UPDATE profiles SET pending_cookies_json = ? WHERE id = ?`).run(JSON.stringify(left), id);
+      this.query(`UPDATE profile_projections SET pending_cookie_count = ? WHERE profile_id = ?`).run(left.length, id);
     })();
+    this.bumpRosterRevision();
   }
 
   /** Pending cookie count per profile with any. */
   pendingCookieCounts(): Map<string, number> {
-    return new Map(this.db.query<{ id: string; n: number }, []>(
-      `SELECT id, json_array_length(pending_cookies_json) AS n FROM profiles WHERE pending_cookies_json <> '[]'`,
+    return new Map(this.query<{ id: string; n: number }, []>(
+      `SELECT profile_id AS id, pending_cookie_count AS n FROM profile_projections WHERE pending_cookie_count > 0`,
     ).all().map((row) => [row.id, row.n] as const));
   }
 
   markSeeded(id: string): void {
-    this.db.query(`UPDATE profiles SET seeded = 1 WHERE id = ?`).run(id);
+    this.query(`UPDATE profiles SET seeded = 1 WHERE id = ?`).run(id);
+    this.query(`UPDATE profile_projections SET seeded = 1 WHERE profile_id = ?`).run(id);
+    this.bumpRosterRevision();
   }
 
   /**
@@ -732,34 +1238,45 @@ export class ProfileStore {
     observed: ObservedFingerprint,
     verdict: FingerprintVerdict | null,
   ): void {
-    this.db
-      .query(`UPDATE profiles SET fp_observed_json = ?, fp_verdict_json = ? WHERE id = ?`)
-      .run(JSON.stringify(observed), verdict ? JSON.stringify(verdict) : "", profileId);
+    const verdictJson = verdict ? JSON.stringify(verdict) : "";
+    const capturedAt = typeof observed.capturedAt === "string" ? observed.capturedAt : "";
+    this.query(`UPDATE profiles SET fp_observed_json = ?, fp_verdict_json = ? WHERE id = ?`)
+      .run(JSON.stringify(observed), verdictJson, profileId);
+    this.query(`UPDATE profile_projections SET fp_verdict_json = ?, fp_captured_at = ? WHERE profile_id = ?`)
+      .run(verdictJson, capturedAt, profileId);
+    this.bumpRosterRevision();
   }
 
   /** Delete a profile and its launch row. Returns true if a row was removed. */
   deleteProfile(id: string): boolean {
-    this.db.query(`DELETE FROM launches WHERE profile_id = ?`).run(id);
-    this.db.query(`DELETE FROM agent_temporary_profiles WHERE profile_id = ?`).run(id);
-    const res = this.db.query(`DELETE FROM profiles WHERE id = ?`).run(id);
-    return Number(res.changes) > 0;
+    const removed = this.transaction(() => {
+      this.query(`DELETE FROM launches WHERE profile_id = ?`).run(id);
+      this.query(`DELETE FROM agent_temporary_profiles WHERE profile_id = ?`).run(id);
+      this.query(`DELETE FROM profile_projections WHERE profile_id = ?`).run(id);
+      const res = this.query(`DELETE FROM profiles WHERE id = ?`).run(id);
+      return Number(res.changes) > 0;
+    })();
+    if (removed) {
+      this.bumpRosterRevision();
+      this.bumpProxyHealthRevision();
+    }
+    return removed;
   }
 
   markAgentTemporary(profileId: string): void {
     assertSafeProfileId(profileId);
-    this.db.query(
+    this.query(
       `INSERT INTO agent_temporary_profiles (profile_id, created_at) VALUES (?, ?)
        ON CONFLICT(profile_id) DO NOTHING`,
     ).run(profileId, Date.now());
   }
 
   clearAgentTemporary(profileId: string): void {
-    this.db.query(`DELETE FROM agent_temporary_profiles WHERE profile_id = ?`).run(profileId);
+    this.query(`DELETE FROM agent_temporary_profiles WHERE profile_id = ?`).run(profileId);
   }
 
   listAgentTemporary(): string[] {
-    return this.db
-      .query<{ profile_id: string }, []>(`SELECT profile_id FROM agent_temporary_profiles ORDER BY created_at, profile_id`)
+    return this.query<{ profile_id: string }, []>(`SELECT profile_id FROM agent_temporary_profiles ORDER BY created_at, profile_id`)
       .all()
       .map((row) => row.profile_id);
   }
@@ -773,29 +1290,42 @@ export class ProfileStore {
     const destination = group.trim();
     const move = this.transaction((profileIds: string[]) => {
       if (destination) this.registerGroup(destination);
+      const destinationDefaults = destination ? this.getGroupExtensionDefaults(destination) : null;
+      const destinationExtJson = destinationDefaults ? JSON.stringify(destinationDefaults) : null;
+      const sel = this.query<{ grp: string }, [string]>(`SELECT "group" AS grp FROM profiles WHERE id = ? AND trashed_at = 0`);
+      const updWithExt = this.query(`UPDATE profiles SET "group" = ?, extensions_json = ? WHERE id = ? AND trashed_at = 0`);
+      const updGroupOnly = this.query(`UPDATE profiles SET "group" = ? WHERE id = ? AND trashed_at = 0`);
+      const updProj = this.query(`UPDATE profile_projections SET "group" = ? WHERE profile_id = ? AND trashed_at = 0`);
       let changed = 0;
       for (const id of profileIds) {
-        const profile = this.getProfile(id);
-        if (!profile || profile.group === destination) continue;
-        const previousGroup = profile.group;
-        profile.group = destination;
-        this.applyGroupExtensionDefaults(profile, previousGroup, false);
-        this.upsertProfile(profile);
+        const row = sel.get(id);
+        if (!row || row.grp === destination) continue;
+        if (destinationExtJson !== null) {
+          updWithExt.run(destination, destinationExtJson, id);
+        } else {
+          updGroupOnly.run(destination, id);
+        }
+        updProj.run(destination, id);
         changed++;
       }
       return changed;
     });
-    return move(ids);
+    const changed = move(ids);
+    if (changed > 0) this.bumpRosterRevision();
+    return changed;
   }
 
   /** Register a group so it persists (and stays listed) with zero profiles. */
   registerGroup(name: string): void {
     const n = name.trim();
-    if (n) this.db.query(`INSERT OR IGNORE INTO groups (name) VALUES (?)`).run(n);
+    if (n) {
+      const res = this.query(`INSERT OR IGNORE INTO groups (name) VALUES (?)`).run(n);
+      if (res.changes > 0) this.bumpRosterRevision();
+    }
   }
 
   listFolders(): Array<{ name: string; parentName: string | null; label: string }> {
-    return this.db.query<{ name: string; parentName: string | null; label: string }, []>(
+    return this.query<{ name: string; parentName: string | null; label: string }, []>(
       `SELECT name, parent_name AS parentName, COALESCE(label, name) AS label FROM groups ORDER BY name`,
     ).all();
   }
@@ -803,19 +1333,21 @@ export class ProfileStore {
   createGroup(label: string, parentName: string | null = null): { name: string; parentName: string | null; label: string } {
     const value = label.trim();
     if (!value) throw new Error("group name required");
-    return this.transaction(() => {
+    const created = this.transaction(() => {
       const folders = this.listFolders();
       if (parentName !== null && !folders.some((folder) => folder.name === parentName)) throw new Error("parent folder not found");
       const name = parentName === null ? value : `${parentName}/${value}`;
       const existing = folders.find((folder) => folder.name === name);
       if (existing && (existing.parentName !== parentName || existing.label !== value)) throw new Error("folder already exists");
-      if (!existing) this.db.query(`INSERT INTO groups (name, parent_name, label) VALUES (?, ?, ?)`).run(name, parentName, value);
+      if (!existing) this.query(`INSERT INTO groups (name, parent_name, label) VALUES (?, ?, ?)`).run(name, parentName, value);
       return { name, parentName, label: value };
     })();
+    this.bumpRosterRevision();
+    return created;
   }
 
   private rewriteGroup(from: string, label: string, parentName?: string | null): { moved: number; name: string } {
-    return this.transaction(() => {
+    const out = this.transaction(() => {
       const folders = this.listFolders();
       const branch = folderTree(folders).filter((folder) => folder.name === from || folder.ancestors.includes(from));
       const root = branch[0];
@@ -837,20 +1369,24 @@ export class ProfileStore {
       const temporary = new Map(branch.map((folder) => [folder.name, `folder-move-${crypto.randomUUID()}`]));
       for (const folder of branch) {
         const temp = temporary.get(folder.name)!;
-        this.db.query(`UPDATE groups SET name = ? WHERE name = ?`).run(temp, folder.name);
-        this.db.query(`UPDATE groups SET parent_name = ? WHERE parent_name = ?`).run(temp, folder.name);
-        moved += this.db.query(`UPDATE profiles SET "group" = ? WHERE "group" = ?`).run(temp, folder.name).changes;
+        this.query(`UPDATE groups SET name = ? WHERE name = ?`).run(temp, folder.name);
+        this.query(`UPDATE groups SET parent_name = ? WHERE parent_name = ?`).run(temp, folder.name);
+        moved += this.query(`UPDATE profiles SET "group" = ? WHERE "group" = ?`).run(temp, folder.name).changes;
+        this.query(`UPDATE profile_projections SET "group" = ? WHERE "group" = ?`).run(temp, folder.name);
       }
       for (const folder of branch) {
         const name = names.get(folder.name)!;
         const temp = temporary.get(folder.name)!;
-        this.db.query(`UPDATE groups SET name = ?, parent_name = ?, label = ? WHERE name = ?`)
+        this.query(`UPDATE groups SET name = ?, parent_name = ?, label = ? WHERE name = ?`)
           .run(name, folder === root ? parent : names.get(folder.parentName!)!, folder === root ? label.trim() : folder.label, temp);
-        this.db.query(`UPDATE groups SET parent_name = ? WHERE parent_name = ?`).run(name, temp);
-        this.db.query(`UPDATE profiles SET "group" = ? WHERE "group" = ?`).run(name, temp);
+        this.query(`UPDATE groups SET parent_name = ? WHERE parent_name = ?`).run(name, temp);
+        this.query(`UPDATE profiles SET "group" = ? WHERE "group" = ?`).run(name, temp);
+        this.query(`UPDATE profile_projections SET "group" = ? WHERE "group" = ?`).run(name, temp);
       }
       return { moved, name: names.get(from)! };
     })();
+    this.bumpRosterRevision();
+    return out;
   }
 
   moveGroup(name: string, parentName: string | null): { name: string; parentName: string | null; label: string } {
@@ -863,8 +1399,7 @@ export class ProfileStore {
   getGroupExtensionDefaults(name: string): string[] {
     const n = name.trim();
     if (!n) return [];
-    const row = this.db
-      .query<{ extensions: string }, [string]>(
+    const row = this.query<{ extensions: string }, [string]>(
         `SELECT extension_defaults_json AS extensions FROM groups WHERE name = ?`,
       )
       .get(n);
@@ -872,10 +1407,20 @@ export class ProfileStore {
   }
 
   listGroupExtensionDefaults(): Array<{ name: string; extensions: string[] }> {
-    return this.listGroups().map((name) => ({
-      name,
-      extensions: this.getGroupExtensionDefaults(name),
-    }));
+    return this.query<{ name: string; extensions: string | null }, []>(
+        `SELECT u.name, g.extension_defaults_json AS extensions
+         FROM (
+           SELECT name FROM groups WHERE name <> ''
+           UNION SELECT DISTINCT "group" FROM profile_projections WHERE "group" <> '' AND trashed_at = 0
+         ) u
+         LEFT JOIN groups g ON g.name = u.name
+         ORDER BY u.name`,
+      )
+      .all()
+      .map((row) => ({
+        name: row.name,
+        extensions: normalizeExtensionIds(safeParse<string[]>(row.extensions, [])),
+      }));
   }
 
   /** Replace a group's default and every current member's materialized assignment. */
@@ -883,21 +1428,28 @@ export class ProfileStore {
     const group = name.trim();
     if (!group) throw new Error("group name required");
     const defaultExtensions = normalizeExtensionIds(extensionIds);
+    const defaultJson = JSON.stringify(defaultExtensions);
     const apply = this.transaction(() => {
       this.registerGroup(group);
-      this.db.query(`UPDATE groups SET extension_defaults_json = ? WHERE name = ?`)
-        .run(JSON.stringify(defaultExtensions), group);
+      this.query(`UPDATE groups SET extension_defaults_json = ? WHERE name = ?`)
+        .run(defaultJson, group);
+      const rows = this.query<{ id: string; extensions_json: string }, [string]>(
+          `SELECT id, extensions_json FROM profiles WHERE "group" = ? AND trashed_at = 0`,
+        )
+        .all(group);
+      const upd = this.query(`UPDATE profiles SET extensions_json = ? WHERE id = ?`);
       let changed = 0;
-      for (const profile of this.listProfiles()) {
-        if (profile.group !== group) continue;
-        if (sameStrings(profile.extensions ?? [], defaultExtensions)) continue;
-        profile.extensions = [...defaultExtensions];
-        this.upsertProfile(profile);
+      for (const row of rows) {
+        const current = safeParse<string[]>(row.extensions_json, []);
+        if (sameStrings(current, defaultExtensions)) continue;
+        upd.run(defaultJson, row.id);
         changed++;
       }
       return changed;
     });
-    return apply();
+    const changed = apply();
+    this.bumpRosterRevision();
+    return changed;
   }
 
   /** Apply a named destination's default unless assignments were explicitly supplied. */
@@ -923,19 +1475,22 @@ export class ProfileStore {
       return this.rewriteGroup(source, destination).moved;
     }
     const rename = this.transaction(() => {
-      const destinationExists = !!this.db
-        .query<{ found: number }, [string]>(`SELECT 1 AS found FROM groups WHERE name = ?`)
+      const destinationExists = !!this.query<{ found: number }, [string]>(`SELECT 1 AS found FROM groups WHERE name = ?`)
         .get(destination);
       if (!destinationExists) {
-        this.db.query(`INSERT INTO groups (name, extension_defaults_json) VALUES (?, ?)`)
+        this.query(`INSERT INTO groups (name, extension_defaults_json) VALUES (?, ?)`)
           .run(destination, JSON.stringify(this.getGroupExtensionDefaults(source)));
       }
-      const res = this.db.query(`UPDATE profiles SET "group" = ? WHERE "group" = ? AND trashed_at = 0`)
+      const res = this.query(`UPDATE profiles SET "group" = ? WHERE "group" = ? AND trashed_at = 0`)
         .run(destination, source);
-      this.db.query(`DELETE FROM groups WHERE name = ?`).run(source);
+      this.query(`UPDATE profile_projections SET "group" = ? WHERE "group" = ? AND trashed_at = 0`)
+        .run(destination, source);
+      this.query(`DELETE FROM groups WHERE name = ?`).run(source);
       return Number(res.changes);
     });
-    return rename();
+    const moved = rename();
+    this.bumpRosterRevision();
+    return moved;
   }
 
   /**
@@ -945,20 +1500,22 @@ export class ProfileStore {
   deleteGroup(name: string): number {
     const n = name.trim();
     const remove = this.transaction(() => {
-      if (this.db.query(`SELECT 1 FROM groups WHERE parent_name = ?`).get(n)) throw new Error("Move or delete subfolders first.");
-      const res = this.db.query(`UPDATE profiles SET "group" = '' WHERE "group" = ? AND trashed_at = 0`).run(n);
-      this.db.query(`DELETE FROM groups WHERE name = ?`).run(n);
+      if (this.query(`SELECT 1 FROM groups WHERE parent_name = ?`).get(n)) throw new Error("Move or delete subfolders first.");
+      const res = this.query(`UPDATE profiles SET "group" = '' WHERE "group" = ? AND trashed_at = 0`).run(n);
+      this.query(`UPDATE profile_projections SET "group" = '' WHERE "group" = ? AND trashed_at = 0`).run(n);
+      this.query(`DELETE FROM groups WHERE name = ?`).run(n);
       return Number(res.changes);
     });
-    return remove();
+    const removed = remove();
+    this.bumpRosterRevision();
+    return removed;
   }
 
   /** Distinct group names: the registry unioned with any labels live on profiles. */
   listGroups(): string[] {
-    return this.db
-      .query<{ name: string }, []>(
+    return this.query<{ name: string }, []>(
         `SELECT name FROM groups WHERE name <> ''
-         UNION SELECT DISTINCT "group" FROM profiles WHERE "group" <> '' AND trashed_at = 0
+         UNION SELECT DISTINCT "group" FROM profile_projections WHERE "group" <> '' AND trashed_at = 0
          ORDER BY name`,
       )
       .all()
@@ -967,24 +1524,27 @@ export class ProfileStore {
 
   /** Set a profile's display name (AdsPower user/update). No-op for unknown ids. */
   rename(id: string, name: string): void {
-    this.db.query(`UPDATE profiles SET name = ? WHERE id = ? AND trashed_at = 0`).run(name, id);
+    const res = this.query(`UPDATE profiles SET name = ? WHERE id = ? AND trashed_at = 0`).run(name, id);
+    if (res.changes > 0) {
+      this.query(`UPDATE profile_projections SET name = ? WHERE profile_id = ? AND trashed_at = 0`).run(name, id);
+      this.bumpRosterRevision();
+    }
   }
 
   // --- Extensions ----------------------------------------------------------
 
   /** Register (or replace) an uploaded extension. */
   addExtension(ext: { id: string; name: string; loadDir: string }): void {
-    this.db
-      .query(
+    this.query(
         `INSERT INTO extensions (id, name, load_dir, created_at) VALUES (?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name, load_dir=excluded.load_dir`,
       )
       .run(ext.id, ext.name, ext.loadDir, Date.now());
+    this.bumpRosterRevision();
   }
 
   listExtensions(): Array<{ id: string; name: string; loadDir: string }> {
-    return this.db
-      .query<{ id: string; name: string; loadDir: string }, []>(
+    return this.query<{ id: string; name: string; loadDir: string }, []>(
         `SELECT id, name, load_dir AS loadDir FROM extensions ORDER BY name COLLATE NOCASE`,
       )
       .all();
@@ -992,8 +1552,7 @@ export class ProfileStore {
 
   getExtension(id: string): { id: string; name: string; loadDir: string } | null {
     return (
-      this.db
-        .query<{ id: string; name: string; loadDir: string }, [string]>(
+      this.query<{ id: string; name: string; loadDir: string }, [string]>(
           `SELECT id, name, load_dir AS loadDir FROM extensions WHERE id = ?`,
         )
         .get(id) ?? null
@@ -1001,12 +1560,12 @@ export class ProfileStore {
   }
 
   deleteExtension(id: string): void {
-    this.db.query(`DELETE FROM extensions WHERE id = ?`).run(id);
+    this.query(`DELETE FROM extensions WHERE id = ?`).run(id);
+    this.bumpRosterRevision();
   }
 
   listFingerprintPresets(): FingerprintPreset[] {
-    return this.db
-      .query<{ name: string; settings: string; isDefault: number }, []>(
+    return this.query<{ name: string; settings: string; isDefault: number }, []>(
         `SELECT name, settings_json AS settings, is_default AS isDefault FROM fingerprint_presets ORDER BY name COLLATE NOCASE`,
       )
       .all()
@@ -1020,9 +1579,8 @@ export class ProfileStore {
   /** Create or replace a preset by name. Making it the default clears the previous default. */
   saveFingerprintPreset(preset: FingerprintPreset): void {
     this.transaction(() => {
-      if (preset.isDefault) this.db.query(`UPDATE fingerprint_presets SET is_default = 0`).run();
-      this.db
-        .query(
+      if (preset.isDefault) this.query(`UPDATE fingerprint_presets SET is_default = 0`).run();
+      this.query(
           `INSERT INTO fingerprint_presets (name, settings_json, is_default, updated_at) VALUES (?,?,?,?)
            ON CONFLICT(name) DO UPDATE SET settings_json=excluded.settings_json, is_default=excluded.is_default, updated_at=excluded.updated_at`,
         )
@@ -1031,24 +1589,38 @@ export class ProfileStore {
   }
 
   deleteFingerprintPreset(name: string): boolean {
-    return this.db.query(`DELETE FROM fingerprint_presets WHERE name = ?`).run(name).changes > 0;
+    return this.query(`DELETE FROM fingerprint_presets WHERE name = ?`).run(name).changes > 0;
   }
 
   // ---- Proxy check results and saved proxies: kept on this computer, in every mode. ----
   // `proxy_id` is a hash of the proxy (see proxyId), so a check result holds no address and no login.
 
   saveProxyCheck(id: string, check: SavedProxyCheck): void {
-    this.db
-      .query(
+    this.query(
         `INSERT INTO proxy_checks (proxy_id, status, reason, ip, country, checked_at) VALUES (?,?,?,?,?,?)
          ON CONFLICT(proxy_id) DO UPDATE SET status=excluded.status, reason=excluded.reason, ip=excluded.ip, country=excluded.country, checked_at=excluded.checked_at`,
       )
       .run(id, check.status, check.reason ?? null, check.ip ?? null, check.country ?? null, check.checkedAt);
+    this.bumpProxyHealthRevision();
+  }
+
+  /** Save multiple proxy check results atomically in a single transaction. */
+  saveProxyChecksBatch(entries: ReadonlyArray<{ id: string; check: SavedProxyCheck }>): void {
+    if (entries.length === 0) return;
+    this.transaction(() => {
+      const stmt = this.query(
+        `INSERT INTO proxy_checks (proxy_id, status, reason, ip, country, checked_at) VALUES (?,?,?,?,?,?)
+         ON CONFLICT(proxy_id) DO UPDATE SET status=excluded.status, reason=excluded.reason, ip=excluded.ip, country=excluded.country, checked_at=excluded.checked_at`,
+      );
+      for (const { id, check } of entries) {
+        stmt.run(id, check.status, check.reason ?? null, check.ip ?? null, check.country ?? null, check.checkedAt);
+      }
+    })();
+    this.bumpProxyHealthRevision();
   }
 
   listProxyChecks(): Map<string, SavedProxyCheck> {
-    const rows = this.db
-      .query<{ id: string; status: SavedProxyCheck["status"]; reason: string | null; ip: string | null; country: string | null; checkedAt: number }, []>(
+    const rows = this.query<{ id: string; status: SavedProxyCheck["status"]; reason: string | null; ip: string | null; country: string | null; checkedAt: number }, []>(
         `SELECT proxy_id AS id, status, reason, ip, country, checked_at AS checkedAt FROM proxy_checks`,
       )
       .all();
@@ -1060,38 +1632,46 @@ export class ProfileStore {
 
   /** Drops the results of proxies that are gone. */
   keepProxyChecks(ids: ReadonlySet<string>): void {
-    const gone = this.db.query<{ id: string }, []>(`SELECT proxy_id AS id FROM proxy_checks`).all().filter((row) => !ids.has(row.id));
+    const gone = this.query<{ id: string }, []>(`SELECT proxy_id AS id FROM proxy_checks`).all().filter((row) => !ids.has(row.id));
     if (!gone.length) return;
-    this.transaction(() => { for (const row of gone) this.db.query(`DELETE FROM proxy_checks WHERE proxy_id = ?`).run(row.id); })();
+    this.transaction(() => {
+      const del = this.query(`DELETE FROM proxy_checks WHERE proxy_id = ?`);
+      for (const row of gone) del.run(row.id);
+    })();
+    this.bumpProxyHealthRevision();
   }
 
   /** Which proxy each Cloud profile had at the last listing. Local profiles need no such record. */
   setProxyCheckProfiles(proxies: ReadonlyMap<string, string>): void {
     this.transaction(() => {
-      this.db.query(`DELETE FROM proxy_check_profiles`).run();
-      for (const [profileId, id] of proxies) this.db.query(`INSERT INTO proxy_check_profiles (profile_id, proxy_id) VALUES (?,?)`).run(profileId, id);
+      this.query(`DELETE FROM proxy_check_profiles`).run();
+      const ins = this.query(`INSERT INTO proxy_check_profiles (profile_id, proxy_id) VALUES (?,?)`);
+      for (const [profileId, id] of proxies) ins.run(profileId, id);
     })();
+    this.bumpProxyHealthRevision();
   }
 
   listProxyCheckProfiles(): Map<string, string> {
-    return new Map(this.db.query<{ profileId: string; id: string }, []>(`SELECT profile_id AS profileId, proxy_id AS id FROM proxy_check_profiles`).all().map((row) => [row.profileId, row.id]));
+    return new Map(this.query<{ profileId: string; id: string }, []>(`SELECT profile_id AS profileId, proxy_id AS id FROM proxy_check_profiles`).all().map((row) => [row.profileId, row.id]));
   }
 
   /** Saves proxies that no profile uses yet. A proxy that is already saved is not added again. Returns the new ones. */
   addPoolProxies(entries: ReadonlyArray<{ id: string; proxy: ProxySpec }>): string[] {
     const added: string[] = [];
+    const now = Date.now();
     this.transaction(() => {
+      const ins = this.query(`INSERT OR IGNORE INTO proxy_pool (proxy_id, proxy_json, added_at) VALUES (?,?,?)`);
       for (const entry of entries) {
-        const done = this.db.query(`INSERT OR IGNORE INTO proxy_pool (proxy_id, proxy_json, added_at) VALUES (?,?,?)`).run(entry.id, JSON.stringify(entry.proxy), Date.now());
+        const done = ins.run(entry.id, JSON.stringify(entry.proxy), now);
         if (done.changes > 0) added.push(entry.id);
       }
     })();
+    if (added.length > 0) this.bumpProxyHealthRevision();
     return added;
   }
 
   listPoolProxies(): Array<{ id: string; proxy: ProxySpec; addedAt: number }> {
-    return this.db
-      .query<{ id: string; proxy: string; addedAt: number }, []>(`SELECT proxy_id AS id, proxy_json AS proxy, added_at AS addedAt FROM proxy_pool ORDER BY added_at, rowid`)
+    return this.query<{ id: string; proxy: string; addedAt: number }, []>(`SELECT proxy_id AS id, proxy_json AS proxy, added_at AS addedAt FROM proxy_pool ORDER BY added_at, rowid`)
       .all()
       .flatMap((row) => {
         let proxy: ProxySpec | null = null;
@@ -1102,12 +1682,16 @@ export class ProfileStore {
 
   removePoolProxies(ids: readonly string[]): number {
     let removed = 0;
-    this.transaction(() => { for (const id of ids) removed += this.db.query(`DELETE FROM proxy_pool WHERE proxy_id = ?`).run(id).changes; })();
+    this.transaction(() => {
+      const del = this.query(`DELETE FROM proxy_pool WHERE proxy_id = ?`);
+      for (const id of ids) removed += del.run(id).changes;
+    })();
+    if (removed > 0) this.bumpProxyHealthRevision();
     return removed;
   }
 
   countPoolProxies(): number {
-    return this.db.query<{ total: number }, []>(`SELECT COUNT(*) AS total FROM proxy_pool`).get()?.total ?? 0;
+    return this.query<{ total: number }, []>(`SELECT COUNT(*) AS total FROM proxy_pool`).get()?.total ?? 0;
   }
 
   /** Remove an extension id from every profile and group default that contains it. */
@@ -1115,16 +1699,22 @@ export class ProfileStore {
     const unassign = this.transaction(() => {
       for (const group of this.listGroupExtensionDefaults()) {
         if (!group.extensions.includes(id)) continue;
-        this.db.query(`UPDATE groups SET extension_defaults_json = ? WHERE name = ?`)
+        this.query(`UPDATE groups SET extension_defaults_json = ? WHERE name = ?`)
           .run(JSON.stringify(group.extensions.filter((item) => item !== id)), group.name);
       }
-      for (const profile of this.listProfiles()) {
-        if (!profile.extensions?.includes(id)) continue;
-        profile.extensions = profile.extensions.filter((item) => item !== id);
-        this.upsertProfile(profile);
+      const rows = this.query<{ id: string; extensions_json: string }, [string]>(
+          `SELECT id, extensions_json FROM profiles WHERE trashed_at = 0 AND instr(extensions_json, ?) > 0`,
+        )
+        .all(id);
+      const upd = this.query(`UPDATE profiles SET extensions_json = ? WHERE id = ?`);
+      for (const row of rows) {
+        const list = safeParse<string[]>(row.extensions_json, []);
+        if (!list.includes(id)) continue;
+        upd.run(JSON.stringify(list.filter((item) => item !== id)), row.id);
       }
     });
     unassign();
+    this.bumpRosterRevision();
   }
 
   /**
@@ -1133,19 +1723,33 @@ export class ProfileStore {
    * skipped. Returns how many profiles changed.
    */
   assignExtension(ids: string[], extId: string, add: boolean): number {
-    let changed = 0;
-    for (const id of ids) {
-      const p = this.getProfile(id);
-      if (!p) continue;
-      const set = new Set(p.extensions ?? []);
-      const had = set.has(extId);
-      if (add) set.add(extId);
-      else set.delete(extId);
-      if (set.size === (p.extensions?.length ?? 0) && had === add) continue; // no change
-      p.extensions = [...set];
-      this.upsertProfile(p);
-      changed++;
-    }
+    return this.assignExtensionBatch(ids, extId, add);
+  }
+
+  /** Transactional narrow-column bulk extension assignment (zero full-profile JSON deserialization). */
+  assignExtensionBatch(ids: readonly string[], extId: string, add: boolean): number {
+    if (ids.length === 0) return 0;
+    const changed = this.transaction(() => {
+      const sel = this.query<{ extensions_json: string }, [string]>(
+        `SELECT extensions_json FROM profiles WHERE id = ? AND trashed_at = 0`,
+      );
+      const upd = this.query(`UPDATE profiles SET extensions_json = ? WHERE id = ?`);
+      let count = 0;
+      for (const id of ids) {
+        const row = sel.get(id);
+        if (!row) continue;
+        const current = safeParse<string[]>(row.extensions_json, []);
+        const set = new Set(current);
+        const had = set.has(extId);
+        if (add) set.add(extId);
+        else set.delete(extId);
+        if (set.size === current.length && had === add) continue;
+        upd.run(JSON.stringify([...set]), id);
+        count++;
+      }
+      return count;
+    })();
+    if (changed > 0) this.bumpRosterRevision();
     return changed;
   }
 
@@ -1164,11 +1768,10 @@ export class ProfileStore {
     fpVerdict: string;
     fpCapturedAt: string;
   }> {
-    return this.db
-      .query<any, []>(
-        `SELECT id, name, "group" AS grp, created_at AS c, last_open_at AS l, rowid AS s,
-                fp_verdict_json AS fpv, fp_observed_json AS fpo
-           FROM profiles WHERE trashed_at = 0 ORDER BY rowid`,
+    return this.query<any, []>(
+        `SELECT profile_id AS id, name, "group" AS grp, created_at AS c, last_open_at AS l, serial AS s,
+                fp_verdict_json AS fpv, fp_captured_at AS fpc
+           FROM profile_projections WHERE trashed_at = 0 ORDER BY serial`,
       )
       .all()
       .map((r) => ({
@@ -1178,15 +1781,14 @@ export class ProfileStore {
         createdAt: r.c ?? 0,
         lastOpenAt: r.l ?? 0,
         serial: r.s,
-        fpVerdict: safeParse<{ verdict?: string }>(r.fpv, {}).verdict ?? "",
-        fpCapturedAt: safeParse<{ capturedAt?: string }>(r.fpo, {}).capturedAt ?? "",
+        fpVerdict: r.fpv ? safeParse<{ verdict?: string }>(r.fpv, {}).verdict ?? "" : "",
+        fpCapturedAt: r.fpc ?? "",
       }));
   }
 
   /** This profile's serial (SQLite rowid) — AdsPower's serial_number stand-in. Null if unknown. */
   getSerial(profileId: string): number | null {
-    const row = this.db
-      .query<{ s: number }, [string]>(`SELECT rowid AS s FROM profiles WHERE id = ?`)
+    const row = this.query<{ s: number }, [string]>(`SELECT rowid AS s FROM profiles WHERE id = ?`)
       .get(profileId);
     return row ? row.s : null;
   }
@@ -1198,9 +1800,8 @@ export class ProfileStore {
    */
   listProfileMeta(): Map<string, { serial: number; createdAt: number; lastOpenAt: number }> {
     return new Map(
-      this.db
-        .query<{ id: string; s: number; c: number; l: number }, []>(
-          `SELECT id, rowid AS s, created_at AS c, last_open_at AS l FROM profiles WHERE trashed_at = 0`,
+      this.query<{ id: string; s: number; c: number; l: number }, []>(
+          `SELECT profile_id AS id, serial AS s, created_at AS c, last_open_at AS l FROM profile_projections WHERE trashed_at = 0`,
         )
         .all()
         .map((row) => [row.id, { serial: row.s, createdAt: row.c ?? 0, lastOpenAt: row.l ?? 0 }] as const),
@@ -1213,8 +1814,7 @@ export class ProfileStore {
       firefoxOwner?: unknown;
       ownerBinaryPath?: string;
     };
-    this.db
-      .query(
+    this.query(
         `INSERT INTO launches
            (profile_id, pid, debug_port, ws, started_at, relay_port, session_base_version,
             binary_path, user_data_dir, binary_sha256, persona_digest, headless,
@@ -1254,55 +1854,56 @@ export class ProfileStore {
       });
     // Mirror the launch time onto the profile so the AdsPower user/list facade
     // can report last_open_time (the launches row is deleted on stop).
-    this.db.query(`UPDATE profiles SET last_open_at = ? WHERE id = ?`).run(info.startedAt, info.profileId);
+    this.query(`UPDATE profiles SET last_open_at = ? WHERE id = ?`).run(info.startedAt, info.profileId);
+    this.query(`UPDATE profile_projections SET last_open_at = ? WHERE profile_id = ?`).run(info.startedAt, info.profileId);
+    this.bumpRosterRevision();
   }
 
   /** Record the launch identity of a launch made before it was stored. */
   setLaunchPersona(profileId: string, startedAt: number, persona: LaunchPersona): void {
-    this.db.query(`UPDATE launches SET persona_json = ? WHERE profile_id = ? AND started_at = ? AND persona_json IS NULL`)
+    this.query(`UPDATE launches SET persona_json = ? WHERE profile_id = ? AND started_at = ? AND persona_json IS NULL`)
       .run(JSON.stringify(persona), profileId, startedAt);
+    this.bumpRosterRevision();
   }
 
   updateLaunchSessionBaseVersion(profileId: string, version: number): void {
-    this.db.query(`UPDATE launches SET session_base_version = ? WHERE profile_id = ?`).run(version, profileId);
+    this.query(`UPDATE launches SET session_base_version = ? WHERE profile_id = ?`).run(version, profileId);
   }
 
   getLaunch(profileId: string): LaunchInfo | null {
-    const row = this.db
-      .query<any, [string]>(`SELECT * FROM launches WHERE profile_id = ?`)
+    const row = this.query<any, [string]>(`SELECT * FROM launches WHERE profile_id = ?`)
       .get(profileId);
     return row ? rowToLaunch(row) : null;
   }
 
   listLaunches(): LaunchInfo[] {
-    return this.db.query<any, []>(`SELECT * FROM launches`).all().map(rowToLaunch);
+    return this.query<any, []>(`SELECT * FROM launches`).all().map(rowToLaunch);
   }
 
   clearLaunch(profileId: string): void {
     this.transaction(() => {
-      this.db.query(`DELETE FROM launches WHERE profile_id = ?`).run(profileId);
+      this.query(`DELETE FROM launches WHERE profile_id = ?`).run(profileId);
       this.completeClosedFingerprints(profileId);
     })();
+    this.bumpRosterRevision();
   }
 
   // ---- Local proxy subscriptions & reusable node pool ----------------------
 
   listProxySubscriptions(): ProxySubscription[] {
-    return this.db
-      .query<any, []>(`SELECT * FROM proxy_subscriptions ORDER BY created_at DESC, rowid DESC`)
+    return this.query<any, []>(`SELECT * FROM proxy_subscriptions ORDER BY created_at DESC, rowid DESC`)
       .all()
       .map(rowToProxySubscription);
   }
 
   getProxySubscription(id: string): ProxySubscription | null {
-    const row = this.db
-      .query<any, [string]>(`SELECT * FROM proxy_subscriptions WHERE id = ?`)
+    const row = this.query<any, [string]>(`SELECT * FROM proxy_subscriptions WHERE id = ?`)
       .get(id);
     return row ? rowToProxySubscription(row) : null;
   }
 
   upsertProxySubscription(sub: ProxySubscription): void {
-    this.db.query(
+    this.query(
       `INSERT INTO proxy_subscriptions (id, name, url, node_count, last_updated_at, last_error, user_info_json, created_at)
        VALUES ($id, $name, $url, $nodeCount, $lastUpdatedAt, $lastError, $userInfo, $createdAt)
        ON CONFLICT(id) DO UPDATE SET
@@ -1319,24 +1920,26 @@ export class ProfileStore {
       $userInfo: sub.userInfo ? JSON.stringify(sub.userInfo) : "",
       $createdAt: sub.createdAt || Date.now(),
     });
+    this.bumpProxyHealthRevision();
   }
 
   deleteProxySubscription(id: string, removeNodes = true): boolean {
     let deleted = false;
     this.transaction(() => {
       if (removeNodes) {
-        this.db.query(`DELETE FROM proxy_nodes WHERE subscription_id = ?`).run(id);
+        this.query(`DELETE FROM proxy_nodes WHERE subscription_id = ?`).run(id);
       }
-      const res = this.db.query(`DELETE FROM proxy_subscriptions WHERE id = ?`).run(id);
+      const res = this.query(`DELETE FROM proxy_subscriptions WHERE id = ?`).run(id);
       deleted = res.changes > 0;
     })();
+    if (deleted) this.bumpProxyHealthRevision();
     return deleted;
   }
 
   listProxyNodes(subscriptionId?: string): ProxyPoolNode[] {
     const rows = subscriptionId !== undefined
-      ? this.db.query<any, [string]>(`SELECT * FROM proxy_nodes WHERE subscription_id = ? ORDER BY created_at DESC, rowid ASC`).all(subscriptionId)
-      : this.db.query<any, []>(`SELECT * FROM proxy_nodes ORDER BY created_at DESC, rowid ASC`).all();
+      ? this.query<any, [string]>(`SELECT * FROM proxy_nodes WHERE subscription_id = ? ORDER BY created_at DESC, rowid ASC`).all(subscriptionId)
+      : this.query<any, []>(`SELECT * FROM proxy_nodes ORDER BY created_at DESC, rowid ASC`).all();
     const out: ProxyPoolNode[] = [];
     for (const row of rows) {
       const node = rowToProxyNode(row);
@@ -1346,57 +1949,72 @@ export class ProfileStore {
   }
 
   getProxyNode(id: string): ProxyPoolNode | null {
-    const row = this.db.query<any, [string]>(`SELECT * FROM proxy_nodes WHERE id = ?`).get(id);
+    const row = this.query<any, [string]>(`SELECT * FROM proxy_nodes WHERE id = ?`).get(id);
     return row ? rowToProxyNode(row) : null;
   }
 
   upsertProxyNode(node: ProxyPoolNode): void {
-    const normalized = normalizeProxySpec(node.proxy);
-    if (!normalized) throw new Error("proxy node requires a valid proxy");
-    this.db.query(
-      `INSERT INTO proxy_nodes
-         (id, name, subscription_id, proxy_json, tags_json, last_status, last_reason, last_ip, last_country, last_city, last_isp, last_ip_type, last_risk_score, last_risk_level, last_risk_flags_json, last_latency_ms, last_checked_at, created_at)
-       VALUES ($id, $name, $subId, $proxy, $tags, $status, $reason, $ip, $country, $city, $isp, $ipType, $riskScore, $riskLevel, $riskFlags, $latency, $checkedAt, $createdAt)
-       ON CONFLICT(id) DO UPDATE SET
-         name=excluded.name, subscription_id=excluded.subscription_id, proxy_json=excluded.proxy_json,
-         tags_json=excluded.tags_json, last_status=excluded.last_status, last_reason=excluded.last_reason,
-         last_ip=excluded.last_ip, last_country=excluded.last_country, last_city=excluded.last_city,
-         last_isp=excluded.last_isp, last_ip_type=excluded.last_ip_type, last_risk_score=excluded.last_risk_score,
-         last_risk_level=excluded.last_risk_level, last_risk_flags_json=excluded.last_risk_flags_json,
-         last_latency_ms=excluded.last_latency_ms, last_checked_at=excluded.last_checked_at`,
-    ).run({
-      $id: node.id,
-      $name: node.name,
-      $subId: node.subscriptionId ?? "",
-      $proxy: JSON.stringify(normalized),
-      $tags: JSON.stringify(node.tags ?? []),
-      $status: node.lastStatus ?? "",
-      $reason: node.lastReason ?? "",
-      $ip: node.lastIp ?? "",
-      $country: node.lastCountry ?? "",
-      $city: node.lastCity ?? "",
-      $isp: node.lastIsp ?? "",
-      $ipType: node.lastIpType ?? "",
-      $riskScore: node.lastRiskScore ?? null,
-      $riskLevel: node.lastRiskLevel ?? "",
-      $riskFlags: JSON.stringify(node.lastRiskFlags ?? []),
-      $latency: node.lastLatencyMs ?? null,
-      $checkedAt: node.lastCheckedAt ?? 0,
-      $createdAt: node.createdAt || Date.now(),
+    this.upsertProxyNodesBatch([node]);
+  }
+
+  /** Atomically upsert many proxy pool nodes in a single SQLite transaction. */
+  upsertProxyNodesBatch(nodes: readonly ProxyPoolNode[]): number {
+    if (nodes.length === 0) return 0;
+    const prepared = nodes.map((node) => {
+      const normalized = normalizeProxySpec(node.proxy);
+      if (!normalized) throw new Error("proxy node requires a valid proxy");
+      return { node, normalized };
     });
+    const now = Date.now();
+    this.transaction(() => {
+      const stmt = this.query(
+        `INSERT INTO proxy_nodes
+           (id, name, subscription_id, proxy_json, tags_json, last_status, last_reason, last_ip, last_country, last_city, last_isp, last_ip_type, last_risk_score, last_risk_level, last_risk_flags_json, last_latency_ms, last_checked_at, created_at)
+         VALUES ($id, $name, $subId, $proxy, $tags, $status, $reason, $ip, $country, $city, $isp, $ipType, $riskScore, $riskLevel, $riskFlags, $latency, $checkedAt, $createdAt)
+         ON CONFLICT(id) DO UPDATE SET
+           name=excluded.name, subscription_id=excluded.subscription_id, proxy_json=excluded.proxy_json,
+           tags_json=excluded.tags_json, last_status=excluded.last_status, last_reason=excluded.last_reason,
+           last_ip=excluded.last_ip, last_country=excluded.last_country, last_city=excluded.last_city,
+           last_isp=excluded.last_isp, last_ip_type=excluded.last_ip_type, last_risk_score=excluded.last_risk_score,
+           last_risk_level=excluded.last_risk_level, last_risk_flags_json=excluded.last_risk_flags_json,
+           last_latency_ms=excluded.last_latency_ms, last_checked_at=excluded.last_checked_at`,
+      );
+      for (const { node, normalized } of prepared) {
+        stmt.run({
+          $id: node.id,
+          $name: node.name,
+          $subId: node.subscriptionId ?? "",
+          $proxy: JSON.stringify(normalized),
+          $tags: JSON.stringify(node.tags ?? []),
+          $status: node.lastStatus ?? "",
+          $reason: node.lastReason ?? "",
+          $ip: node.lastIp ?? "",
+          $country: node.lastCountry ?? "",
+          $city: node.lastCity ?? "",
+          $isp: node.lastIsp ?? "",
+          $ipType: node.lastIpType ?? "",
+          $riskScore: node.lastRiskScore ?? null,
+          $riskLevel: node.lastRiskLevel ?? "",
+          $riskFlags: JSON.stringify(node.lastRiskFlags ?? []),
+          $latency: node.lastLatencyMs ?? null,
+          $checkedAt: node.lastCheckedAt ?? 0,
+          $createdAt: node.createdAt || now,
+        });
+      }
+    })();
+    this.bumpProxyHealthRevision();
+    return prepared.length;
   }
 
   replaceSubscriptionNodes(subscriptionId: string, nodes: ProxyPoolNode[]): number {
     let count = 0;
     this.transaction(() => {
-      this.db.query(`DELETE FROM proxy_nodes WHERE subscription_id = ?`).run(subscriptionId);
-      for (const node of nodes) {
-        this.upsertProxyNode({ ...node, subscriptionId });
-        count++;
-      }
-      this.db.query(`UPDATE proxy_subscriptions SET node_count = ?, last_updated_at = ?, last_error = '' WHERE id = ?`)
+      this.query(`DELETE FROM proxy_nodes WHERE subscription_id = ?`).run(subscriptionId);
+      count = this.upsertProxyNodesBatch(nodes.map((node) => ({ ...node, subscriptionId })));
+      this.query(`UPDATE proxy_subscriptions SET node_count = ?, last_updated_at = ?, last_error = '' WHERE id = ?`)
         .run(count, Date.now(), subscriptionId);
     })();
+    this.bumpProxyHealthRevision();
     return count;
   }
 
@@ -1404,13 +2022,14 @@ export class ProfileStore {
     if (!ids.length) return 0;
     let deleted = 0;
     this.transaction(() => {
-      const del = this.db.query(`DELETE FROM proxy_nodes WHERE id = ?`);
+      const del = this.query(`DELETE FROM proxy_nodes WHERE id = ?`);
       for (const id of ids) deleted += del.run(id).changes;
       this.db.exec(`
         UPDATE proxy_subscriptions
         SET node_count = (SELECT COUNT(*) FROM proxy_nodes WHERE proxy_nodes.subscription_id = proxy_subscriptions.id)
       `);
     })();
+    if (deleted > 0) this.bumpProxyHealthRevision();
     return deleted;
   }
 
@@ -1421,14 +2040,13 @@ export class ProfileStore {
       for (const sub of subscriptions) {
         this.upsertProxySubscription(sub);
       }
-      for (const node of nodes) {
-        this.upsertProxyNode(node);
-      }
+      this.upsertProxyNodesBatch(nodes);
       this.db.exec(`
         UPDATE proxy_subscriptions
         SET node_count = (SELECT COUNT(*) FROM proxy_nodes WHERE proxy_nodes.subscription_id = proxy_subscriptions.id)
       `);
     })();
+    this.bumpProxyHealthRevision();
   }
 
   updateProxyNodeCheck(
@@ -1448,28 +2066,84 @@ export class ProfileStore {
       riskFlags?: string[];
     },
   ): void {
-    this.db.query(
-      `UPDATE proxy_nodes
-       SET last_status = ?, last_reason = ?, last_ip = ?, last_country = ?, last_city = ?, last_isp = ?,
-           last_ip_type = ?, last_risk_score = ?, last_risk_level = ?, last_risk_flags_json = ?,
-           last_latency_ms = ?, last_checked_at = ?
-       WHERE id = ?`,
-    ).run(
-      status,
-      meta?.reason ?? "",
-      ip,
-      country,
-      meta?.city ?? "",
-      meta?.isp ?? "",
-      meta?.ipType ?? "",
-      meta?.riskScore ?? null,
-      meta?.riskLevel ?? "",
-      JSON.stringify(meta?.riskFlags ?? []),
-      latencyMs,
-      checkedAt,
-      id,
-    );
+    this.updateProxyNodeChecksBatch([{ id, status, ip, country, latencyMs, checkedAt, meta }]);
   }
+
+  /** Batch-write proxy node check results in a single SQLite transaction. */
+  updateProxyNodeChecksBatch(updates: readonly ProxyNodeCheckUpdate[]): number {
+    if (updates.length === 0) return 0;
+    const now = Date.now();
+    const changed = this.transaction(() => {
+      const stmt = this.query(
+        `UPDATE proxy_nodes
+         SET last_status = ?, last_reason = ?, last_ip = ?, last_country = ?, last_city = ?, last_isp = ?,
+             last_ip_type = ?, last_risk_score = ?, last_risk_level = ?, last_risk_flags_json = ?,
+             last_latency_ms = ?, last_checked_at = ?
+         WHERE id = ?`,
+      );
+      let count = 0;
+      for (const item of updates) {
+        const res = stmt.run(
+          item.status,
+          item.meta?.reason ?? "",
+          item.ip,
+          item.country,
+          item.meta?.city ?? "",
+          item.meta?.isp ?? "",
+          item.meta?.ipType ?? "",
+          item.meta?.riskScore ?? null,
+          item.meta?.riskLevel ?? "",
+          JSON.stringify(item.meta?.riskFlags ?? []),
+          item.latencyMs,
+          item.checkedAt ?? now,
+          item.id,
+        );
+        count += Number(res.changes);
+      }
+      return count;
+    })();
+    this.bumpProxyHealthRevision();
+    return changed;
+  }
+}
+
+function computeProxyId(identityKey: string): string {
+  return new Bun.CryptoHasher("sha256").update(identityKey).digest("hex").slice(0, 32);
+}
+
+interface ProxyProjection {
+  display: string | null;
+  proxyId: string | null;
+  identityKey: string | null;
+  primaryKey: string | null;
+  preKey: string | null;
+  error: string | null;
+}
+
+function projectProxy(proxy: ProxySpec | null, proxyError?: string | null): ProxyProjection {
+  const err = typeof proxyError === "string" ? proxyError.trim() : "";
+  if (err) {
+    return { display: null, proxyId: null, identityKey: null, primaryKey: null, preKey: null, error: err };
+  }
+  if (!proxy) {
+    return { display: null, proxyId: null, identityKey: null, primaryKey: null, preKey: null, error: null };
+  }
+  const identityKey = proxyIdentityKey(proxy);
+  let primaryKey: string | null = null;
+  let preKey: string | null = null;
+  if (proxy.preProxy) {
+    const { preProxy: _pre, ...primaryOnly } = proxy;
+    primaryKey = proxyIdentityKey(primaryOnly);
+    preKey = proxyIdentityKey(proxy.preProxy);
+  }
+  return {
+    display: isMihomoProxy(proxy) ? proxyDisplaySummary(proxy) : proxyHostPort(proxy),
+    proxyId: computeProxyId(identityKey),
+    identityKey,
+    primaryKey,
+    preKey,
+    error: null,
+  };
 }
 
 function rowToProxySubscription(row: any): ProxySubscription {

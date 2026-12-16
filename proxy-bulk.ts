@@ -1,5 +1,12 @@
 import { parse } from "csv-parse/sync";
-import { checkProxy, type ProxyCheckOptions, type ProxyCheckResult } from "./proxy-check.ts";
+import {
+  checkProxy,
+  classifyProxyErrorReason,
+  createDeduplicatedRiskLookup,
+  openPooledMihomoBatch,
+  type ProxyCheckOptions,
+  type ProxyCheckResult,
+} from "./proxy-check.ts";
 import { fetchDirectEgress, type EgressInfo } from "./egress.ts";
 import { flattenProxyChain } from "./mihomo-config.ts";
 import { isMihomoProxy, normalizeProxySpec, parseProxySpec, proxyDisplaySummary, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
@@ -215,42 +222,84 @@ export async function checkProfileProxies(
   const shouldSkipDirect = (p: ProxySpec) => isMihomoProxy(p) || p.type === "https" || !!p.preProxy || p.mode === "local-clash";
   const direct = items.some((item) => item.row.status !== "unsupported" && !item.known && !shouldSkipDirect(item.proxy)) && !cancelled()
     ? await (deps.direct ?? (() => fetchDirectEgress()))().catch(() => null) : null;
-  let index = 0, completed = 0;
+  let completed = 0;
+  const CONCURRENCY = 16;
+  const POOL_CHUNK_SIZE = 64;
+  const sharedRiskLookup = !deps.check ? createDeduplicatedRiskLookup() : undefined;
   send({ type: "progress", phase: "checking", completed, total: items.length });
-  const worker = async () => {
-    while (!cancelled() && index < items.length) {
-      const item = items[index++]!;
-      if (item.row.status !== "unsupported" && !item.known) {
-        try {
-          const skipDirect = shouldSkipDirect(item.proxy);
-          const checkOpts: ProxyCheckOptions = {
-            direct: skipDirect ? null : direct,
-            ...(skipDirect ? { skipDirect: true } : {}),
-          };
-          const result = await (deps.check
-            ? deps.check(item.proxy, checkOpts)
-            : checkProxy(item.proxy, { ...checkOpts, includeRisk: true }));
-          item.row = {
-            ...item.row,
-            status: result.status,
-            reason: result.reason,
-            ip: result.ip,
-            country: result.country,
-            ...(result.city ? { city: result.city } : {}),
-            ...(result.isp ? { isp: result.isp } : {}),
-            ...(result.ipType ? { ipType: result.ipType } : {}),
-            ...(typeof result.riskScore === "number" ? { riskScore: result.riskScore } : {}),
-            ...(result.riskLevel ? { riskLevel: result.riskLevel } : {}),
-            ...(Array.isArray(result.riskFlags) && result.riskFlags.length ? { riskFlags: result.riskFlags } : {}),
-            ...(typeof result.latencyMs === "number" ? { latencyMs: result.latencyMs } : {}),
-            checkedAt: Date.now(),
-          };
-          deps.onResult?.(item.proxy, item.row);
-        } catch { item.row = { ...item.row, status: "unavailable", reason: "check_unavailable", checkedAt: Date.now() }; }
+
+  const chunks: Array<typeof items> = [];
+  const step = deps.check ? Math.max(1, items.length) : POOL_CHUNK_SIZE;
+  for (let start = 0; start < items.length; start += step) {
+    chunks.push(items.slice(start, start + step));
+  }
+
+  for (const chunk of chunks) {
+    if (cancelled()) break;
+    const toCheckInChunk = chunk.filter((item) => item.row.status !== "unsupported" && !item.known);
+    const pooledBatch = !deps.check && toCheckInChunk.length > 0
+      ? await openPooledMihomoBatch(toCheckInChunk.map((item) => ({ id: item.row.key, proxy: item.proxy })))
+      : null;
+
+    let index = 0;
+    const worker = async () => {
+      while (!cancelled() && index < chunk.length) {
+        const item = chunk[index++]!;
+        if (item.row.status !== "unsupported" && !item.known) {
+          try {
+            const preError = pooledBatch?.errors.get(item.row.key);
+            let result: ProxyCheckResult;
+            if (preError) {
+              result = {
+                status: "failed",
+                attempts: 3,
+                successes: 0,
+                reason: classifyProxyErrorReason(preError),
+              };
+            } else {
+              const skipDirect = shouldSkipDirect(item.proxy);
+              const externalRelayPort = pooledBatch?.ports.get(item.row.key);
+              const checkOpts: ProxyCheckOptions = {
+                direct: skipDirect ? null : direct,
+                ...(skipDirect ? { skipDirect: true } : {}),
+                ...(sharedRiskLookup ? { riskLookup: sharedRiskLookup } : {}),
+                ...(externalRelayPort
+                  ? {
+                      externalRelayPort,
+                      externalRelayLogs: () => pooledBatch!.getLogs(item.row.key),
+                    }
+                  : {}),
+              };
+              result = await (deps.check
+                ? deps.check(item.proxy, checkOpts)
+                : checkProxy(item.proxy, { ...checkOpts, includeRisk: true }));
+            }
+            item.row = {
+              ...item.row,
+              status: result.status,
+              reason: result.reason,
+              ip: result.ip,
+              country: result.country,
+              ...(result.city ? { city: result.city } : {}),
+              ...(result.isp ? { isp: result.isp } : {}),
+              ...(result.ipType ? { ipType: result.ipType } : {}),
+              ...(typeof result.riskScore === "number" ? { riskScore: result.riskScore } : {}),
+              ...(result.riskLevel ? { riskLevel: result.riskLevel } : {}),
+              ...(Array.isArray(result.riskFlags) && result.riskFlags.length ? { riskFlags: result.riskFlags } : {}),
+              ...(typeof result.latencyMs === "number" ? { latencyMs: result.latencyMs } : {}),
+              checkedAt: Date.now(),
+            };
+            deps.onResult?.(item.proxy, item.row);
+          } catch { item.row = { ...item.row, status: "unavailable", reason: "check_unavailable", checkedAt: Date.now() }; }
+        }
+        send({ type: "check", row: item.row });
+        send({ type: "progress", phase: "checking", completed: ++completed, total: items.length });
       }
-      send({ type: "check", row: item.row });
-      send({ type: "progress", phase: "checking", completed: ++completed, total: items.length });
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, chunk.length) }, worker));
+    } finally {
+      pooledBatch?.close();
     }
-  };
-  await Promise.all(Array.from({ length: Math.min(4, items.length) }, worker));
+  }
 }

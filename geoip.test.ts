@@ -340,3 +340,30 @@ test("a country-level exit, or one in another timezone than the profile's, uses 
   expect(profileGeolocation({ timezone: "UTC" }, "UTC", 9)).toBeNull();
   expect(profileGeolocation(null, "Europe/Berlin", 9)).toBeNull();
 });
+
+test("attachTimezones deduplicates identical proxies across multiple profiles and lookupExitLocation reuses relayPort", async () => {
+  const shared = proxy("shared-dedup.example.net");
+  const profiles = Array.from({ length: 5 }, () => ({
+    proxy: { ...shared },
+    timezone: "",
+    locale: undefined as string | undefined,
+  }));
+  const calls: string[] = [];
+  const { resolved } = await attachTimezones(
+    profiles,
+    services({ geojs: { timezone: "Asia/Tokyo", country_code: "JP", ip: "203.0.113.77" } }, calls),
+  );
+  expect(resolved).toBe(5);
+  expect(profiles.every((p) => p.timezone === "Asia/Tokyo" && p.locale === "ja-JP")).toBe(true);
+  // Only ONE lookup pair (GeoJS + ip-api) for all 5 profiles sharing the same proxy!
+  expect(calls.filter((c) => c.startsWith(GEOJS))).toHaveLength(1);
+
+  const reuseCalls: string[] = [];
+  const reused = await lookupExitLocation(
+    shared,
+    services({ geojs: { timezone: "Europe/London", country_code: "GB", ip: "203.0.113.88" } }, reuseCalls),
+    { relayPort: 45678 },
+  );
+  expect(reused).toEqual({ timezone: "Europe/London", country: "GB", ip: "203.0.113.88" });
+  expect(reuseCalls[0]).toBe(`${GEOJS} via http://127.0.0.1:45678`);
+});

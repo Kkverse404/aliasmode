@@ -10,7 +10,7 @@
  */
 
 import net from "node:net";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseProxySpec } from "./proxy.ts";
 import { isLoopbackServerHost } from "./mihomo-uri.ts";
@@ -84,18 +84,59 @@ export function redactLocalNetworkSettings(settings: LocalNetworkSettings): Loca
   return settings;
 }
 
+interface CachedNetworkSettings {
+  settings: LocalNetworkSettings;
+  exists: boolean;
+  mtimeMs: number;
+  size: number;
+  checkedAt: number;
+}
+
+const LOCAL_NETWORK_STAT_DEBOUNCE_MS = 250;
+const localNetworkCache = new Map<string, CachedNetworkSettings>();
+
 export function readLocalNetworkSettings(settingsPath: string | null = configuredSettingsPath): LocalNetworkSettings {
-  if (!settingsPath || !existsSync(settingsPath)) return { ...DEFAULT_LOCAL_NETWORK_SETTINGS };
+  if (!settingsPath) return { ...DEFAULT_LOCAL_NETWORK_SETTINGS };
+  const key = resolve(settingsPath);
+  const now = Date.now();
+  const cached = localNetworkCache.get(key);
+  if (cached && now - cached.checkedAt < LOCAL_NETWORK_STAT_DEBOUNCE_MS) {
+    return { ...cached.settings };
+  }
+  const st = statSync(key, { throwIfNoEntry: false });
+  if (!st) {
+    localNetworkCache.set(key, {
+      settings: { ...DEFAULT_LOCAL_NETWORK_SETTINGS },
+      exists: false,
+      mtimeMs: 0,
+      size: 0,
+      checkedAt: now,
+    });
+    return { ...DEFAULT_LOCAL_NETWORK_SETTINGS };
+  }
+  if (cached && cached.exists && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    cached.checkedAt = now;
+    return { ...cached.settings };
+  }
   try {
-    const raw = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    const raw = JSON.parse(readFileSync(key, "utf8")) as Record<string, unknown>;
     const routeFlag = raw.routeNodesViaMihomo !== undefined
       ? raw.routeNodesViaMihomo !== false
       : raw.routeNodesViaSingBox !== false;
-    return {
+    const settings: LocalNetworkSettings = {
       localClashUrl: normalizeLocalClashUrl(raw.localClashUrl),
       routeNodesViaMihomo: routeFlag,
     };
+    localNetworkCache.set(key, {
+      settings,
+      exists: true,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      checkedAt: now,
+    });
+    return { ...settings };
   } catch {
+    localNetworkCache.delete(key);
     return { ...DEFAULT_LOCAL_NETWORK_SETTINGS };
   }
 }
@@ -124,12 +165,21 @@ export function writeLocalNetworkSettings(
     routeNodesViaMihomo: patchedRoute,
   };
   if (settingsPath) {
-    mkdirSync(dirname(settingsPath), { recursive: true });
-    const tmp = `${settingsPath}.tmp`;
+    const key = resolve(settingsPath);
+    mkdirSync(dirname(key), { recursive: true });
+    const tmp = `${key}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    renameSync(tmp, settingsPath);
+    renameSync(tmp, key);
+    const st = statSync(key, { throwIfNoEntry: false });
+    localNetworkCache.set(key, {
+      settings: next,
+      exists: Boolean(st),
+      mtimeMs: st?.mtimeMs ?? 0,
+      size: st?.size ?? 0,
+      checkedAt: Date.now(),
+    });
   }
-  return next;
+  return { ...next };
 }
 
 /** Build a canonical Local Clash ProxySpec from the configured local Clash URL. */

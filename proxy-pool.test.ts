@@ -425,4 +425,42 @@ describe("proxy pool & subscription API", () => {
       store.close();
     }
   });
+
+  test("GET /ui/api/proxy-pool counts affectedProfiles via narrow inverted index and excludes trashed profiles", async () => {
+    const store = createTestStore();
+    try {
+      const mockFetch = (async () => new Response(
+        Buffer.from(`${VLESS_URI}\n${HY2_URI}`, "utf8").toString("base64"),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+      const subRes = await handleProxyPoolRequest(
+        new Request("http://127.0.0.1/ui/api/proxy-pool/subscriptions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "SubA", url: "https://sub-a.example.com/sub" }),
+        }),
+        store,
+        mockLauncher,
+        {},
+        { subscriptionFetch: mockFetch },
+      );
+      const subId = ((await subRes.json()) as any).subscription.id as string;
+      const nodes = store.listProxyNodes(subId);
+      const vlessNode = nodes.find((n) => n.proxy.type === "vless")!;
+
+      const p1 = buildNewProfile({ name: "P1", group: "G", proxy: vlessNode.proxy }, () => false);
+      const p2 = buildNewProfile({ name: "P2", group: "G", proxy: { type: "socks5", host: "203.0.113.99", port: "1080", user: "", pass: "", preProxy: vlessNode.proxy } }, () => false);
+      const pTrashed = buildNewProfile({ name: "P3", group: "G", proxy: vlessNode.proxy }, () => false);
+      store.upsertProfiles([p1, p2, pTrashed]);
+      store.trashProfile(pTrashed.id);
+
+      const poolRes = await handleProxyPoolRequest(new Request("http://127.0.0.1/ui/api/proxy-pool"), store, mockLauncher);
+      const poolBody = await poolRes.json() as any;
+      const subView = poolBody.subscriptions.find((s: any) => s.id === subId);
+      // p1 uses vlessNode directly, p2 uses it as preProxy, pTrashed is trashed -> 2 affected
+      expect(subView.affectedProfiles).toBe(2);
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProfileStore } from "./store.ts";
 import { parseExport } from "./parse.ts";
+import { proxyId } from "./proxy-pool.ts";
 import type { Profile } from "./types.ts";
 
 const SAMPLE = `id=k1d0cd11
@@ -690,4 +691,142 @@ test("resetIdentity clears the saved session and cookies and keeps the account f
   for (const key of ["hardware", "displayScale", "fpObserved", "fpExpected", "fpVerdict"]) expect(reset).not.toHaveProperty(key);
   expect(reset).toMatchObject({ name: saved.name, group: saved.group, password: saved.password, twofa: saved.twofa, proxy: saved.proxy, tags: ["t"], extensions: ["ext"] });
   store.close();
+});
+
+test("listUiProfiles, listProxyHealthRows, revision counters, and transactional batch APIs stay consistent", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aliasmode-store-perf-"));
+  const dbPath = join(dir, "profiles.sqlite");
+  let store: ProfileStore | null = null;
+  let reopened: ProfileStore | null = null;
+  try {
+    store = new ProfileStore(dbPath);
+    const rev0 = store.getRosterRevision();
+    const proxyRev0 = store.getProxyHealthRevision();
+
+    const p1 = fpProfile("perf0001", {
+      name: "Alpha",
+      group: "Sales",
+      proxy: { type: "http", host: "203.0.113.10", port: "8080", user: "u1", pass: "p1" },
+      twofa: "JBSWY3DPEHPK3PXP",
+    });
+    const p2 = fpProfile("perf0002", {
+      name: "Beta",
+      group: "Ops",
+      proxy: { type: "http", host: "203.0.113.20", port: "8080", user: "u2", pass: "p2" },
+    });
+    const p3 = fpProfile("perf0003", {
+      name: "Gamma",
+      group: "Sales",
+      proxy: { type: "http", host: "203.0.113.10", port: "8080", user: "u1", pass: "p1" },
+    });
+    store.upsertProfiles([p1, p2, p3]);
+    expect(store.getRosterRevision()).toBeGreaterThan(rev0);
+    expect(store.getProxyHealthRevision()).toBeGreaterThan(proxyRev0);
+
+    // Attach large session bundle, pending cookies, running launch, and fingerprint verdict.
+    store.saveSessionBundle(p1.id, "x".repeat(64 * 1024));
+    store.addPendingCookies(p1.id, [{ name: "sid", value: "v1", domain: ".example.com", path: "/" }]);
+    store.saveObservedFingerprint(p1.id, { canvas: "a", capturedAt: "2026-12-01T10:00:00.000Z" }, { verdict: "match", differences: [] });
+    store.recordLaunch({
+      profileId: p1.id,
+      pid: 1234,
+      debugPort: 9401,
+      ws: "ws://127.0.0.1:9401/devtools/browser/1",
+      startedAt: 1700000000000,
+      persona: { timezone: "UTC" },
+    });
+
+    const uiAll = store.listUiProfiles({
+      isRestartPending: (profile, launch) => profile.timezone !== launch.persona?.timezone,
+    });
+    expect(uiAll).toHaveLength(3);
+    const uiP1 = uiAll.find((r) => r.id === p1.id)!;
+    expect(uiP1).toMatchObject({
+      id: p1.id,
+      name: "Alpha",
+      group: "Sales",
+      has2fa: true,
+      running: true,
+      debugPort: 9401,
+      startedAt: 1700000000000,
+      pendingCookieCount: 1,
+      fpVerdict: { verdict: "match", differences: [] },
+      fpCapturedAt: "2026-12-01T10:00:00.000Z",
+    });
+
+    // Group filtering and pagination on listUiProfiles
+    const salesOnly = store.listUiProfiles({ group: "Sales" });
+    expect(salesOnly.map((r) => r.id).sort()).toEqual([p1.id, p3.id]);
+    const page1 = store.listUiProfiles({ limit: 2, offset: 0 });
+    const page2 = store.listUiProfiles({ limit: 2, offset: 2 });
+    expect(page1).toHaveLength(2);
+    expect(page2).toHaveLength(1);
+
+    // Single-SQL proxy health JOIN returns only unstable/failed active profiles
+    store.saveProxyChecksBatch([
+      { id: proxyId(p1.proxy!), check: { status: "failed", reason: "timeout", checkedAt: 1000 } },
+      { id: proxyId(p2.proxy!), check: { status: "working", checkedAt: 1001 } },
+    ]);
+    const healthRows = store.listProxyHealthRows(false);
+    expect(healthRows.map((r) => r.profileId).sort()).toEqual([p1.id, p3.id]);
+    expect(healthRows[0]).toMatchObject({ status: "failed", reason: "timeout", checkedAt: 1000 });
+
+    // Narrow active proxy keys exclude trashed profiles
+    expect(store.listActiveProfileProxyKeys()).toHaveLength(3);
+
+    // Batch extension assignment + batch trash
+    store.addExtension({ id: "ext-batch-1", name: "Ext1", loadDir: "/tmp/ext1" });
+    const revBeforeExt = store.getRosterRevision();
+    expect(store.assignExtensionBatch([p1.id, p2.id], "ext-batch-1", true)).toBe(2);
+    expect(store.getRosterRevision()).toBeGreaterThan(revBeforeExt);
+    expect(store.getProfile(p1.id)?.extensions).toEqual(["ext-batch-1"]);
+    expect(store.getProfile(p2.id)?.extensions).toEqual(["ext-batch-1"]);
+
+    // Batch proxy nodes upsert + batch check updates
+    const nodes = [1, 2, 3].map((i) => ({
+      id: `node-batch-${i}`,
+      subscriptionId: "",
+      name: `Node ${i}`,
+      proxy: { type: "http" as const, host: `203.0.113.${50 + i}`, port: "8080", user: "", pass: "" },
+      tags: [] as string[],
+      lastStatus: "" as const,
+      lastReason: "",
+      lastIp: "",
+      lastCountry: "",
+      lastCity: "",
+      lastIsp: "",
+      lastIpType: "" as const,
+      lastRiskScore: null,
+      lastRiskLevel: "" as const,
+      lastRiskFlags: [] as string[],
+      lastLatencyMs: null,
+      lastCheckedAt: 0,
+      createdAt: 1000 + i,
+    }));
+    expect(store.upsertProxyNodesBatch(nodes)).toBe(3);
+    expect(store.updateProxyNodeChecksBatch([
+      { id: "node-batch-1", status: "working", ip: "203.0.113.51", country: "US", latencyMs: 42, meta: { city: "LA", riskScore: 5, riskLevel: "low" } },
+      { id: "node-batch-2", status: "failed", ip: "", country: "", latencyMs: null, meta: { reason: "refused" } },
+    ])).toBe(2);
+    expect(store.getProxyNode("node-batch-1")).toMatchObject({ lastStatus: "working", lastCountry: "US", lastLatencyMs: 42, lastCity: "LA", lastRiskScore: 5 });
+    expect(store.getProxyNode("node-batch-2")).toMatchObject({ lastStatus: "failed", lastReason: "refused" });
+
+    // Batch trash removes from listUiProfiles and listProxyHealthRows
+    expect(store.trashProfilesBatch([p3.id])).toBe(1);
+    expect(store.listUiProfiles().map((r) => r.id).sort()).toEqual([p1.id, p2.id]);
+    expect(store.listProxyHealthRows(false).map((r) => r.profileId)).toEqual([p1.id]);
+    store.close();
+    store = null;
+
+    // Fast reopen verifies PRAGMA user_version gating and WAL persistence
+    reopened = new ProfileStore(dbPath);
+    expect(reopened.listUiProfiles()).toHaveLength(2);
+    expect(reopened.getProxyNode("node-batch-1")?.lastStatus).toBe("working");
+    reopened.close();
+    reopened = null;
+  } finally {
+    store?.close();
+    reopened?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

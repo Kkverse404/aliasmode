@@ -9,6 +9,12 @@ import {
 } from "./egress.ts";
 import { lookupIpRisk, type IpNetworkType, type IpRiskInfo, type IpRiskLevel } from "./ip-risk.ts";
 import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.ts";
+import {
+  startMihomoBatchRelay,
+  type MihomoBatchEntry,
+  type MihomoBatchRelay,
+  type MihomoBatchRelayOptions,
+} from "./mihomo-runtime.ts";
 import { isMihomoProxy, normalizeProxySpec, type ProxyInput } from "./proxy.ts";
 import { startProxyRelay, startProxyRelayForSpec, type ProxyRelay, type RelayOptions, type UpstreamProxy } from "./proxy-relay.ts";
 import type { ProxySpec } from "./types.ts";
@@ -79,6 +85,63 @@ export interface ProxyCheckOptions extends EgressLookupOptions {
   direct?: EgressInfo | null;
   /** True when direct-IP comparison was intentionally skipped (e.g. Mihomo or chained pool nodes) rather than offline. */
   skipDirect?: boolean;
+  /** Pre-mounted loopback HTTP/SOCKS5 relay port (e.g. from a pooled multi-listener Mihomo batch relay). */
+  externalRelayPort?: number;
+  /** Optional log provider for an external pooled relay. */
+  externalRelayLogs?: () => readonly string[];
+  /** Run 204 latency probe and egress lookup in parallel (used in fast 1-attempt batch pool checks). */
+  parallelProbe?: boolean;
+}
+
+/** Whether checking `proxy` will route through embedded Mihomo rather than the lightweight TCP relay. */
+export function needsMihomoForCheck(proxy: ProxySpec): boolean {
+  const resolved = resolveRuntimeProxy(proxy) ?? proxy;
+  return isMihomoProxy(resolved)
+    || resolved.type === "https"
+    || (resolved.mode !== "local-clash" && shouldRouteNodesViaMihomo(resolved));
+}
+
+/**
+ * Mount a batch of Mihomo-routed proxies behind ONE shared multi-listener Mihomo instance.
+ * Returns null if fewer than 1 Mihomo-routed entry exists or if batch startup fails (caller falls back per-item).
+ */
+export async function openPooledMihomoBatch(
+  entries: readonly MihomoBatchEntry[],
+  opts: MihomoBatchRelayOptions = {},
+): Promise<MihomoBatchRelay | null> {
+  const mihomoEntries: MihomoBatchEntry[] = [];
+  for (const entry of entries) {
+    const resolved = resolveRuntimeProxy(entry.proxy) ?? entry.proxy;
+    if (needsMihomoForCheck(resolved)) {
+      mihomoEntries.push({ id: entry.id, proxy: resolved });
+    }
+  }
+  if (mihomoEntries.length === 0) return null;
+  try {
+    return await startMihomoBatchRelay(mihomoEntries, opts);
+  } catch {
+    return null;
+  }
+}
+
+/** Classify a pre-spawn / batch-validation failure string into a safe ProxyCheckReason. */
+export function classifyProxyErrorReason(message: string): ProxyConnectionFailureReason {
+  return safeFailureReason([message]);
+}
+
+/** Create a batch-scoped deduplicating IP risk lookup so nodes sharing an exit IP query risk only once. */
+export function createDeduplicatedRiskLookup(fetchFn: typeof fetch = fetch): (ip: string) => Promise<IpRiskInfo | null> {
+  const cache = new Map<string, Promise<IpRiskInfo | null>>();
+  return (ip: string) => {
+    const key = ip.trim();
+    if (!key) return Promise.resolve(null);
+    let inflight = cache.get(key);
+    if (!inflight) {
+      inflight = lookupIpRisk(key, { fetchFn }).catch(() => null);
+      cache.set(key, inflight);
+    }
+    return inflight;
+  };
 }
 
 function safeFailureReason(logs: readonly string[]): ProxyConnectionFailureReason {
@@ -273,16 +336,45 @@ async function runAttemptsOnSharedRelay(
   proxy: ProxySpec,
   attemptCount: number,
   options: Required<Pick<ProxyCheckOptions, "fetchFn" | "relayFactory">>
-    & Pick<ProxyCheckOptions, "specRelayFactory" | "latencyEndpoints">
+    & Pick<ProxyCheckOptions, "specRelayFactory" | "latencyEndpoints" | "externalRelayPort" | "externalRelayLogs" | "parallelProbe">
     & { useSpecRelay: boolean; measure204: boolean }
     & EgressLookupOptions,
 ): Promise<{ attempts: ProxyCheckAttempt[]; latency204Ms: number | null }> {
-  const logs: string[] = [];
+  const localLogs: string[] = [];
+  const currentLogs = (): readonly string[] =>
+    options.externalRelayLogs ? [...localLogs, ...options.externalRelayLogs()] : localLogs;
   let relay: ProxyRelay | undefined;
   let latency204Ms: number | null = null;
   try {
-    relay = await openCheckRelay(proxy, options, logs);
-    const proxiedFetch = makeProxiedFetch(options.fetchFn, relay.port);
+    const relayPort = options.externalRelayPort
+      ?? (relay = await openCheckRelay(proxy, options, localLogs)).port;
+    const proxiedFetch = makeProxiedFetch(options.fetchFn, relayPort);
+    if (options.measure204 && options.parallelProbe && attemptCount === 1) {
+      const [probe, attempt] = await Promise.all([
+        measureHttp204Latency(proxiedFetch, {
+          endpoints: options.latencyEndpoints,
+          timeoutMs: options.timeoutMs,
+        }),
+        runEgressAttempt(proxiedFetch, options, currentLogs(), false),
+      ]);
+      if (probe.authenticationFailed) {
+        return {
+          attempts: [{ info: null, reason: "authentication_failed" as const }],
+          latency204Ms: null,
+        };
+      }
+      latency204Ms = probe.latencyMs;
+      if (!attempt.info && options.externalRelayLogs) {
+        const mergedLogs = currentLogs();
+        if (mergedLogs.length && attempt.reason === "connection_failed") {
+          return {
+            attempts: [{ info: null, reason: safeFailureReason(mergedLogs) }],
+            latency204Ms,
+          };
+        }
+      }
+      return { attempts: [attempt], latency204Ms };
+    }
     if (options.measure204) {
       const probe = await measureHttp204Latency(proxiedFetch, {
         endpoints: options.latencyEndpoints,
@@ -295,23 +387,25 @@ async function runAttemptsOnSharedRelay(
         };
       }
       latency204Ms = probe.latencyMs;
-      if (latency204Ms === null && hasFatalRelayLog(logs)) {
-        const reason = safeFailureReason(logs);
+      const snapLogs = currentLogs();
+      if (latency204Ms === null && hasFatalRelayLog(snapLogs)) {
+        const reason = safeFailureReason(snapLogs);
         return {
           attempts: Array.from({ length: attemptCount }, () => ({ info: null, reason })),
           latency204Ms: null,
         };
       }
     }
-    const fastFail = options.measure204 && latency204Ms === null && hasRelayOutboundError(logs);
+    const snapLogs = currentLogs();
+    const fastFail = options.measure204 && latency204Ms === null && hasRelayOutboundError(snapLogs);
     const attempts = await Promise.all(
-      Array.from({ length: attemptCount }, () => runEgressAttempt(proxiedFetch, options, logs, fastFail)),
+      Array.from({ length: attemptCount }, () => runEgressAttempt(proxiedFetch, options, currentLogs(), fastFail)),
     );
     return { attempts, latency204Ms };
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error);
-    if (errMsg) logs.push(errMsg);
-    const reason = safeFailureReason(logs);
+    if (errMsg) localLogs.push(errMsg);
+    const reason = safeFailureReason(currentLogs());
     return {
       attempts: Array.from({ length: attemptCount }, () => ({ info: null, reason })),
       latency204Ms: null,
@@ -339,7 +433,8 @@ export async function checkProxy(
     || proxy.type === "https"
     || (!options.relayFactory && proxy.mode !== "local-clash" && shouldRouteNodesViaMihomo(proxy));
   const attemptCount = Number.isInteger(options.attempts) && options.attempts! >= 1 ? options.attempts! : ATTEMPT_COUNT;
-  const reuseRelay = options.reuseRelay ?? (useSpecRelay || attemptCount === 1 || proxy.mode === "local-clash");
+  const reuseRelay = options.externalRelayPort !== undefined
+    || (options.reuseRelay ?? (useSpecRelay || attemptCount === 1 || proxy.mode === "local-clash"));
   const measure204 = options.measureLatency ?? (options.endpoints === undefined || options.latencyEndpoints !== undefined);
   const lookupOptions = { endpoints: options.endpoints, timeoutMs: options.timeoutMs };
   const skipDirectCompare = Boolean(
@@ -360,6 +455,9 @@ export async function checkProxy(
           relayFactory,
           specRelayFactory: options.specRelayFactory,
           latencyEndpoints: options.latencyEndpoints,
+          externalRelayPort: options.externalRelayPort,
+          externalRelayLogs: options.externalRelayLogs,
+          parallelProbe: options.parallelProbe,
           useSpecRelay,
           measure204,
         })
